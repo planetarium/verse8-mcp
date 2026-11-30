@@ -217,7 +217,7 @@ test("runPreview serverOnly: runs only the two server steps (fake npx), forces s
     const lines = fs.readFileSync(log, "utf8").trim().split(/\r?\n/).map((l) => l.trim());
     assert.equal(lines.length, 2, lines.join("\n"));
     assert.match(lines[0], /gameserver-node.* build notoken$/);
-    assert.match(lines[1], /@agent8\/deploy.* --preview token$/);
+    assert.match(lines[1], new RegExp(`@agent8/deploy.* --preview --verse ${VERSE} --account \\S+ token$`));
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, ".deployed"), "utf8")), { "index.html": "h" });
     // No checkpoint, no dev server.
     assert.equal(git(dir, "rev-parse", "HEAD"), head);

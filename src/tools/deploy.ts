@@ -11,7 +11,7 @@ import {
   type VerseInfo,
 } from "../api/v8MemeApi.js";
 import { detectAttachment } from "../context/attachment.js";
-import { readEnvAccount, readEnvVerse } from "../context/envFile.js";
+import { readEnvAccount, readEnvVerse, verseSourceDifferences } from "../context/envFile.js";
 import { resolveJamProject, type JamProject } from "../context/msuProject.js";
 import { rejectedTokenHint, resolveToken, type TokenWhere } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
@@ -1071,6 +1071,17 @@ export async function runDeploy(
   }
   if (!SAFE_ARG.test(verseId) || !SAFE_ARG.test(account)) {
     return fail("preflight", "invalid_input", "VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters.");
+  }
+  // `@agent8/deploy` reads `.agent8.lock` before `.env`; the upload step
+  // passes the `.env` values as flags, which win over both, so the lock
+  // cannot redirect a publish. Say so when the two files disagree.
+  const lockDiffers = verseSourceDifferences(cwd);
+  if (lockDiffers.length > 0) {
+    warnings.push(
+      `.agent8.lock disagrees with .env (${lockDiffers.map((d) => `${d.key}: .agent8.lock ${d.lock}, .env ${d.env}`).join("; ")}). ` +
+        `This deploy publishes the .env verse (${verseId}) and does not read .agent8.lock. ` +
+        "If the game was published before under the .agent8.lock verse, this publishes a separate game — confirm with the user which verse is meant.",
+    );
   }
 
   // ── 2. Input validation (cheap, before any network) ───────────────────

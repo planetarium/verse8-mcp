@@ -4,7 +4,13 @@ import * as path from "node:path";
 import { z } from "zod";
 import { parseOverrideHost } from "../util/hostAllowlist.js";
 import { sanitizeChildEnv } from "../util/childEnv.js";
-import { readEnvVerse } from "../context/envFile.js";
+import {
+  isSafeCliValue,
+  readEnvAccount,
+  readEnvVerse,
+  verseSourceDifferences,
+  type VerseSourceDifference,
+} from "../context/envFile.js";
 import { loadToken } from "../context/token.js";
 import { resolveAgent8Pin } from "../util/gameserverPin.js";
 import { stepsUseShell, unsafeShellTokens } from "../util/shellArgv.js";
@@ -157,6 +163,21 @@ export interface PreflightSummary {
   gameserver: boolean;
   steps: PreflightStepResult[];
   skipReason?: "skipPreflight_flag";
+  /** Set on a gameserver project whose `.agent8.lock` and `.env` disagree. */
+  verseMismatch?: VerseMismatchNotice;
+}
+
+export interface VerseMismatchNotice {
+  differences: VerseSourceDifference[];
+  /** The verse the game client connects to during development (from `.env`). */
+  clientVerse: string | null;
+  hint: string;
+}
+
+/** `.env` values passed to `@agent8/deploy --preview` as flags. */
+export interface PreviewDeployTarget {
+  verse?: string | null;
+  account?: string | null;
 }
 
 export type PreviewResult =
@@ -397,7 +418,12 @@ interface PreflightSpec {
 export function buildPreflightSteps(
   installCommand: string,
   gameserver: boolean,
-  opts: { baseEnv?: NodeJS.ProcessEnv; token?: string | null; skipInstall?: boolean } = {},
+  opts: {
+    baseEnv?: NodeJS.ProcessEnv;
+    token?: string | null;
+    skipInstall?: boolean;
+    target?: PreviewDeployTarget;
+  } = {},
 ): PreflightSpec[] {
   const baseEnv = opts.baseEnv ?? sanitizeChildEnv();
   const steps: PreflightSpec[] = [];
@@ -423,10 +449,13 @@ export function buildPreflightSteps(
       args: ["-y", gsPin.nameArg, "build"],
       env: baseEnv,
     });
+    // The client connects to the `.env` verse, but the deploy CLI reads
+    // `.agent8.lock` before `.env`. Flags win over both, so the `.env`
+    // values go in as flags and the upload lands where the client looks.
     steps.push({
-      command: previewDeployCommand(),
+      command: previewDeployCommand(opts.target),
       cmd: "npx",
-      args: ["-y", resolveAgent8Pin("deploy").nameArg, "--preview"],
+      args: ["-y", resolveAgent8Pin("deploy").nameArg, "--preview", ...previewTargetArgs(opts.target)],
       // The deploy CLI authenticates preview uploads with V8_ACCESS_TOKEN;
       // only this step sees it (install/build run third-party code), as in
       // verse8_deploy.
@@ -457,8 +486,81 @@ export function forgetDeployedServerHash(cwd: string): boolean {
   return true;
 }
 
-function previewDeployCommand(): string {
-  return `npx -y ${resolveAgent8Pin("deploy").nameArg} --preview`;
+function previewTargetArgs(target: PreviewDeployTarget | undefined): string[] {
+  const args: string[] = [];
+  if (target?.verse) args.push("--verse", target.verse);
+  if (target?.account) args.push("--account", target.account);
+  return args;
+}
+
+function previewDeployCommand(target?: PreviewDeployTarget): string {
+  return ["npx", "-y", resolveAgent8Pin("deploy").nameArg, "--preview", ...previewTargetArgs(target)].join(" ");
+}
+
+/**
+ * The verse / account the preview deploy must use: the `.env` values, the
+ * same ones the game client is built with. A value `.env` lacks is left
+ * out, so the CLI falls back to its own lookup for it.
+ */
+export function readPreviewDeployTarget(
+  cwd: string,
+): { ok: true; target: PreviewDeployTarget } | { ok: false; hint: string } {
+  const target = { verse: readEnvVerse(cwd) || null, account: readEnvAccount(cwd) || null };
+  for (const value of [target.verse, target.account]) {
+    if (value && !isSafeCliValue(value)) {
+      return {
+        ok: false,
+        hint: "VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters, so the preview deploy cannot be pointed at the verse the client connects to. Fix the values in .env (verse8_attach writes them), then re-run.",
+      };
+    }
+  }
+  return { ok: true, target };
+}
+
+/**
+ * Notice for a gameserver project whose `.agent8.lock` names another verse
+ * or account than `.env`. `deployed` is false when this call ran no preview
+ * deploy (`skipPreflight`).
+ */
+export function verseMismatchNotice(cwd: string, deployed: boolean): VerseMismatchNotice | undefined {
+  const differences = verseSourceDifferences(cwd);
+  if (differences.length === 0) return undefined;
+  const envVerse = readEnvVerse(cwd) || null;
+  const clientVerse = envVerse ? `${envVerse}-preview` : null;
+  const listed = differences
+    .map((d) => `${d.key}: .agent8.lock ${d.lock}, .env ${d.env ?? "(not set)"}`)
+    .join("; ");
+  const lockOnlyVerse = differences.find((d) => d.key === "VITE_AGENT8_VERSE" && d.env === null)?.lock;
+  let where: string;
+  if (!deployed) {
+    where = `No preview deploy ran in this call. The client connects to ${clientVerse ?? "no verse (.env has none)"}; a deploy run by hand follows .agent8.lock instead.`;
+  } else if (lockOnlyVerse) {
+    where = `.env has no VITE_AGENT8_VERSE, so the game server went to ${lockOnlyVerse}-preview (from .agent8.lock) while the client has no verse to connect to. Run verse8_attach to write .env.`;
+  } else {
+    where = `The game server was deployed with the .env values${clientVerse ? ` (${clientVerse})` : ""}, which is where the client connects; .agent8.lock was not used and not changed.`;
+  }
+  const what = differences.some((d) => d.key === "VITE_AGENT8_VERSE") ? "verses" : "accounts";
+  return {
+    differences,
+    clientVerse,
+    hint: `.agent8.lock and .env disagree (${listed}). ${where} Tell the user the two files name different ${what}.`,
+  };
+}
+
+function preflightTargetFailure(hint: string, gameserver: boolean): PreviewResult {
+  return {
+    ok: false,
+    stage: "preflight_failed",
+    hint,
+    failedStep: {
+      command: previewDeployCommand(),
+      durationMs: 0,
+      exitCode: -1,
+      stderrTail: "unexpected characters in the .env verse / account",
+    },
+    stepsCompleted: [],
+    gameserver,
+  };
 }
 
 function runPreflightSteps(
@@ -571,8 +673,10 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
       hint: `The preview deploy needs the Verse8 login: ${LOGIN_HINT}, then re-run.`,
     };
   }
+  const resolved = readPreviewDeployTarget(cwd);
+  if (!resolved.ok) return preflightTargetFailure(resolved.hint, true);
   const forcedServerUpload = forgetDeployedServerHash(cwd);
-  const steps = buildPreflightSteps(input.installCommand, true, { token, skipInstall: true });
+  const steps = buildPreflightSteps(input.installCommand, true, { token, skipInstall: true, target: resolved.target });
   const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
   if (!result.ok) {
     return {
@@ -587,10 +691,11 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
     };
   }
   const verse = readEnvVerse(cwd);
+  const verseMismatch = verseMismatchNotice(cwd, true);
   return {
     ok: true,
     serverOnly: true,
-    preflight: { ran: true, gameserver: true, steps: result.results },
+    preflight: { ran: true, gameserver: true, steps: result.results, ...(verseMismatch ? { verseMismatch } : {}) },
     forcedServerUpload,
     verse: verse ? `${verse}-preview` : null,
   };
@@ -653,11 +758,14 @@ export async function runPreview(
 
   let preflightSummary: PreflightSummary;
   if (input.skipPreflight) {
+    const gameserver = detectGameserver(cwd);
+    const verseMismatch = gameserver ? verseMismatchNotice(cwd, false) : undefined;
     preflightSummary = {
       ran: false,
-      gameserver: detectGameserver(cwd),
+      gameserver,
       steps: [],
       skipReason: "skipPreflight_flag",
+      ...(verseMismatch ? { verseMismatch } : {}),
     };
   } else {
     const gameserver = detectGameserver(cwd);
@@ -682,7 +790,10 @@ export async function runPreview(
         gameserver,
       };
     }
-    const steps = buildPreflightSteps(input.installCommand, gameserver, { token });
+    // Read after the checkpoint: its self-heal may have just written .env.
+    const resolved = gameserver ? readPreviewDeployTarget(cwd) : null;
+    if (resolved && !resolved.ok) return preflightTargetFailure(resolved.hint, gameserver);
+    const steps = buildPreflightSteps(input.installCommand, gameserver, { token, target: resolved?.target });
     const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
     if (!result.ok) {
       return {
@@ -699,10 +810,12 @@ export async function runPreview(
         gameserver,
       };
     }
+    const verseMismatch = gameserver ? verseMismatchNotice(cwd, true) : undefined;
     preflightSummary = {
       ran: true,
       gameserver,
       steps: result.results,
+      ...(verseMismatch ? { verseMismatch } : {}),
     };
   }
 

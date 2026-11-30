@@ -235,3 +235,42 @@ export function readEnvVerse(projectDir: string): string | null {
   return map.get(VERSE_KEY) ?? null;
 }
 
+
+/** `@agent8/deploy`'s own record of the verse / account, at the project root. */
+export const AGENT8_LOCK_FILE = ".agent8.lock";
+
+/** A `.env` value that may be handed to `@agent8/deploy` as a flag value. */
+export function isSafeCliValue(value: string): boolean {
+  return /^[A-Za-z0-9_.-]+$/.test(value) && !value.startsWith("-");
+}
+
+export interface VerseSourceDifference {
+  key: typeof VERSE_KEY | typeof ACCOUNT_KEY;
+  /** `.env` value; null when the key is absent or empty there. */
+  env: string | null;
+  /** `.agent8.lock` value (always set — an absent lock value is no difference). */
+  lock: string;
+}
+
+/**
+ * Where `.agent8.lock` names another verse / account than `.env`.
+ *
+ * `.env` is the one place verse8-mcp keeps the verse: attach writes it, the
+ * game client reads it (the SDK connects to `<verse>-preview` during
+ * development) and verse8_deploy publishes it. `@agent8/deploy` however
+ * resolves each value as CLI flag > `.agent8.lock` > `.env`, so a lock left
+ * behind by other tooling wins unless the value is passed as a flag. An
+ * empty value counts as absent on both sides, as it does in the CLI.
+ */
+export function verseSourceDifferences(projectDir: string): VerseSourceDifference[] {
+  const lock = parseDotenv(loadRaw(path.join(projectDir, AGENT8_LOCK_FILE)));
+  const env = parseDotenv(loadRaw(path.join(projectDir, ".env")));
+  const out: VerseSourceDifference[] = [];
+  for (const key of [VERSE_KEY, ACCOUNT_KEY] as const) {
+    const lockValue = lock.get(key);
+    if (!lockValue) continue;
+    const envValue = env.get(key) || null;
+    if (envValue !== lockValue) out.push({ key, env: envValue, lock: lockValue });
+  }
+  return out;
+}
