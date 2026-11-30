@@ -19,7 +19,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 import { gitTokensInputSchema, presentTokens, runGitTokens } from "../../dist/tools/gitTokens.js";
-import { revokeProjectAccessToken } from "../../dist/api/agent8Backend.js";
+import { createProjectAccessToken, revokeProjectAccessToken } from "../../dist/api/agent8Backend.js";
 import { createServer } from "../../dist/server.js";
 import { clearLog, peekAll } from "../../dist/util/v8CallLog.js";
 
@@ -49,7 +49,8 @@ function tmpDir() {
 /**
  * Runs f with a mocked agent8-backend holding `tokens` (mutable) and a login.
  * `deleteAnswer`: a status the DELETE answers with (without acting), "throw"
- * for a dropped connection, "broken" for a 200 whose body stream breaks off,
+ * for a dropped connection, "broken" (a 200) or "broken:<status>" for a
+ * response whose body stream breaks off after the status line,
  * or "garbled" for a 200 whose body is not JSON.
  * VERSE8_CREATE_URL is cleared so the web editor addresses are the defaults.
  */
@@ -70,15 +71,16 @@ async function withBackend(f, { listStatus = 200, deleteAnswer } = {}) {
     if (method === "DELETE") {
       if (deleteAnswer === "throw") throw new TypeError("fetch failed: socket hang up");
       if (deleteAnswer === "garbled") return new Response("<html>gateway</html>", { status: 200 });
-      if (deleteAnswer === "broken") {
-        // 200 and headers arrive, then the body stream breaks off: reading it throws.
+      const broken = deleteAnswer === "broken" ? 200 : /^broken:(\d+)$/.exec(String(deleteAnswer))?.[1];
+      if (broken !== undefined) {
+        // The status line and headers arrive, then the body stream breaks off: reading it throws.
         const body = new ReadableStream({
           start(c) {
             c.enqueue(new TextEncoder().encode('{"success":tr'));
             c.error(new TypeError("terminated: other side closed"));
           },
         });
-        return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
+        return new Response(body, { status: Number(broken), headers: { "Content-Type": "application/json" } });
       }
       if (deleteAnswer !== undefined) return json(deleteAnswer, { success: false, message: `Failed to revoke project access token: injected ${deleteAnswer}` });
       const b = JSON.parse(init.body);
@@ -413,7 +415,14 @@ test("revoke: a call the host cancels while the target is read again sends no DE
 });
 
 test("a DELETE that may have gone through says so (5xx, dropped connection, a body that breaks off, unreadable 2xx), about the chosen token or all; a 4xx does not", async () => {
-  for (const [answer, may] of [[500, true], [502, true], ["throw", true], ["broken", true], ["garbled", true], [403, false], [400, false]]) {
+  // [DELETE answer, may have revoked, status the result keeps]
+  const MATRIX = [
+    [500, true, 500], [502, true, 502], ["throw", true, undefined], ["garbled", true, 200],
+    ["broken", true, 200], ["broken:500", true, 500],
+    [403, false, 403], [400, false, 400],
+    ["broken:400", false, 400], ["broken:401", false, 401], ["broken:403", false, 403],
+  ];
+  for (const [answer, may, status] of MATRIX) {
     for (const action of ["revoke", "revoke_all"]) {
       await withBackend(async () => {
         const args = action === "revoke" ? { action, tokenId: 30 } : { action };
@@ -421,6 +430,7 @@ test("a DELETE that may have gone through says so (5xx, dropped connection, a bo
         const r = await run({ ...args, planId: pre.planId }, hostThat(RUN));
         assert.equal(r.ok, false, `${action} ${answer}`);
         assert.equal(r.mayHaveRevoked === true, may, `${action} ${answer}: ${JSON.stringify(r)}`);
+        assert.equal(r.status, status, `${action} ${answer}: the HTTP status is kept`);
         if (!may) assert.doesNotMatch(r.hint, /may already be revoked/);
         else if (action === "revoke") {
           assert.match(r.hint, /Token 30 may already be revoked: call action list before anything else/);
@@ -529,5 +539,31 @@ test("revoke_all through the MCP server: the server hands the host's prompt to t
         await client.close();
       }
     });
+  }
+});
+
+test("a 401 DELETE whose body breaks off stays a rejected login (with its log-in hint), not a possible revoke", async () => {
+  for (const action of ["revoke", "revoke_all"]) {
+    await withBackend(async () => {
+      const args = action === "revoke" ? { action, tokenId: 30 } : { action };
+      const pre = await run(args);
+      const r = await run({ ...args, planId: pre.planId }, hostThat(RUN));
+      assert.equal(r.error, "unauthorized", `${action}: ${JSON.stringify(r)}`);
+      assert.equal(r.status, 401);
+      assert.equal(r.mayHaveRevoked, undefined);
+      assert.match(r.hint, /the Verse8 login was rejected \(HTTP 401\)/);
+      assert.match(r.hint, /VERSE8_ACCESS_TOKEN environment variable/, "the hint says where the rejected token came from");
+    }, { deleteAnswer: "broken:401" });
+  }
+});
+
+test("the POST that grants a token is unchanged: a body that breaks off still throws there", async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{")); c.error(new TypeError("terminated")); } }), { status: 200 });
+  try {
+    await assert.rejects(() => createProjectAccessToken(PROJECT, "tok"), /terminated/);
+  } finally {
+    globalThis.fetch = saved;
   }
 });

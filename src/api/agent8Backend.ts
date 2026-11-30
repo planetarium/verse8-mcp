@@ -175,7 +175,20 @@ async function sendJson<T>(
     // failure code instead of crashing the MCP dispatcher.
     return { ok: false, status: 0, body: safeHint(`fetch failed: ${(e as Error).message}`) };
   }
-  const raw = await res.text();
+  let raw: string;
+  if (method === "DELETE") {
+    // A body that breaks off after the status line keeps that status: the
+    // caller decides by it (a 4xx was refused before acting — a 401 still
+    // gets its log-in hint — while a 2xx or 5xx may have revoked). POST keeps
+    // its old behaviour (the error propagates).
+    try {
+      raw = await res.text();
+    } catch (e) {
+      return { ok: false, status: res.status, body: safeHint(`response body could not be read: ${(e as Error).message}`) };
+    }
+  } else {
+    raw = await res.text();
+  }
   if (res.status >= 200 && res.status < 300) {
     const data = tolerantJsonParse<T>(raw);
     if (data !== undefined) {

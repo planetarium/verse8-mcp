@@ -195,10 +195,12 @@ function deleteFail(scope: DeleteScope, r: Extract<ApiResult<unknown>, { ok: fal
 }
 
 /**
- * Sends a DELETE and turns anything it throws into a failed answer with
- * status 0, so it reaches deleteFail: once the request may have left, no
- * failure — reading the body included (agent8Backend reads it outside its
- * own fetch guard) — may come back without saying the tokens may be gone.
+ * Sends a DELETE and turns anything it still throws into a failed answer
+ * with status 0, so it reaches deleteFail: once the request may have left,
+ * no failure may come back without saying the tokens may be gone. A body
+ * that breaks off is not one of these any more: agent8Backend answers it
+ * with the response's own status, so a 4xx stays a 4xx (a 401 keeps its
+ * log-in hint) and only a 2xx or 5xx says the tokens may be gone.
  */
 async function sendDelete(send: () => Promise<ApiResult<Record<string, unknown>>>): Promise<ApiResult<Record<string, unknown>>> {
   try {
