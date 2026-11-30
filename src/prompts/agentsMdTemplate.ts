@@ -329,7 +329,7 @@ to \`verse8_new_project_confirm\`. A persistent store is a 0.4.x follow-up.
 - After confirm returns, pass \`projectDir\` on every subsequent tool call
   until the user restarts the MCP host from inside the new directory.
 
-## 3D engine: Incanto by default
+## 3D engine: R3F by default
 
 A project that depends on \`vibe-starter-3d\`, \`vibe-starter-3d-environment\`,
 \`@react-three/fiber\` or \`incanto\` gets that stack's skills and rules
@@ -337,16 +337,19 @@ below (\`verse8_attach\` installs them from \`package.json\`). Keep using that
 stack — never add a second 3D engine next to it.
 
 When the user wants a **3D** game and \`package.json\` depends on none of
-those packages (nor on \`three\`), use **Incanto**:
+those packages (nor on \`three\`), use **React Three Fiber (R3F)** — the
+stack of the Verse8 web 3D templates (\`basic-3d-*\`, which a new game from
+\`verse8_new_project_start\` already starts on):
 
-1. Before the first edit, read \`verse8://skill/incanto-on-agent8/SKILL.md\`
-   and \`verse8://skill/incanto-your-first-game/SKILL.md\` via MCP
-   \`resources/read\` — they are not installed in this project yet.
-2. Add the engine with \`bun add incanto three\`, then re-run
-   \`verse8_attach\` with \`overwriteAgentsDoc: true\` so the Incanto skills
-   and rules are installed and listed here.
+1. Add it at the templates' versions (R3F 9 needs React 19):
+   \`bun add react@19 react-dom@19 three @react-three/fiber@9 @react-three/drei@10 @react-three/rapier@2\`
+   and \`bun add -d @types/react@19 @types/react-dom@19 @types/three\`.
+2. Re-run \`verse8_attach\` with \`overwriteAgentsDoc: true\` so the R3F
+   skills and rules are installed and listed here.
+3. Before adding physics, colliders or sensors, read
+   \`verse8://skill/r3f-rapier-essentials/SKILL.md\`.
 
-A 2D game stays on the 2D stack (Phaser) unless the user asks for Incanto.
+A 2D game stays on the 2D stack (Phaser).
 
 {{SKILLS_CATALOG}}
 
