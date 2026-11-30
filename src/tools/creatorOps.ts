@@ -3,12 +3,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { redactHead, safeErrorHint, safeHint } from "../util/redact.js";
-import { getCreateBaseUrl } from "./preview.js";
+import { buildWebEditorLink, getCreateBaseUrl } from "./preview.js";
 import { getVerse8WebBaseUrl } from "../api/verse8Web.js";
 import { rejectedTokenHint, type TokenWhere } from "../context/token.js";
 
 /**
- * Shared pieces of the creator-operation tools (verse8_verse, verse8_vxshop):
+ * Shared pieces of the creator-operation tools (verse8_verse, verse8_vxshop,
+ * verse8_git_tokens):
  * error mapping for v8-meme-api answers, the plan gate every changing
  * action goes through, and the table of what each action needs to run
  * (RUN_RULES) with the user confirmation the gate asks for.
@@ -400,6 +401,51 @@ const deployPortal = (p: Plan): string =>
 const commentPortal = (p: Plan): string =>
   `the game's page: ${getVerse8WebBaseUrl()}/${encodeURIComponent(String(p.target.verseId ?? ""))} (open the comments and press the trash button next to the comment)`;
 const SALE_UNDO = "Undo: you can stop the sale or change the price again; purchases already made stay as they are";
+// The web editor's Git Clone menu lists the project's tokens with a Revoke
+// button each and a Revoke-all (agent8 HeaderGitCloneButton).
+const gitTokensPortal = (p: Plan): string =>
+  `the web editor: ${buildWebEditorLink(String(p.target.projectPath ?? "")).url} (open the Git Clone menu and revoke the tokens there)`;
+/**
+ * "name (created …, expires …)" of each token a revoke_all plan holds. The
+ * count is every active token the backend listed — the ones without an id
+ * (`unidentified`) too, since the backend's revoke-all revokes them — and a
+ * token with no id or no name is said to be one that cannot be told apart,
+ * never left out of the prompt.
+ */
+function gitTokensConfirm(p: Plan): ConfirmText {
+  const list = (k: string): Array<Record<string, unknown>> => (Array.isArray(rec(p.state)[k]) ? (rec(p.state)[k] as unknown[]).map(rec) : []);
+  const tokens = list("tokens");
+  const unidentified = list("unidentified");
+  const total = tokens.length + unidentified.length;
+  const day = (v: unknown): string => (typeof v === "string" && v.length > 0 ? v.slice(0, 10) : "unknown");
+  const dates = (t: Record<string, unknown>): string => `created ${day(t.createdAt)}, expires ${day(t.expiresAt)}`;
+  const named = (t: Record<string, unknown>): boolean => typeof t.name === "string" && t.name.length > 0;
+  // Names and the project path in full: they are what tells the user which
+  // tokens and which project this is (names are at most 100 characters).
+  const each = tokens.map((t) => (named(t) ? `${full(t.name)} (${dates(t)})` : `1 token that cannot be told apart (id ${t.tokenId}, no name; ${dates(t)})`));
+  if (unidentified.length > 0) {
+    const n = unidentified.length;
+    each.push(`${n} token${n === 1 ? "" : "s"} that cannot be told apart (no id from the server; ${unidentified.map((t) => (named(t) ? `${full(t.name)}, ` : "") + dates(t)).join(" / ")})`);
+  }
+  return {
+    question: "Revoke EVERY Git access token of this project?",
+    target: `Project: ${full(p.target.projectPath)}`,
+    // The backend revokes every active token with repository read and write,
+    // not only the ones Verse8 granted (agent8 isActiveProjectAccessToken).
+    change: `Revokes all ${total} active token${total === 1 ? "" : "s"}: ${each.join(", ")}; every folder cloned with them, on this machine or another, can no longer push or pull, and ${GIT_TOKENS_AUTOMATION}`,
+    undo: `Undo: none — a revoked token cannot be restored; ${GIT_TOKENS_RECLONE}`,
+  };
+}
+/** Said wherever revoke_all is described: what else it cuts off. */
+export const GIT_TOKENS_AUTOMATION =
+  "any CI job or automation that uses one of these tokens (one made by hand with repository read and write counts too) stops working";
+/**
+ * How a cut-off folder gets going again. verse8_open_project into the same
+ * folder answers clone_target_exists and points to verse8_attach, which does
+ * not touch the origin URL — so the old token would stay in it.
+ */
+export const GIT_TOKENS_RECLONE =
+  "to keep working, clone the project again with verse8_open_project into another targetDir and carry over any work that was not pushed; leave the old folder as it is until then";
 
 // ── when a VX Shop item is on sale ──
 //
@@ -703,6 +749,16 @@ export const RUN_RULES: Readonly<Record<string, RunRule>> = {
     },
     portal: vxShopPortal,
   },
+  // Project Git access tokens (verse8_git_tokens). Revoking one the user
+  // picked from the list is a preview: it cuts off only the folders cloned
+  // with that token. Revoking all cuts off every clone on every machine at
+  // once and cannot be undone, so it asks.
+  "verse8_git_tokens.revoke": { condition: "preview" },
+  "verse8_git_tokens.revoke_all": {
+    condition: "user_confirm",
+    confirm: gitTokensConfirm,
+    portal: gitTokensPortal,
+  },
 };
 
 /** The run condition of a plan, or null when its op has no row in RUN_RULES. */
@@ -785,7 +841,7 @@ function portalOf(p: Plan): string {
 }
 
 /** Whether the host has cancelled the tool call. When that cannot be told, it counts as cancelled. */
-function isCancelledNow(host: ConfirmHost | undefined): boolean {
+export function isCancelledNow(host: ConfirmHost | undefined): boolean {
   try {
     return host?.isCancelled?.() ?? false;
   } catch {
