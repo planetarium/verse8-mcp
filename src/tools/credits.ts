@@ -9,7 +9,7 @@ import {
 } from "../api/credit.js";
 import { creditSettingsUrl } from "../api/verse8Web.js";
 import { resolveJamProject } from "../context/msuProject.js";
-import { loadTokenForCall } from "../context/token.js";
+import { rejectedTokenHint, resolveTokenForCall } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import { safeErrorHint } from "../util/redact.js";
@@ -105,8 +105,9 @@ export async function runCredits(
   serverCwd: string = process.cwd(),
   signal?: AbortSignal,
 ): Promise<CreditsResult> {
-  const token = loadTokenForCall(input.projectDir, serverCwd);
+  const { token, ...tokenWhere } = resolveTokenForCall(input.projectDir, serverCwd);
   if (!token) return { ok: false, error: "not_logged_in", hint: LOGIN_HINT };
+  const rejected = (status: number): string => (status === 401 ? ` ${rejectedTokenHint(tokenWhere)}` : "");
   const page = input.page ?? 1;
   const limit = input.limit ?? 20;
   const settingsUrl = creditSettingsUrl();
@@ -121,7 +122,7 @@ export async function runCredits(
         ok: false,
         error: "upstream_error",
         status: balance.status,
-        hint: `GET /v1/credit/user failed: HTTP ${balance.status} ${balance.body.slice(0, 200)}`,
+        hint: `GET /v1/credit/user failed: HTTP ${balance.status} ${balance.body.slice(0, 200)}${rejected(balance.status)}`,
       };
     }
     if (!events.ok) {
@@ -129,7 +130,7 @@ export async function runCredits(
         ok: false,
         error: "upstream_error",
         status: events.status,
-        hint: `GET /v1/credit/user/events failed: HTTP ${events.status} ${events.body.slice(0, 200)}`,
+        hint: `GET /v1/credit/user/events failed: HTTP ${events.status} ${events.body.slice(0, 200)}${rejected(events.status)}`,
       };
     }
     const list = Array.isArray(events.data.events) ? events.data.events : [];

@@ -14,7 +14,13 @@ import { recordToolCall } from "./util/v8CallLog.js";
 import { redactHead, safeErrorHint, safeHint } from "./util/redact.js";
 import { dispatchTool } from "./util/toolDispatch.js";
 import { LOGIN_HINT } from "./util/hints.js";
-import { loadToken, loadTokenForCall } from "./context/token.js";
+import {
+  loadToken,
+  refusedProjectTokenHint,
+  rejectedTokenHint,
+  resolveTokenForCall,
+  type TokenResolution,
+} from "./context/token.js";
 import { isSafeAbsPath } from "./util/safePath.js";
 import { ipAssetsInputSchema, runIpAssets } from "./tools/ipAssets.js";
 import { attachInputSchema, runAttach } from "./tools/attach.js";
@@ -66,6 +72,7 @@ import {
 import {
   callImageTool,
   discoverImageTools,
+  discoveryRejectedToken,
   type UpstreamTool,
 } from "./proxy/forward.js";
 import { splitProjectDirArg, withProjectDirParam } from "./proxy/projectDirArg.js";
@@ -398,6 +405,8 @@ export function createServer(): Server {
     const cwd = process.cwd();
     // verse8_checkpoint is the consumer of the log; don't record itself.
     const shouldLog = name !== "verse8_checkpoint";
+    /** Set by the proxy branch: the call-log bucket of a proxied call. */
+    let proxiedLogProjectDir: string | undefined;
 
     const result = await (async () => {
     try {
@@ -594,33 +603,45 @@ export function createServer(): Server {
         return { content: jsonContent(result), isError: !result.ok };
       }
 
-      // Image proxy fallthrough — gated on token only. Any usable token can
-      // list the tools; the call itself runs with the token for its
-      // projectDir (picked below, once the schema says whether projectDir is
-      // ours), the same rule verse8_credits uses.
+      // Image proxy fallthrough — gated on token only. The token follows the
+      // rule verse8_credits uses (resolveTokenForCall on the call's
+      // projectDir, else the cwd) and is resolved once for discovery and the
+      // call. The cwd token is resolved as well only when the call's
+      // projectDir has none or turns out to be the upstream's own argument
+      // (then the tool runs with the cwd token: that value is not ours).
+      const argsRecord = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
       const rawProjectDir =
-        args && typeof (args as Record<string, unknown>).projectDir === "string" && isSafeAbsPath((args as Record<string, unknown>).projectDir as string)
-          ? ((args as Record<string, unknown>).projectDir as string)
-          : undefined;
-      const listToken = loadTokenForCall(rawProjectDir, cwd) ?? loadToken(cwd);
-      if (!listToken) {
-        return {
-          content: jsonContent({
-            error: "not_logged_in",
-            hint: LOGIN_HINT,
-          }),
-          isError: true,
-        };
-      }
+        typeof argsRecord.projectDir === "string" && isSafeAbsPath(argsRecord.projectDir) ? argsRecord.projectDir : undefined;
+      let auth = resolveTokenForCall(rawProjectDir, cwd);
+      let cwdAuth: TokenResolution | undefined = rawProjectDir === undefined ? auth : undefined;
+      const cwdToken = (): TokenResolution => (cwdAuth ??= resolveTokenForCall(undefined, cwd));
+      const notLoggedIn = (where: TokenResolution) => ({
+        content: jsonContent({
+          error: "not_logged_in",
+          hint: where.refusedProjectToken ? `${refusedProjectTokenHint(where.refusedProjectToken)} ${LOGIN_HINT}` : LOGIN_HINT,
+        }),
+        isError: true,
+      });
+      // Listing needs any usable token; a projectDir without one may still
+      // be the upstream's own argument.
+      const listAuth = auth.token ? auth : cwdToken();
+      if (!listAuth.token) return notLoggedIn(auth);
 
-      const imageTools = await discoverImageTools(listToken);
+      const imageTools = await discoverImageTools(listAuth.token);
       const match = imageTools.find((t) => t.name === name);
       if (!match) {
+        // The name may be missing only because the asset services refused
+        // the token while listing their tools: then say which token.
+        const { token: listToken, ...listWhere } = listAuth;
+        const rejected =
+          listToken && discoveryRejectedToken(listToken)
+            ? ` The asset services refused the token while listing their tools (HTTP 401). ${rejectedTokenHint(listWhere)}`
+            : "";
         // Tool name is attacker-controllable; redact via safeHint (US-M0-2).
         return {
           content: jsonContent({
             error: "unknown_tool",
-            hint: safeHint(`tool '${name}' is not registered`),
+            hint: safeHint(`tool '${name}' is not registered.`) + rejected,
           }),
           isError: true,
         };
@@ -634,10 +655,11 @@ export function createServer(): Server {
       if (!split.ok) {
         return { content: jsonContent({ error: split.error, hint: split.hint }), isError: true };
       }
-      const token = loadTokenForCall(split.projectDir, cwd);
-      if (!token) {
-        return { content: jsonContent({ error: "not_logged_in", hint: LOGIN_HINT }), isError: true };
-      }
+      proxiedLogProjectDir = split.projectDir ?? cwd;
+      if (split.projectDir === undefined) auth = cwdToken();
+      if (!auth.token) return notLoggedIn(auth);
+      const { token: authToken, ...tokenWhere } = auth;
+      const token = authToken as string;
       const topupLine = isAssetGenerationTool(name)
         ? await topupJamCreditBeforeGeneration(split.projectDir ?? cwd, token, extra.signal)
         : null;
@@ -669,8 +691,10 @@ export function createServer(): Server {
       );
       if (!resp.ok) {
         const status = Number(/^upstream_http_(\d+)$/.exec(resp.error)?.[1] ?? 0);
+        // A rejected token: say which one (env, project file, login file).
+        const shown = status === 401 ? { ...resp, hint: `${resp.hint ?? "HTTP 401"} — ${rejectedTokenHint(tokenWhere)}` } : resp;
         return withNotes(
-          { content: jsonContent(resp), isError: true },
+          { content: jsonContent(shown), isError: true },
           { status, text: `${resp.error} ${resp.hint ?? ""} ${JSON.stringify(resp.upstream ?? null)}` },
         );
       }
@@ -726,13 +750,15 @@ export function createServer(): Server {
         if (typeof outErr === "string" && skipTypes.has(outErr)) {
           return result;
         }
-        // Bucket by args.projectDir (else cwd) to match checkpoint drain key.
+        // Bucket by args.projectDir (else cwd) to match checkpoint drain key;
+        // a proxied call uses its local projectDir (an upstream-owned one is
+        // not ours).
         const argProjectDir =
           args && typeof (args as Record<string, unknown>).projectDir === "string"
             ? ((args as Record<string, unknown>).projectDir as string)
             : undefined;
         recordToolCall({
-          projectDir: argProjectDir ?? cwd,
+          projectDir: proxiedLogProjectDir ?? argProjectDir ?? cwd,
           name,
           status: (result as any)?.isError ? "error" : "completed",
           ...(ACCOUNT_PRIVATE_TOOLS.has(name) ? {} : { input: args, output: compactOutput }),

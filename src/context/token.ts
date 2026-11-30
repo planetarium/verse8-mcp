@@ -338,7 +338,12 @@ export function loadToken(cwd: string = process.cwd()): string | null {
  * shown is the account that is charged.
  */
 export function loadTokenForCall(projectDir: string | undefined, serverCwd: string): string | null {
-  return loadToken(path.resolve(projectDir ?? serverCwd));
+  return resolveTokenForCall(projectDir, serverCwd).token;
+}
+
+/** loadTokenForCall with the token's source, for a later 401 hint. */
+export function resolveTokenForCall(projectDir: string | undefined, serverCwd: string): TokenResolution {
+  return resolveToken(path.resolve(projectDir ?? serverCwd));
 }
 
 const REFUSAL_TEXT: Record<ProjectTokenRefusal, string> = {

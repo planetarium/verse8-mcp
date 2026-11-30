@@ -37,12 +37,15 @@ export type SplitProjectDir =
 
 /**
  * Take the local `projectDir` out of a proxied call's arguments, checked the
- * same way as every local tool's `projectDir`.
+ * same way as every local tool's `projectDir`. When the upstream schema owns
+ * `projectDir`, the value is the upstream's: it is forwarded untouched and
+ * `projectDir` is undefined, so nothing local (token, jam check, call log)
+ * reads it.
  */
 export function splitProjectDirArg(upstreamSchema: unknown, args: unknown): SplitProjectDir {
   const input = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
   if (upstreamDefinesProjectDir(upstreamSchema) || !("projectDir" in input)) {
-    return { ok: true, projectDir: typeof input.projectDir === "string" ? input.projectDir : undefined, forwardArgs: input };
+    return { ok: true, projectDir: undefined, forwardArgs: input };
   }
   const { projectDir, ...forwardArgs } = input;
   const parsed = projectDirField.safeParse(projectDir);

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolveMcpServices, parseProxyTimeout, type ResolvedService } from "./registry.js";
 import { redactHead } from "../util/redact.js";
 
@@ -94,6 +95,19 @@ async function postRpc(
   return { status: res.status, json, sessionId: sid, raw };
 }
 
+/**
+ * Tokens (as sha256) an upstream refused with HTTP 401 during discovery, so a
+ * call that then finds no tool can say the token was rejected instead of
+ * "not registered". Cleared when that token discovers successfully.
+ */
+const discoveryRejected = new Set<string>();
+const tokenKey = (token: string): string => createHash("sha256").update(token).digest("hex");
+
+/** Did an upstream refuse this token (HTTP 401) during discovery? */
+export function discoveryRejectedToken(token: string): boolean {
+  return discoveryRejected.has(tokenKey(token));
+}
+
 async function discoverServiceTools(
   service: ResolvedService,
   token: string,
@@ -121,6 +135,7 @@ async function discoverServiceTools(
         null,
       );
       if (init.status < 200 || init.status >= 300) {
+        if (init.status === 401) discoveryRejected.add(tokenKey(token));
         console.error(
           `[verse8-proxy:${service.key}] initialize failed: HTTP ${init.status}`,
         );
@@ -140,12 +155,14 @@ async function discoverServiceTools(
         sessionId,
       );
       if (list.status < 200 || list.status >= 300) {
+        if (list.status === 401) discoveryRejected.add(tokenKey(token));
         console.error(
           `[verse8-proxy:${service.key}] tools/list failed: HTTP ${list.status}`,
         );
         return [];
       }
       const tools = (list.json?.result?.tools ?? []) as UpstreamTool[];
+      discoveryRejected.delete(tokenKey(token));
       serviceCache.set(service.url, {
         tools,
         sessionId,
@@ -413,6 +430,7 @@ export function resetProxyCaches(): void {
   serviceCache.clear();
   discoveryInFlight.clear();
   toolOwner.clear();
+  discoveryRejected.clear();
 }
 
 /** Test-only alias — kept for back-compat with the smoke suite. */

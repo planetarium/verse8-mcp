@@ -244,7 +244,7 @@ test("credit shortfall note carries the balance and the settings link; other fai
 });
 
 /** Mock of v8-meme-api + one proxied MCP service exposing `tools`. */
-function platform({ tools, callResult, topup, credits = "30000000" }) {
+function platform({ tools, callResult, topup, credits = "30000000", schema = { type: "object" } }) {
   const order = [];
   const route = ({ url, body }) => {
     if (url.host === "v8-meme-api.verse8.io") {
@@ -257,7 +257,7 @@ function platform({ tools, callResult, topup, credits = "30000000" }) {
     const rpc = (result) => json(200, { jsonrpc: "2.0", id: msg.id, result });
     if (msg.method === "initialize") return rpc({});
     if (msg.method === "notifications/initialized") return new Response("", { status: 202 });
-    if (msg.method === "tools/list") return rpc({ tools: tools.map((name) => ({ name, inputSchema: { type: "object" } })) });
+    if (msg.method === "tools/list") return rpc({ tools: tools.map((name) => ({ name, inputSchema: schema })) });
     order.push(`tools/call:${msg.params.name}`);
     forwarded.push(msg.params.arguments);
     return rpc(callResult);
@@ -367,9 +367,10 @@ test("proxied projectDir gets the same check as local tools; an upstream project
 
   const { splitProjectDirArg, withProjectDirParam } = await import("../../dist/proxy/projectDirArg.js");
   const own = { type: "object", properties: { projectDir: { type: "string", description: "upstream's own" } } };
+  // The upstream's value is forwarded and nothing local reads it.
   assert.deepEqual(splitProjectDirArg(own, { projectDir: "remote/x" }), {
     ok: true,
-    projectDir: "remote/x",
+    projectDir: undefined,
     forwardArgs: { projectDir: "remote/x" },
   });
   assert.equal(withProjectDirParam(own).properties.projectDir.description, "upstream's own");
@@ -600,6 +601,8 @@ async function withFileTokens(route, f) {
 }
 
 const bearer = (c) => new Headers(c.headers).get("authorization");
+/** "GET /v1/credit/user" for the platform API, "mcp <method>" for an asset service. */
+const label = (c) => (c.url.host === "v8-meme-api.verse8.io" ? `${c.method} ${c.url.pathname}` : `mcp ${JSON.parse(c.body).method}`);
 
 test("one token rule: projectDir's folder if given, else the server cwd; VERSE8_ACCESS_TOKEN wins", async () => {
   const project = verseProject(null);
@@ -630,9 +633,18 @@ test("verse8_credits, the jam top-up and the proxied generation use the same acc
       await callTool("verse8_credits", { projectDir: project });
       await callTool("image_asset_generate", { prompt: "a sword", projectDir: project });
     });
-    const billed = calls.filter((c) => c.url.pathname.endsWith("/credit/topup") || (c.body && JSON.parse(c.body).method === "tools/call") || c.url.pathname.startsWith("/v1/credit/user"));
-    assert.ok(billed.length >= 4, String(billed.length));
-    assert.deepEqual([...new Set(billed.map(bearer))], ["Bearer tok-project"]);
+    const seen = calls.map(label);
+    // verse8_credits reads balance and events in parallel; the rest is ordered.
+    assert.deepEqual(seen.slice(0, 2).sort(), ["GET /v1/credit/user", "GET /v1/credit/user/events"]);
+    assert.deepEqual(seen.slice(2), [
+      "mcp initialize",
+      "mcp notifications/initialized",
+      "mcp tools/list",
+      "POST /v1/msu/credit/topup",
+      "mcp tools/call",
+      "GET /v1/credit/user",
+    ]);
+    assert.deepEqual([...new Set(calls.map(bearer))], ["Bearer tok-project"]);
   });
 });
 
@@ -669,5 +681,108 @@ test("verse8_credits stops reading when the call is cancelled", async () => {
     const r = await pending;
     assert.equal(r.error, "upstream_unreachable");
     assert.ok(Date.now() - started < 2000, "returned on cancel, not at the read limit");
+  });
+});
+
+test("an upstream-owned projectDir picks nothing local: the cwd token is used and the value is forwarded", async () => {
+  const project = verseProject(null);
+  fs.writeFileSync(path.join(project, ".verse8", "token"), "tok-project");
+  const serverCwd = verseProject(null);
+  fs.writeFileSync(path.join(serverCwd, ".verse8", "token"), "tok-cwd");
+  const p = platform({
+    tools: ["remote_generate"],
+    callResult: { content: [{ type: "text", text: "ok" }] },
+    topup: {},
+    schema: { type: "object", properties: { projectDir: { type: "string" } } },
+  });
+  await withFileTokens(p.route, async (calls) => {
+    await inCwd(serverCwd, async () => {
+      for (const projectDir of [project, "remote/x"]) {
+        const r = await callTool("remote_generate", { prompt: "x", projectDir });
+        assert.equal(r.isError, false, JSON.stringify(r));
+      }
+    });
+    assert.deepEqual(p.forwarded.map((a) => a.projectDir), [project, "remote/x"]);
+    // The calls that bill run with the cwd token (listing only needs a usable one).
+    const billed = calls.filter((c) => c.url.host !== "v8-meme-api.verse8.io" && JSON.parse(c.body).method === "tools/call");
+    assert.equal(billed.length, 2);
+    assert.deepEqual([...new Set(billed.map(bearer))], ["Bearer tok-cwd"]);
+  });
+});
+
+test("a proxied call resolves its token once: a token file changed during discovery does not switch accounts", async () => {
+  const project = verseProject(null);
+  const tokenFile = path.join(project, ".verse8", "token");
+  fs.writeFileSync(tokenFile, "tok-project");
+  const p = platform({ tools: ["sfx_generate"], callResult: { content: [{ type: "text", text: "ok" }] }, topup: {} });
+  const route = (c) => {
+    if (c.url.host !== "v8-meme-api.verse8.io" && JSON.parse(c.body).method === "initialize") fs.writeFileSync(tokenFile, "tok-new");
+    return p.route(c);
+  };
+  await withFileTokens(route, async (calls) => {
+    const r = await callTool("sfx_generate", { prompt: "boom", projectDir: project });
+    assert.equal(r.isError, false);
+    assert.deepEqual([...new Set(calls.map(bearer))], ["Bearer tok-project"]);
+  });
+});
+
+test("a rejected project token names its file: on the call, during discovery, and in verse8_credits", async () => {
+  const project = verseProject(null);
+  const tokenFile = path.join(project, ".verse8", "token");
+  fs.writeFileSync(tokenFile, "tok-expired");
+  const mcpRoute = (rejectAt) => ({ url, body }) => {
+    if (url.host === "v8-meme-api.verse8.io") return json(401, { message: "Unauthorized" });
+    const msg = JSON.parse(body);
+    if (msg.method === rejectAt) return new Response("Unauthorized", { status: 401 });
+    if (msg.method === "initialize") return json(200, { jsonrpc: "2.0", id: msg.id, result: {} });
+    if (msg.method === "notifications/initialized") return new Response("", { status: 202 });
+    if (msg.method === "tools/list") return json(200, { jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "sfx_generate", inputSchema: { type: "object" } }] } });
+    return json(200, { jsonrpc: "2.0", id: msg.id, result: { content: [] } });
+  };
+  for (const rejectAt of ["tools/call", "initialize"]) {
+    await withFileTokens(mcpRoute(rejectAt), async () => {
+      const r = await callTool("sfx_generate", { prompt: "boom", projectDir: project });
+      assert.equal(r.isError, true);
+      const out = JSON.parse(r.content[0].text);
+      // A refused discovery cannot tell whether the tool exists: unknown_tool, with the token named.
+      assert.equal(out.error, rejectAt === "initialize" ? "unknown_tool" : "upstream_http_401", rejectAt);
+      assert.ok(out.hint.includes(`project token file ${tokenFile}`), `${rejectAt}: ${out.hint}`);
+    });
+  }
+  await withFileTokens(mcpRoute("none"), async () => {
+    const r = await runCredits({ projectDir: project }, os.tmpdir());
+    assert.equal(r.error, "upstream_error");
+    assert.ok(r.hint.includes(`project token file ${tokenFile}`), r.hint);
+  });
+});
+
+test("cancelling through the server stops verse8_credits and the shortfall balance read", async () => {
+  const hang = (c) => new Promise((_, rej) => c.signal?.addEventListener("abort", () => rej(new Error("aborted"))));
+  await withApi(hang, async () => {
+    const ac = new AbortController();
+    const started = Date.now();
+    const pending = callTool("verse8_credits", { projectDir: os.tmpdir() }, { signal: ac.signal });
+    setTimeout(() => ac.abort(), 20);
+    const r = await pending;
+    assert.equal(JSON.parse(r.content[0].text).error, "upstream_unreachable");
+    assert.ok(Date.now() - started < 2000, "verse8_credits returned on cancel");
+  });
+
+  const dir = verseProject(null);
+  const p = platform({ tools: ["sfx_generate"], callResult: { content: [{ type: "text", text: "Insufficient credits" }], isError: true }, topup: {} });
+  const ac = new AbortController();
+  // The generation fails for lack of credits; the call is cancelled while the balance is read.
+  const route = (c) => {
+    if (c.url.pathname === "/v1/credit/user") {
+      setTimeout(() => ac.abort(), 20);
+      return hang(c);
+    }
+    return p.route(c);
+  };
+  await withApi(route, async () => {
+    const started = Date.now();
+    const r = await callTool("sfx_generate", { prompt: "boom", projectDir: dir }, { signal: ac.signal });
+    assert.ok(Date.now() - started < 2000, "the shortfall read stopped on cancel");
+    assert.match(r.content.at(-1).text, /^Not enough Verse8 credits\. Add credits/);
   });
 });
