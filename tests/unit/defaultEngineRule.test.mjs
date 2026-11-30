@@ -66,15 +66,28 @@ test("SERVER_INSTRUCTIONS: defers the R3F steps to AGENTS.md", () => {
   assert.match(createServer()._instructions, /uses R3F — steps in AGENTS\.md/);
 });
 
-/** Specs of the `bun add` / `bun add -d` commands in the 3D section, as unordered sets. */
-function installSpecs() {
+/** The "## 3D engine" section of the template, up to the skills catalog. Fails if either end is missing. */
+function engineSection() {
   const start = AGENTS_MD_TEMPLATE.indexOf("## 3D engine: R3F by default");
-  const section = AGENTS_MD_TEMPLATE.slice(start, AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}"));
+  const end = AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}");
+  assert.ok(start >= 0 && end > start, `3D engine section not found (start ${start}, end ${end})`);
+  return AGENTS_MD_TEMPLATE.slice(start, end);
+}
+
+/** Raw shell words of the `bun add` / `bun add -d` commands in the 3D section. */
+function installWords() {
+  const words = [];
+  for (const [, dev, args] of engineSection().matchAll(/`bun add( -d)? ([^`]+)`/g)) {
+    for (const word of args.trim().split(/\s+/)) words.push({ dev: Boolean(dev), word });
+  }
+  return words;
+}
+
+/** Specs of the install commands, quotes stripped, as unordered sets. */
+function installSpecs() {
   const deps = new Set();
   const devDeps = new Set();
-  for (const [, dev, specs] of section.matchAll(/`bun add( -d)? ([^`]+)`/g)) {
-    for (const spec of specs.trim().split(/\s+/)) (dev ? devDeps : deps).add(spec);
-  }
+  for (const { dev, word } of installWords()) (dev ? devDeps : deps).add(word.replace(/^"(.*)"$/, "$1"));
   return { deps, devDeps };
 }
 
@@ -92,6 +105,14 @@ test("AGENTS_MD_TEMPLATE: installs exactly the basic-3d-* template ranges, in an
   const { deps, devDeps } = installSpecs();
   assert.deepEqual([...deps].sort(), [...TEMPLATE_DEPS].sort());
   assert.deepEqual([...devDeps].sort(), [...TEMPLATE_DEV_DEPS].sort());
+});
+
+// zsh with `extendedglob` reads an unquoted `^` as a glob and aborts the
+// whole command with "no matches found" before bun runs.
+test("AGENTS_MD_TEMPLATE: install specs with `^` are double-quoted", () => {
+  for (const { word } of installWords()) {
+    if (word.includes("^")) assert.match(word, /^"[^"]+"$/, `${word} must be quoted`);
+  }
 });
 
 test("AGENTS_MD_TEMPLATE: spells out the R3F steps, no Incanto install", () => {
@@ -121,14 +142,10 @@ test("AGENTS_MD_TEMPLATE: points at skills the vendored r3f plugin ships", () =>
 // past it, every byte added here pushes a later rule out. 891 bytes is the
 // section's size before the switch to R3F.
 test("AGENTS_MD_TEMPLATE: the 3D engine section stays within its 891-byte budget", () => {
-  const start = AGENTS_MD_TEMPLATE.indexOf("## 3D engine: R3F by default");
-  const section = AGENTS_MD_TEMPLATE.slice(start, AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}"));
-  const bytes = Buffer.byteLength(section, "utf8");
+  const bytes = Buffer.byteLength(engineSection(), "utf8");
   assert.ok(bytes <= 891, `3D engine section is ${bytes} bytes`);
 });
 
 test("AGENTS_MD_TEMPLATE: the rule precedes the skills catalog and plugin instructions", () => {
-  const rule = AGENTS_MD_TEMPLATE.indexOf("## 3D engine: R3F by default");
-  const catalog = AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}");
-  assert.ok(rule >= 0 && rule < catalog);
+  assert.ok(engineSection().length > 0);
 });

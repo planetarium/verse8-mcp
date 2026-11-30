@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 
-import { applyAttachmentArtifacts } from "../../dist/tools/attach.js";
+import { applyAttachmentArtifacts, attachInputSchema } from "../../dist/tools/attach.js";
 
 // US-M1b pre-extraction guardrail. Asserts that running
 // applyAttachmentArtifacts twice on a fixture verse8 project produces
@@ -126,6 +126,30 @@ test("M1b guardrail: handwritten AGENTS.md / CLAUDE.md preserved (no clobber whe
     assert.equal(r.agentsDoc, "skipped-existing");
     assert.equal(fs.readFileSync(path.join(root, "AGENTS.md"), "utf8"), userAgents);
     assert.equal(fs.readFileSync(path.join(root, "CLAUDE.md"), "utf8"), userClaude);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The re-attach advice (overwriteAgentsDoc: true) must say what it costs:
+// both docs are rewritten, so the flag's description names both.
+test("overwriteAgentsDoc: rewrites both AGENTS.md and CLAUDE.md, and its description says so", () => {
+  const root = setupVerseFixture();
+  try {
+    fs.writeFileSync(path.join(root, "AGENTS.md"), "# my AGENTS.md\n");
+    fs.writeFileSync(path.join(root, "CLAUDE.md"), "# my CLAUDE.md\n");
+    const r = applyAttachmentArtifacts(root, {
+      overwrite: true,
+      projectId: "test",
+      walletAddress: "0xCAFE000000000000000000000000000000000003",
+    });
+    assert.equal(r.agentsDoc, "overwritten");
+    assert.doesNotMatch(fs.readFileSync(path.join(root, "AGENTS.md"), "utf8"), /my AGENTS\.md/);
+    assert.doesNotMatch(fs.readFileSync(path.join(root, "CLAUDE.md"), "utf8"), /my CLAUDE\.md/);
+
+    const description = attachInputSchema.shape.overwriteAgentsDoc.description;
+    assert.match(description, /AGENTS\.md/);
+    assert.match(description, /CLAUDE\.md/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

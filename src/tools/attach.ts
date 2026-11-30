@@ -79,7 +79,7 @@ export const attachInputSchema = z
       .boolean()
       .default(false)
       .describe(
-        "When true, overwrite an existing AGENTS.md with the current verse8-mcp template. Default false preserves user edits.",
+        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost. Default false preserves user edits.",
       ),
     overwriteAllSkills: z
       .boolean()
