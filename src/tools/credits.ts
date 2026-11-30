@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { z } from "zod";
 import {
@@ -14,7 +15,6 @@ import { detectVerseProject } from "../context/verseProject.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import { safeErrorHint } from "../util/redact.js";
 import { isSafeAbsPath } from "../util/safePath.js";
-import { isCreditInsufficientError } from "./projectClone.js";
 import { projectDirField } from "./verseContext.js";
 
 /**
@@ -63,6 +63,27 @@ export function toolCharge(event: CreditEvent): ToolCharge {
   };
 }
 
+/**
+ * How long these credit calls wait on v8-meme-api (`readMs` for
+ * verse8_credits, the rest for the asset-tool hooks). Mutable so tests can
+ * shorten them; nothing else writes it.
+ */
+export const CREDIT_HOOK_TIMEOUTS = { readMs: 15_000, topupMs: 10_000, balanceMs: 5_000 };
+
+/**
+ * Runs `f` with a signal that aborts after `ms`. A plain timer rather than
+ * AbortSignal.timeout, which does not keep the process alive.
+ */
+async function withTimeout<T>(ms: number, f: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
+  try {
+    return await f(ac.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export type CreditsResult =
   | {
       ok: true;
@@ -80,7 +101,9 @@ export async function runCredits(input: CreditsInput, serverCwd: string = proces
   const limit = input.limit ?? 20;
   const settingsUrl = creditSettingsUrl();
   try {
-    const [balance, events] = await Promise.all([getUserCredit(token), getToolUsageEvents(token, page, limit)]);
+    const [balance, events] = await withTimeout(CREDIT_HOOK_TIMEOUTS.readMs, (signal) =>
+      Promise.all([getUserCredit(token, signal), getToolUsageEvents(token, page, limit, signal)]),
+    );
     if (!balance.ok) {
       return {
         ok: false,
@@ -122,26 +145,28 @@ export function isAssetGenerationTool(name: string): boolean {
   return name.endsWith("_generate");
 }
 
-const TOPUP_TIMEOUT_MS = 10_000;
+/** `p`, or null as soon as `signal` aborts (the work behind `p` goes on). */
+function untilAborted<T>(p: Promise<T | null>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.resolve(null);
+  let onAbort = (): void => {};
+  const aborted = new Promise<null>((resolve) => {
+    onAbort = () => resolve(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([p, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
 
 /**
- * The web container calls the jam top-up around every prompt (agent8
- * apps/container-agent/src/credit/jam-topup.ts). Locally only asset
- * generation spends credits, so this runs right before it. Only a Verse8
- * project is scanned — the scan walks the whole folder, and the server's cwd
- * may be anything. Never throws: a refusal (no phone verification / agreement,
- * balance above $5) or a network error just returns null. Returns one line for
- * the tool result when credit was actually added, since nobody is looking at
- * a balance screen locally.
+ * One top-up in flight per jam and account. The server reads the balance and
+ * grants without a lock, so parallel *_generate calls that each POSTed could
+ * each be granted up to the cap; they wait on the same request instead.
  */
-export async function topupJamCreditBeforeGeneration(projectDir: string, token: string): Promise<string | null> {
+const topupsInFlight = new Map<string, Promise<string | null>>();
+
+async function postTopup(jam: "MSU" | "9C", token: string): Promise<string | null> {
   try {
-    // projectDir comes straight from the proxied call's arguments here, not
-    // through a schema, so it gets the same check every local tool applies.
-    if (!isSafeAbsPath(projectDir) || !detectVerseProject(projectDir).isVerse) return null;
-    const jam = resolveJamProject(projectDir);
-    if (!jam) return null;
-    const r = await requestJamTopup(jam, token, AbortSignal.timeout(TOPUP_TIMEOUT_MS));
+    const r = await withTimeout(CREDIT_HOOK_TIMEOUTS.topupMs, (signal) => requestJamTopup(jam, token, signal));
     if (!r.ok || r.data.toppedUp !== true) return null;
     const added = formatCreditUsd(r.data.delta);
     const after = formatCreditUsd(r.data.balanceAfter);
@@ -153,16 +178,66 @@ export async function topupJamCreditBeforeGeneration(projectDir: string, token: 
 }
 
 /**
+ * The web container calls the jam top-up around every prompt (agent8
+ * apps/container-agent/src/credit/jam-topup.ts). Locally only asset
+ * generation spends credits, so this runs right before it. Only a Verse8
+ * project is scanned — the scan walks the whole folder, and the server's cwd
+ * may be anything. Never throws: a refusal (no phone verification / agreement,
+ * balance above $5), a timeout or a network error just returns null. Returns
+ * one line for the tool result when credit was actually added, since nobody
+ * is looking at a balance screen locally; only the call that sent the request
+ * gets it. Returns null at once when `signal` aborts, so a cancelled call can
+ * skip the generation; the caller checks the signal.
+ */
+export async function topupJamCreditBeforeGeneration(
+  projectDir: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    // projectDir comes straight from the proxied call's arguments here, not
+    // through a schema, so it gets the same check every local tool applies.
+    if (!isSafeAbsPath(projectDir) || !detectVerseProject(projectDir).isVerse) return null;
+    const jam = resolveJamProject(projectDir);
+    if (!jam) return null;
+    const key = `${jam}:${createHash("sha256").update(token).digest("hex")}`;
+    let pending = topupsInFlight.get(key);
+    const sent = !pending;
+    if (!pending) {
+      pending = postTopup(jam, token).finally(() => topupsInFlight.delete(key));
+      topupsInFlight.set(key, pending);
+    }
+    const line = await untilAborted(pending, signal);
+    return sent ? line : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A proxied tool failed for lack of Verse8 credits: HTTP 402, or a
+ * credit-specific code or phrase. Narrower than the backend check used for
+ * project creation — upstream text such as "insufficient funds for gas" or an
+ * echoed "recharge" is about something else.
+ */
+export function isProxiedCreditShortfall(status: number, failureText: string): boolean {
+  if (status === 402) return true;
+  return /insufficient[\s_-]*credits?\b|not[\s_-]+enough[\s_-]+credits?\b|out[\s_-]+of[\s_-]+credits?\b|credits?[\s_-]+(?:balance[\s_-]+)?(?:is[\s_-]+|are[\s_-]+)?insufficient/i.test(
+    failureText,
+  );
+}
+
+/**
  * When a proxied call failed for lack of credits, the line to add: current
- * balance (if it can be read) and where to buy more. Null when the failure is
- * about something else.
+ * balance (if it can be read in time) and where to buy more. Null when the
+ * failure is about something else.
  */
 export async function creditShortfallNote(status: number, failureText: string, token: string): Promise<string | null> {
-  if (!isCreditInsufficientError(status, failureText)) return null;
+  if (!isProxiedCreditShortfall(status, failureText)) return null;
   const url = creditSettingsUrl();
   let balance: string | null = null;
   try {
-    const r = await getUserCredit(token);
+    const r = await withTimeout(CREDIT_HOOK_TIMEOUTS.balanceMs, (signal) => getUserCredit(token, signal));
     if (r.ok) balance = formatCreditUsd(r.data.credits ?? "0");
   } catch {
     balance = null;

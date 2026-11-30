@@ -261,6 +261,15 @@ export const CREDITS_TOOL: Tool = {
   inputSchema: zodToJsonSchema(creditsInputSchema),
 };
 
+/**
+ * Tools whose result is about the account rather than the project (balance,
+ * charges across every project): the call log keeps only name and status.
+ */
+const ACCOUNT_PRIVATE_TOOLS = new Set(["verse8_credits"]);
+
+/** Lines appended to proxied results that quote the account balance; never logged. */
+const ACCOUNT_NOTES = new WeakSet<object>();
+
 /** Plain text of a proxied tool's failure, for the credit-shortfall check. */
 function proxiedFailureText(content: unknown, fallback: unknown): string {
   const parts: string[] = [];
@@ -618,8 +627,15 @@ export function createServer(): Server {
         return { content: jsonContent({ error: split.error, hint: split.hint }), isError: true };
       }
       const topupLine = isAssetGenerationTool(name)
-        ? await topupJamCreditBeforeGeneration(split.projectDir ?? cwd, token)
+        ? await topupJamCreditBeforeGeneration(split.projectDir ?? cwd, token, extra.signal)
         : null;
+      // Cancelled while the top-up was pending: the paid generation is not sent.
+      if (extra.signal?.aborted) {
+        return {
+          content: jsonContent({ error: "generation_cancelled", hint: "The call was cancelled before the generation was sent; nothing was generated." }),
+          isError: true,
+        };
+      }
       const withNotes = async (
         result: { content: any[]; isError?: boolean },
         failure: { status: number; text: string } | null,
@@ -631,7 +647,9 @@ export function createServer(): Server {
           if (shortfall) notes.push(shortfall);
         }
         if (notes.length === 0) return result;
-        return { ...result, content: [...result.content, ...notes.map((text) => ({ type: "text", text }))] };
+        const noteItems = notes.map((text) => ({ type: "text", text }));
+        for (const item of noteItems) ACCOUNT_NOTES.add(item);
+        return { ...result, content: [...result.content, ...noteItems] };
       };
 
       const resp = await dispatchTool(name, () =>
@@ -671,8 +689,10 @@ export function createServer(): Server {
     if (shouldLog) {
       try {
         let compactOutput: unknown;
-        if (result && Array.isArray((result as any).content)) {
-          const first = (result as any).content[0];
+        // Account details (balance, charges across all projects) stay out of
+        // the call log, which ends up in pushed checkpoint commit messages.
+        if (result && Array.isArray((result as any).content) && !ACCOUNT_PRIVATE_TOOLS.has(name)) {
+          const first = (result as any).content.find((c: unknown) => !ACCOUNT_NOTES.has(c as object));
           if (first && typeof first.text === "string") {
             const text = first.text;
             // Attempt structured output first; fall back to trimmed text.
@@ -703,8 +723,7 @@ export function createServer(): Server {
           projectDir: argProjectDir ?? cwd,
           name,
           status: (result as any)?.isError ? "error" : "completed",
-          input: args,
-          output: compactOutput,
+          ...(ACCOUNT_PRIVATE_TOOLS.has(name) ? {} : { input: args, output: compactOutput }),
           timestampMs: Date.now(),
         });
       } catch {

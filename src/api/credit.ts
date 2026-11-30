@@ -46,8 +46,9 @@ async function getCredit<T>(
   pathname: string,
   token: string,
   query?: Record<string, string | number | undefined>,
+  signal?: AbortSignal,
 ): Promise<CreditApiResult<T>> {
-  const r = await v8Request<T>("GET", pathname, { token, query });
+  const r = await v8Request<T>("GET", pathname, { token, query, signal });
   if (!r.ok) return { ok: false, status: r.status, body: r.body };
   if (r.data === null || typeof r.data !== "object") {
     return { ok: false, status: r.status, body: "empty or non-JSON response" };
@@ -60,8 +61,8 @@ export interface UserCredit {
   [k: string]: unknown;
 }
 
-export async function getUserCredit(token: string): Promise<CreditApiResult<UserCredit>> {
-  return getCredit<UserCredit>("/v1/credit/user", token);
+export async function getUserCredit(token: string, signal?: AbortSignal): Promise<CreditApiResult<UserCredit>> {
+  return getCredit<UserCredit>("/v1/credit/user", token, undefined, signal);
 }
 
 export interface ToolUsageEvent {
@@ -95,8 +96,9 @@ export async function getToolUsageEvents(
   token: string,
   page: number,
   limit: number,
+  signal?: AbortSignal,
 ): Promise<CreditApiResult<CreditEventsPage>> {
-  return getCredit<CreditEventsPage>("/v1/credit/user/events", token, { eventType: "toolUsage", page, limit });
+  return getCredit<CreditEventsPage>("/v1/credit/user/events", token, { eventType: "toolUsage", page, limit }, signal);
 }
 
 export const JAM_TOPUP_PATHS: Record<Exclude<JamProject, null>, string> = {

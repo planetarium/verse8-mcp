@@ -10,15 +10,18 @@ import * as path from "node:path";
 
 import { formatCreditUsd } from "../../dist/api/credit.js";
 import {
+  CREDIT_HOOK_TIMEOUTS,
   creditShortfallNote,
   isAssetGenerationTool,
   runCredits,
   topupJamCreditBeforeGeneration,
 } from "../../dist/tools/credits.js";
+import { clearLog, peekAll } from "../../dist/util/v8CallLog.js";
 import { createServer } from "../../dist/server.js";
 import { resetProxyCaches } from "../../dist/proxy/forward.js";
 
 const TOKEN = "test-token-credits";
+const AUDIT_LOG = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "verse8-credits-audit-")), "mcp.log");
 
 function json(status, body) {
   return new Response(body === undefined ? "" : JSON.stringify(body), {
@@ -48,11 +51,13 @@ async function withApi(route, f) {
   for (const k of Object.keys(process.env)) if (k.startsWith("VERSE8_")) { saved[k] = process.env[k]; delete process.env[k]; }
   process.env.VERSE8_ACCESS_TOKEN = TOKEN;
   process.env.VERSE8_MCP_PROXIES = "image";
+  // Keep the audit lines these calls write out of the real log.
+  process.env.VERSE8_AUDIT_LOG_PATH = AUDIT_LOG;
   const savedFetch = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const u = new URL(String(url));
-    const call = { url: u, method: init.method ?? "GET", headers: init.headers ?? {}, body: init.body };
+    const call = { url: u, method: init.method ?? "GET", headers: init.headers ?? {}, body: init.body, signal: init.signal };
     calls.push(call);
     return route(call);
   };
@@ -271,9 +276,9 @@ async function inCwd(dir, f) {
   }
 }
 
-async function callTool(name, args) {
+async function callTool(name, args, extra = {}) {
   const call = createServer()._requestHandlers.get("tools/call");
-  return call({ method: "tools/call", params: { name, arguments: args } }, {});
+  return call({ method: "tools/call", params: { name, arguments: args } }, extra);
 }
 
 test("proxied *_generate in a jam project: top-up runs before the generation and its line is appended", async () => {
@@ -407,4 +412,170 @@ test("verse8_credits is listed once logged in", async () => {
     assert.ok(t);
     assert.ok(t.description.length <= 2048);
   });
+});
+
+test("the audit log of these tests goes to a temp file, not the real one", async () => {
+  await withApi(({ url }) => (url.pathname === "/v1/credit/user" ? json(200, { credits: "1" }) : json(200, { events: [] })), async () => {
+    assert.equal(process.env.VERSE8_AUDIT_LOG_PATH, AUDIT_LOG);
+    await callTool("verse8_credits", { projectDir: os.tmpdir() });
+  });
+  assert.match(fs.readFileSync(AUDIT_LOG, "utf8"), /"tool":"verse8_credits"/);
+});
+
+/** Route for a jam top-up whose answer waits until `release()` is called. */
+function slowTopup(topup) {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const posts = [];
+  const route = async ({ url, init }) => {
+    if (url.pathname.endsWith("/credit/topup")) {
+      posts.push(url.pathname);
+      await gate;
+      return json(200, topup);
+    }
+    return json(404, {});
+  };
+  return { route, posts, release: () => release() };
+}
+
+test("parallel *_generate calls in one jam share a single top-up request; only one result gets the line", async () => {
+  const dir = verseProject("MSU");
+  const t = slowTopup({ toppedUp: true, balanceBefore: "0", balanceAfter: "10000000000", delta: "10000000000" });
+  await withApi(t.route, async () => {
+    const all = Promise.all([1, 2, 3].map(() => topupJamCreditBeforeGeneration(dir, TOKEN)));
+    await new Promise((r) => setTimeout(r, 20));
+    t.release();
+    const lines = await all;
+    assert.deepEqual(t.posts, ["/v1/msu/credit/topup"]);
+    assert.equal(lines.filter(Boolean).length, 1);
+    // Once settled, the next call asks again.
+    await topupJamCreditBeforeGeneration(dir, TOKEN);
+    assert.equal(t.posts.length, 2);
+  });
+});
+
+test("a top-up that does not answer in time is dropped and the generation goes on", async () => {
+  const dir = verseProject("9C");
+  const p = platform({ tools: ["sfx_generate"], callResult: { content: [{ type: "text", text: "ok" }] }, topup: {} });
+  const route = (c) => (c.url.pathname.endsWith("/credit/topup") ? new Promise((_, rej) => c.signal?.addEventListener("abort", () => rej(new Error("aborted")))) : p.route(c));
+  const saved = { ...CREDIT_HOOK_TIMEOUTS };
+  CREDIT_HOOK_TIMEOUTS.topupMs = 50;
+  try {
+    await withApi(route, async () => {
+      const r = await callTool("sfx_generate", { prompt: "boom", projectDir: dir });
+      assert.equal(r.isError, false);
+      assert.deepEqual(p.order, ["tools/call:sfx_generate"]);
+      assert.equal(r.content.length, 1);
+    });
+  } finally {
+    Object.assign(CREDIT_HOOK_TIMEOUTS, saved);
+  }
+});
+
+test("a call cancelled while its top-up is pending does not send the generation", async () => {
+  const dir = verseProject("MSU");
+  const p = platform({ tools: ["image_asset_generate"], callResult: { content: [{ type: "text", text: "ok" }] }, topup: {} });
+  const t = slowTopup({ toppedUp: false });
+  const route = (c) => (c.url.pathname.endsWith("/credit/topup") ? t.route(c) : p.route(c));
+  await withApi(route, async () => {
+    const ac = new AbortController();
+    const pending = callTool("image_asset_generate", { prompt: "a sword", projectDir: dir }, { signal: ac.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    ac.abort();
+    // The top-up answers later; a call that still waited on it would only
+    // go on then (and send the generation).
+    const later = setTimeout(t.release, 200);
+    const r = await pending;
+    clearTimeout(later);
+    t.release();
+    assert.equal(r.isError, true);
+    assert.equal(JSON.parse(r.content[0].text).error, "generation_cancelled");
+    assert.deepEqual(p.order, []);
+  });
+});
+
+test("shortfall note: a balance read that fails or hangs still gives the link, without a balance", async () => {
+  const saved = { ...CREDIT_HOOK_TIMEOUTS };
+  CREDIT_HOOK_TIMEOUTS.balanceMs = 50;
+  try {
+    await withApi(() => json(500, { message: "down" }), async () => {
+      const note = await creditShortfallNote(402, "payment required", TOKEN);
+      assert.match(note, /^Not enough Verse8 credits\. Add credits in the browser at https:\/\/verse8\.io\/settings/);
+    });
+    await withApi((c) => new Promise((_, rej) => c.signal?.addEventListener("abort", () => rej(new Error("aborted")))), async () => {
+      const started = Date.now();
+      const note = await creditShortfallNote(402, "payment required", TOKEN);
+      assert.ok(Date.now() - started < 2000);
+      assert.match(note, /^Not enough Verse8 credits\. Add credits/);
+    });
+  } finally {
+    Object.assign(CREDIT_HOOK_TIMEOUTS, saved);
+  }
+});
+
+test("shortfall note on the proxy path: 402 and credit-specific codes only", async () => {
+  await withApi(({ url }) => (url.pathname === "/v1/credit/user" ? json(200, { credits: "0" }) : json(404, {})), async () => {
+    assert.match(await creditShortfallNote(0, '{"error":"INSUFFICIENT_CREDITS"}', TOKEN), /Not enough Verse8 credits/);
+    assert.match(await creditShortfallNote(0, "Credit balance is insufficient", TOKEN), /Not enough Verse8 credits/);
+    assert.equal(await creditShortfallNote(0, "insufficient funds for gas * price + value", TOKEN), null);
+    assert.equal(await creditShortfallNote(0, 'echo: "recharge the battery"', TOKEN), null);
+    assert.equal(await creditShortfallNote(0, "top up the water tank", TOKEN), null);
+  });
+});
+
+test("proxied HTTP 402 gets the balance and the settings link", async () => {
+  const dir = verseProject(null);
+  const route = ({ url, body }) => {
+    if (url.host === "v8-meme-api.verse8.io") return url.pathname === "/v1/credit/user" ? json(200, { credits: "20000000" }) : json(404, {});
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") return json(200, { jsonrpc: "2.0", id: msg.id, result: {} });
+    if (msg.method === "notifications/initialized") return new Response("", { status: 202 });
+    if (msg.method === "tools/list") return json(200, { jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "sfx_generate", inputSchema: { type: "object" } }] } });
+    return new Response("Payment Required", { status: 402 });
+  };
+  await withApi(route, async () => {
+    const r = await callTool("sfx_generate", { prompt: "boom", projectDir: dir });
+    assert.equal(r.isError, true);
+    assert.match(r.content.at(-1).text, /^Not enough Verse8 credits \(balance \$0\.02\)\. Add credits in the browser at https:\/\/verse8\.io\/settings/);
+  });
+});
+
+test("account details stay out of the call log that checkpoint commits carry", async () => {
+  clearLog();
+  const dir = verseProject("MSU");
+  // verse8_credits: name and status only.
+  await withApi(({ url }) => (url.pathname === "/v1/credit/user" ? json(200, { credits: "7250000000" }) : json(200, { total: 1, events: [] })), async () => {
+    await callTool("verse8_credits", { projectDir: dir });
+  });
+  // A proxied generation whose result is only the account lines (empty upstream content).
+  const p = platform({
+    tools: ["image_asset_generate"],
+    callResult: { content: [], isError: true },
+    topup: { toppedUp: true, balanceBefore: "0", balanceAfter: "10000000000", delta: "10000000000" },
+    credits: "7250000000",
+  });
+  await withApi(p.route, async () => {
+    const r = await callTool("image_asset_generate", { prompt: "a sword", projectDir: dir });
+    assert.match(r.content.map((c) => c.text).join("\n"), /balance now \$10\.00/);
+  });
+  const log = peekAll(dir);
+  assert.deepEqual(log.map((e) => e.name), ["verse8_credits", "image_asset_generate"]);
+  assert.deepEqual(Object.keys(log[0]).sort(), ["name", "status", "timestampMs"]);
+  const text = JSON.stringify(log);
+  assert.doesNotMatch(text, /7\.25|10\.00|Topped up|Not enough Verse8 credits/);
+  clearLog();
+});
+
+test("verse8_credits gives up on a credit API that does not answer", async () => {
+  const saved = { ...CREDIT_HOOK_TIMEOUTS };
+  CREDIT_HOOK_TIMEOUTS.readMs = 50;
+  try {
+    await withApi((c) => new Promise((_, rej) => c.signal?.addEventListener("abort", () => rej(new Error("aborted")))), async () => {
+      const r = await runCredits({}, os.tmpdir());
+      assert.equal(r.ok, false);
+      assert.equal(r.error, "upstream_unreachable");
+    });
+  } finally {
+    Object.assign(CREDIT_HOOK_TIMEOUTS, saved);
+  }
 });
