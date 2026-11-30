@@ -49,7 +49,8 @@ function tmpDir() {
 /**
  * Runs f with a mocked agent8-backend holding `tokens` (mutable) and a login.
  * `deleteAnswer`: a status the DELETE answers with (without acting), "throw"
- * for a dropped connection, or "garbled" for a 200 whose body is not JSON.
+ * for a dropped connection, "broken" for a 200 whose body stream breaks off,
+ * or "garbled" for a 200 whose body is not JSON.
  * VERSE8_CREATE_URL is cleared so the web editor addresses are the defaults.
  */
 async function withBackend(f, { listStatus = 200, deleteAnswer } = {}) {
@@ -69,6 +70,16 @@ async function withBackend(f, { listStatus = 200, deleteAnswer } = {}) {
     if (method === "DELETE") {
       if (deleteAnswer === "throw") throw new TypeError("fetch failed: socket hang up");
       if (deleteAnswer === "garbled") return new Response("<html>gateway</html>", { status: 200 });
+      if (deleteAnswer === "broken") {
+        // 200 and headers arrive, then the body stream breaks off: reading it throws.
+        const body = new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('{"success":tr'));
+            c.error(new TypeError("terminated: other side closed"));
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
       if (deleteAnswer !== undefined) return json(deleteAnswer, { success: false, message: `Failed to revoke project access token: injected ${deleteAnswer}` });
       const b = JSON.parse(init.body);
       if (b.tokenId) {
@@ -401,8 +412,8 @@ test("revoke: a call the host cancels while the target is read again sends no DE
   });
 });
 
-test("a DELETE that may have gone through says so (5xx, dropped connection, unreadable 2xx); a 4xx does not", async () => {
-  for (const [answer, may] of [[500, true], [502, true], ["throw", true], ["garbled", true], [403, false], [400, false]]) {
+test("a DELETE that may have gone through says so (5xx, dropped connection, a body that breaks off, unreadable 2xx), about the chosen token or all; a 4xx does not", async () => {
+  for (const [answer, may] of [[500, true], [502, true], ["throw", true], ["broken", true], ["garbled", true], [403, false], [400, false]]) {
     for (const action of ["revoke", "revoke_all"]) {
       await withBackend(async () => {
         const args = action === "revoke" ? { action, tokenId: 30 } : { action };
@@ -410,8 +421,11 @@ test("a DELETE that may have gone through says so (5xx, dropped connection, unre
         const r = await run({ ...args, planId: pre.planId }, hostThat(RUN));
         assert.equal(r.ok, false, `${action} ${answer}`);
         assert.equal(r.mayHaveRevoked === true, may, `${action} ${answer}: ${JSON.stringify(r)}`);
-        if (may) assert.match(r.hint, /Some or all of the tokens may already be revoked: call action list before anything else/);
-        else assert.doesNotMatch(r.hint, /may already be revoked/);
+        if (!may) assert.doesNotMatch(r.hint, /may already be revoked/);
+        else if (action === "revoke") {
+          assert.match(r.hint, /Token 30 may already be revoked: call action list before anything else/);
+          assert.doesNotMatch(r.hint, /Some or all/);
+        } else assert.match(r.hint, /Some or all of the tokens may already be revoked: call action list before anything else/);
       }, { deleteAnswer: answer });
     }
   }
@@ -427,17 +441,32 @@ test("revoke_all: the result says its count is as read just before, and tokens g
 });
 
 test("revoke_all prompt: the project path and names in full, CI / automation named, and the way back is a new folder", async () => {
-  await withBackend(async () => {
+  await withBackend(async (_calls, tokens) => {
+    // Longer than the 80 characters a cut value keeps (names are capped at 100 when read).
+    const longName = `ci-deploy-${"n".repeat(85)}`;
+    tokens.push(entry(29, longName, "2026-10-30T01:00:00.000Z"));
     const long = `someone/${"g".repeat(90)}`;
     const pre = await runGitTokens(gitTokensInputSchema.parse({ action: "revoke_all", project: long }), tmpDir());
     assert.ok(pre.confirmation.includes(`Project: "${long}"`), pre.confirmation);
+    assert.ok(pre.confirmation.includes(`"${longName}" (created 2026-10-30`), pre.confirmation);
     assert.match(pre.confirmation, /any CI job or automation that uses one of these tokens \(one made by hand with repository read and write counts too\) stops working/);
     assert.match(pre.confirmation, /clone the project again with verse8_open_project into another targetDir and carry over any work that was not pushed/);
     assert.doesNotMatch(pre.confirmation, /clone it again with verse8_open_project\)/);
-    assert.ok(pre.warnings.some((w) => /CI job or automation/.test(w)));
+    assert.ok(pre.warnings.some((w) => /one made by hand with repository read and write counts too/.test(w)), JSON.stringify(pre.warnings));
     const one = await run({ action: "revoke", tokenId: 30 });
     assert.match(one.warnings[0], /into another targetDir/);
   });
+});
+
+test("revoking ONE token names CI / automation too, as do the list and the tool description", async () => {
+  await withBackend(async () => {
+    const one = await run({ action: "revoke", tokenId: 30 });
+    assert.match(one.warnings[0], /any CI job or automation that uses it stops working/);
+    const list = await run({ action: "list" });
+    assert.match(list.note, /any CI job or automation that uses it stops working/);
+  });
+  const { GIT_TOKENS_TOOL } = await import("../../dist/server.js");
+  assert.match(GIT_TOKENS_TOOL.description, /A revoked token stops every folder cloned with it, on any machine, from pushing and pulling, and any CI or automation using it/);
 });
 
 test("list: tokens without an id are not pointed to the web editor (its per-token Revoke would revoke all)", async () => {

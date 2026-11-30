@@ -162,25 +162,50 @@ async function readTokens(projectPath: string, token: string): Promise<({ ok: tr
   return { ok: true, ...p };
 }
 
-/** What a revoked token breaks — said with every revoke preview. */
-const CUTS_OFF = `Every folder cloned with a revoked token — on this machine or another — can no longer push or pull, and a revoked token cannot be restored; ${GIT_TOKENS_RECLONE}.`;
+/**
+ * What a revoked token breaks — said with every revoke preview, one token or
+ * all, and with the list. A token chosen from the list may be one made by
+ * hand for CI, so automation is named for one token too, not only for all.
+ */
+const CUTS_OFF = `Every folder cloned with a revoked token — on this machine or another — can no longer push or pull, any CI job or automation that uses it stops working, and a revoked token cannot be restored; ${GIT_TOKENS_RECLONE}.`;
+
+/** Which tokens a DELETE was for, as its failure names them. */
+type DeleteScope = { tokenId: number } | "all";
 
 /**
  * A DELETE that did not come back as a clear success may still have revoked:
  * the backend's revoke-all revokes token by token in parallel and answers 500
- * when one of them fails, a dropped connection loses the answer to a revoke
- * that went through, and a 2xx body this tool cannot read says nothing
- * either way. Those cases say so; a 4xx (refused before acting) does not.
+ * when one of them fails, a dropped connection — or a body that breaks off
+ * after the status line — loses the answer to a revoke that went through, and
+ * a 2xx body this tool cannot read says nothing either way. Those cases say
+ * so, about the token that was chosen or about all of them; a 4xx (refused
+ * before acting) does not.
  */
-function deleteFail(what: string, r: Extract<ApiResult<unknown>, { ok: false }>): OpFail {
+function deleteFail(scope: DeleteScope, r: Extract<ApiResult<unknown>, { ok: false }>): OpFail {
+  const what = `DELETE /api/gitlab/project-access-token (${scope === "all" ? "all tokens" : `token ${scope.tokenId}`})`;
   const f = backendFail(what, r);
   const unclear = r.status === 0 || r.status >= 500 || (r.status >= 200 && r.status < 300);
   if (!unclear) return f;
+  const which = scope === "all" ? "Some or all of the tokens may already be revoked" : `Token ${scope.tokenId} may already be revoked`;
   return {
     ...f,
     mayHaveRevoked: true,
-    hint: `${f.hint} Some or all of the tokens may already be revoked: call action list before anything else, and do not repeat the revoke blindly.`,
+    hint: `${f.hint} ${which}: call action list before anything else, and do not repeat the revoke blindly.`,
   };
+}
+
+/**
+ * Sends a DELETE and turns anything it throws into a failed answer with
+ * status 0, so it reaches deleteFail: once the request may have left, no
+ * failure — reading the body included (agent8Backend reads it outside its
+ * own fetch guard) — may come back without saying the tokens may be gone.
+ */
+async function sendDelete(send: () => Promise<ApiResult<Record<string, unknown>>>): Promise<ApiResult<Record<string, unknown>>> {
+  try {
+    return await send();
+  } catch (e) {
+    return { ok: false, status: 0, body: safeErrorHint(e) };
+  }
 }
 
 /** Stops a revoke the host gave up on (its tool timeout) before the DELETE, which cannot be undone. */
@@ -304,8 +329,8 @@ async function runRevoke(input: GitTokensInput, projectPath: string, token: stri
   if (!isApproved(gate)) return gate;
   const cancelled = cancelledBeforeDelete(host);
   if (cancelled) return cancelled;
-  const r = await revokeProjectAccessToken(projectPath, t.tokenId, token);
-  if (!r.ok) return deleteFail(`DELETE /api/gitlab/project-access-token (token ${t.tokenId})`, r);
+  const r = await sendDelete(() => revokeProjectAccessToken(projectPath, t.tokenId, token));
+  if (!r.ok) return deleteFail({ tokenId: t.tokenId }, r);
   return { ok: true, action: "revoke", dryRun: false, projectPath, revoked: t };
 }
 
@@ -349,8 +374,8 @@ async function runRevokeAll(input: GitTokensInput, projectPath: string, token: s
   if (!isApproved(gate)) return gate;
   const cancelled = cancelledBeforeDelete(host);
   if (cancelled) return cancelled;
-  const r = await revokeAllProjectAccessTokens(projectPath, token);
-  if (!r.ok) return deleteFail("DELETE /api/gitlab/project-access-token (all tokens)", r);
+  const r = await sendDelete(() => revokeAllProjectAccessTokens(projectPath, token));
+  if (!r.ok) return deleteFail("all", r);
   return {
     ok: true,
     action: "revoke_all",
