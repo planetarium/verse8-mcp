@@ -28,6 +28,8 @@ import { gameserverInputSchema, runGameserver } from "./tools/gameserver.js";
 import { deployStatusInputSchema, runDeployStatus } from "./tools/deployStatus.js";
 import { runVerseOps, verseOpsInputSchema } from "./tools/verseOps.js";
 import { runVxShop, vxShopInputSchema } from "./tools/vxShop.js";
+import { gitTokensInputSchema, runGitTokens } from "./tools/gitTokens.js";
+import { assetsInputSchema, runAssets } from "./tools/assets.js";
 import type { ConfirmHost } from "./tools/creatorOps.js";
 import {
   runUploadAsset,
@@ -114,7 +116,7 @@ const SERVER_INSTRUCTIONS = `@verse8/mcp is attached. MANDATORY for this session
 
 7) **Deploy / publish** → \`verse8_deploy\` (\`dryRun: true\` first, then confirm — it is public). NEVER deploy via Bash. A push deploys nothing, whatever a skill says: \`verse8_preview\` deploys the server for testing.
 
-8) **3D engine: Incanto by default.** On \`vibe-starter-3d\`, \`vibe-starter-3d-environment\`, \`@react-three/fiber\` or \`incanto\`? Keep it; never add a second 3D engine. A 3D game with none of those (nor \`three\`) uses Incanto — steps in AGENTS.md.
+8) **3D engine: R3F by default.** On \`vibe-starter-3d\`, \`vibe-starter-3d-environment\`, \`@react-three/fiber\` or \`incanto\`? Keep it; never add a second 3D engine. A 3D game with none of those (nor \`three\`) uses R3F — steps in AGENTS.md.
 
 Violating any of 2–5 will either corrupt git state (rejected commit), desynchronize preview from repo (2 and 3), or silently lose the V8 metadata that Verse8 tooling depends on.`;
 
@@ -192,8 +194,15 @@ const PREVIEW_TOOL: Tool = {
 const UPLOAD_ASSET_TOOL: Tool = {
   name: "verse8_upload_asset",
   description:
-    "Upload a local file (image / audio / video / 3D / font / small text) to the Verse8 CDN via agent8-backend /api/upload-attachment. Pass `filePath` (absolute or relative to projectDir) + `cdnPath` (relative subpath under the verse, e.g. 'assets/images' / 'assets/3d/characters' / 'assets/audio'). Returns `{ url, filename, cdnPath, verse, sizeBytes, contentType }` where `url` is the public https://agent8-games.verse8.io/<verse>/<cdnPath>/<server-assigned-filename>. IMPORTANT: the V8 asset convention is driven by `src/assets.json` — before calling this tool, read the project's manifest to match existing URL-path patterns (each template uses its own scheme such as `assets/3d/animations/mixamorig/`); and AFTER upload, register the returned url into `src/assets.json` so it is actually consumed by the runtime. Allowed extensions: png/jpg/jpeg/gif/svg/webp/glb/gltf/vrm/mp3/wav/ogg/m4a/mp4/webm/mov/ttf/otf/woff/woff2/txt/md/json/csv/xml. Requires a logged-in Verse8 project run through `verse8_attach` (uses VITE_AGENT8_VERSE from .env).",
+    "Upload a local file (image / audio / video / 3D / font / small text) to the Verse8 CDN via agent8-backend /api/upload-attachment. Pass `filePath` (absolute or relative to projectDir) + `cdnPath` (relative subpath under the verse, e.g. 'assets/images' / 'assets/3d/characters' / 'assets/audio'). Returns `{ url, filename, cdnPath, verse, sizeBytes, contentType }` where `url` is the public https://agent8-games.verse8.io/<verse>/<cdnPath>/<server-assigned-filename>. IMPORTANT: the V8 asset convention is driven by `src/assets.json` — before calling this tool, read the project's manifest to match existing URL-path patterns (each template uses its own scheme such as `assets/3d/animations/mixamorig/`); and AFTER upload, register the returned url into `src/assets.json` so it is actually consumed by the runtime. Allowed extensions: png/jpg/jpeg/gif/svg/webp/glb/gltf/vrm/mp3/wav/ogg/m4a/mp4/webm/mov/ttf/otf/woff/woff2/txt/md/json/csv/xml. Requires a logged-in Verse8 project run through `verse8_attach` (uses VITE_AGENT8_VERSE from .env). To upload several files AND register them in src/assets.json in one call, use verse8_assets action upload instead.",
   inputSchema: zodToJsonSchema(uploadAssetInputSchema),
+};
+
+export const ASSETS_TOOL: Tool = {
+  name: "verse8_assets",
+  description:
+    "The web editor's asset panel. search: find ready-made assets in the Verse8 asset library by `category` (2d, 2d/sprite_characters, 3d, 3d/characters, 3d/objects, 3d/monsters, 3d/polyhaven, 3d/vehicles, 3d/weapons, 3d/textures) and optional `keyword`, 20 per `page`; returns items {id, url, description, metadata} and pagination. add: put items from a search (`ids`) into src/assets.json under `categoryPath` (e.g. [\"3d\",\"characters\"]). upload: upload local `files` (same allowlist as verse8_upload_asset) to CDN folder assets/<categoryPath>, register each in src/assets.json under `categoryPath`, and record the upload activity. Entries use the web editor's shape (key <name>_<timestamp>_<n>, {url, description, metadata}); existing entries are kept, and a categoryPath that runs into an existing asset is refused. Read src/assets.json first and reuse its categories. Prefer a library asset before generating a new one. Upload registers each file in src/assets.json as soon as it is uploaded and records the upload activity once at the end; an account refusal (HTTP 401/402/403) or a manifest that cannot be written stops the batch. Retrying with a result: send again only the files in `failed` and `notAttempted`; files in `uploaded` are on the CDN but not registered, so add them to src/assets.json by their URL instead. A file reported `upload_status_unknown` (cut off mid-send) may already be on the CDN, and sending it again can leave a second copy there. Retrying without a result (timed out or cancelled): read src/assets.json first; this call's entries have keys `<name>_<ms>_<n>` with a timestamp from this call, so an older entry with the same file name does not mean the new file was uploaded.",
+  inputSchema: zodToJsonSchema(assetsInputSchema),
 };
 
 export const DEPLOY_TOOL: Tool = {
@@ -227,8 +236,15 @@ export const VERSE_OPS_TOOL: Tool = {
 export const VXSHOP_TOOL: Tool = {
   name: "verse8_vxshop",
   description:
-    "VX Shop items of this project's verse (the creator page's VX Shop tab). list: seller approval + items with their purchase limits. sales: purchases and disputes. revenue: VX totals / refunds for a period. archive: archive / restore an item. dispute: answer a buyer dispute (the buyer is notified; no refund). upsert: create an item (productId, name, price in VX, stock required; created hidden unless isActive) or edit one by itemId (name, price, stock, image, description, metadata object, purchase limits, on-sale flag). upsert, archive and dispute PREVIEW by default (`changes` / `body` and a `planId`) and change nothing — price and on-sale changes affect real purchases, so show the preview to the user; after they approve, call again with the same arguments plus that planId. It runs only if nothing changed since the preview — otherwise `plan_mismatch` (says what changed): preview again. Starting a sale (an edit that puts the item on sale: on-sale flag, restore, sale dates, or stock from 0 on an item on sale; stock 0 does not take an item off sale) and repricing an item on sale or scheduled (preview says `runCondition: user_confirm`) also open the host's own confirmation prompt when called with the planId, and run only if the user chooses Run there and nothing changed meanwhile; `user_cancelled` / `confirm_unavailable` mean nothing changed — relay the hint, do not retry. Editing keeps the current purchase limits unless you change or clear them. Refused when the account is not an approved VX seller. The game's code sells an item by its productId.",
+    "VX Shop items of this project's verse. To sell a game item use this; never ask the user to register it on the web and paste its Product ID (overrides the vx-shop-impl skill's Step 0): (1) list — not a seller: tell the user where to apply (applyUrl) and stop; needsPublish: the game must be published first (tell the user, never deploy yourself); an item they already made (list with its productId: all pages, archived too; a plain list is 20 a page, no archived unless includeArchived): show its values and use it (archived: restore with archive, archived: false — with isActive true that starts the sale); (2) else propose productId, name, price, stock, limits and on their yes create it hidden (preview, then planId); (3) put the returned productId in getItem / buyItem always, and grant it in $onItemPurchased (or the external receiver, for external-only delivery); (4) starting the sale is a later edit the user confirms — if the grant is not live on the published game yet, say a deploy is needed, deploy only if they ask. Also: sales, revenue, archive (archive / restore), dispute (answer a buyer: notified, no refund). upsert: create (productId, name, price in VX, stock required; hidden unless isActive) or edit one by itemId (any field but productId; metadata is an object). upsert, archive and dispute PREVIEW by default (`changes` / `body` and a `planId`) and change nothing — show the preview to the user; once they approve, call again with the same arguments plus that planId. Anything changed since the preview → `plan_mismatch` (says what): preview again. Starting a sale (on-sale flag, restore, sale dates, or stock from 0 on an item on sale) and repricing an item on sale or scheduled (preview says `runCondition: user_confirm`) also open the host's own confirmation prompt on the planId call and run only if the user picks Run and nothing changed meanwhile; `user_cancelled` / `confirm_unavailable`: nothing changed — relay the hint, do not retry. Edits keep the purchase limits unless changed or cleared.",
   inputSchema: zodToJsonSchema(vxShopInputSchema),
+};
+
+export const GIT_TOKENS_TOOL: Tool = {
+  name: "verse8_git_tokens",
+  description:
+    "The project's Git access tokens — the ones verse8_open_project and verse8_new_project_confirm take (one per call; a project holds only a few at once, each for 30 days), the same list as the web editor's Git Clone menu. `project` = owner/game-slug, the web editor URL or a gitlab.verse8.io URL (default: projectDir's origin). list: each active token's tokenId, name, createdAt, expiresAt, daysLeft — never the token value — and `activeCount`; tokens the server sent without an id are counted under `unidentified` (only revoke_all reaches them). revoke: revoke ONE token by tokenId; previews first (nothing changes; returns a planId) — let the user pick the token from the list, never pick it for them, and run with the planId after they approve. revoke_all: revoke EVERY token of the project; previews first, and when called with the planId the host asks the user in its own prompt and it runs only if they choose Run there; use it only when the user asks to revoke all; it also revokes tokens made by hand with repository read/write, so CI or automation using them stops. An argument the action does not use (tokenId on list / revoke_all, planId on list) is refused as `invalid_input`, never ignored. A revoked token stops every folder cloned with it, on any machine, from pushing and pulling, and any CI or automation using it; it cannot be restored. `plan_mismatch`: the tokens changed since the preview — preview again. `user_cancelled` / `confirm_unavailable`: nothing was revoked — relay the hint, do not retry.",
+  inputSchema: zodToJsonSchema(gitTokensInputSchema),
 };
 
 const UPLOAD_THUMBNAIL_TOOL: Tool = {
@@ -347,6 +363,7 @@ export function createServer(): Server {
       tools.push(CHECKPOINT_TOOL);
       tools.push(PREVIEW_TOOL);
       tools.push(UPLOAD_ASSET_TOOL);
+      tools.push(ASSETS_TOOL);
       tools.push(UPLOAD_THUMBNAIL_TOOL);
       tools.push(DEPLOY_TOOL);
       tools.push(GAMESERVER_TOOL);
@@ -354,6 +371,7 @@ export function createServer(): Server {
       tools.push(VERSE_OPS_TOOL);
       tools.push(VXSHOP_TOOL);
       tools.push(CREDITS_TOOL);
+      tools.push(GIT_TOKENS_TOOL);
       const imageTools = await discoverImageTools(token);
       for (const t of imageTools) {
         tools.push(imageToolToMcpTool(t));
@@ -491,6 +509,13 @@ export function createServer(): Server {
         return { content: jsonContent(result), isError: !result.ok };
       }
 
+      if (name === "verse8_assets") {
+        const parsed = assetsInputSchema.parse(args ?? {});
+        const pd = parsed.projectDir ?? cwd;
+        const result = await dispatchTool(name, () => runAssets(parsed, cwd, extra.signal), { projectDir: pd });
+        return { content: jsonContent(result), isError: !result.ok };
+      }
+
       if (name === "verse8_upload_thumbnail") {
         const parsed = uploadThumbnailInputSchema.parse(args ?? {});
         const pd = parsed.projectDir ?? cwd;
@@ -543,6 +568,13 @@ export function createServer(): Server {
         const parsed = creditsInputSchema.parse(args ?? {});
         const pd = parsed.projectDir ?? cwd;
         const result = await dispatchTool(name, () => runCredits(parsed, cwd), { projectDir: pd });
+        return { content: jsonContent(result), isError: !result.ok };
+      }
+
+      if (name === "verse8_git_tokens") {
+        const parsed = gitTokensInputSchema.parse(args ?? {});
+        const pd = parsed.projectDir ?? cwd;
+        const result = await dispatchTool(name, () => runGitTokens(parsed, cwd, confirmHostFor(extra.signal)), { projectDir: pd });
         return { content: jsonContent(result), isError: !result.ok };
       }
 

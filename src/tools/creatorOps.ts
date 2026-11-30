@@ -3,12 +3,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { redactHead, safeErrorHint, safeHint } from "../util/redact.js";
-import { getCreateBaseUrl } from "./preview.js";
+import { buildWebEditorLink, getCreateBaseUrl } from "./preview.js";
 import { getVerse8WebBaseUrl } from "../api/verse8Web.js";
 import { rejectedTokenHint, type TokenWhere } from "../context/token.js";
 
 /**
- * Shared pieces of the creator-operation tools (verse8_verse, verse8_vxshop):
+ * Shared pieces of the creator-operation tools (verse8_verse, verse8_vxshop,
+ * verse8_git_tokens):
  * error mapping for v8-meme-api answers, the plan gate every changing
  * action goes through, and the table of what each action needs to run
  * (RUN_RULES) with the user confirmation the gate asks for.
@@ -400,6 +401,51 @@ const deployPortal = (p: Plan): string =>
 const commentPortal = (p: Plan): string =>
   `the game's page: ${getVerse8WebBaseUrl()}/${encodeURIComponent(String(p.target.verseId ?? ""))} (open the comments and press the trash button next to the comment)`;
 const SALE_UNDO = "Undo: you can stop the sale or change the price again; purchases already made stay as they are";
+// The web editor's Git Clone menu lists the project's tokens with a Revoke
+// button each and a Revoke-all (agent8 HeaderGitCloneButton).
+const gitTokensPortal = (p: Plan): string =>
+  `the web editor: ${buildWebEditorLink(String(p.target.projectPath ?? "")).url} (open the Git Clone menu and revoke the tokens there)`;
+/**
+ * "name (created …, expires …)" of each token a revoke_all plan holds. The
+ * count is every active token the backend listed — the ones without an id
+ * (`unidentified`) too, since the backend's revoke-all revokes them — and a
+ * token with no id or no name is said to be one that cannot be told apart,
+ * never left out of the prompt.
+ */
+function gitTokensConfirm(p: Plan): ConfirmText {
+  const list = (k: string): Array<Record<string, unknown>> => (Array.isArray(rec(p.state)[k]) ? (rec(p.state)[k] as unknown[]).map(rec) : []);
+  const tokens = list("tokens");
+  const unidentified = list("unidentified");
+  const total = tokens.length + unidentified.length;
+  const day = (v: unknown): string => (typeof v === "string" && v.length > 0 ? v.slice(0, 10) : "unknown");
+  const dates = (t: Record<string, unknown>): string => `created ${day(t.createdAt)}, expires ${day(t.expiresAt)}`;
+  const named = (t: Record<string, unknown>): boolean => typeof t.name === "string" && t.name.length > 0;
+  // Names and the project path in full: they are what tells the user which
+  // tokens and which project this is (names are at most 100 characters).
+  const each = tokens.map((t) => (named(t) ? `${full(t.name)} (${dates(t)})` : `1 token that cannot be told apart (id ${t.tokenId}, no name; ${dates(t)})`));
+  if (unidentified.length > 0) {
+    const n = unidentified.length;
+    each.push(`${n} token${n === 1 ? "" : "s"} that cannot be told apart (no id from the server; ${unidentified.map((t) => (named(t) ? `${full(t.name)}, ` : "") + dates(t)).join(" / ")})`);
+  }
+  return {
+    question: "Revoke EVERY Git access token of this project?",
+    target: `Project: ${full(p.target.projectPath)}`,
+    // The backend revokes every active token with repository read and write,
+    // not only the ones Verse8 granted (agent8 isActiveProjectAccessToken).
+    change: `Revokes all ${total} active token${total === 1 ? "" : "s"}: ${each.join(", ")}; every folder cloned with them, on this machine or another, can no longer push or pull, and ${GIT_TOKENS_AUTOMATION}`,
+    undo: `Undo: none — a revoked token cannot be restored; ${GIT_TOKENS_RECLONE}`,
+  };
+}
+/** Said wherever revoke_all is described: what else it cuts off. */
+export const GIT_TOKENS_AUTOMATION =
+  "any CI job or automation that uses one of these tokens (one made by hand with repository read and write counts too) stops working";
+/**
+ * How a cut-off folder gets going again. verse8_open_project into the same
+ * folder answers clone_target_exists and points to verse8_attach, which does
+ * not touch the origin URL — so the old token would stay in it.
+ */
+export const GIT_TOKENS_RECLONE =
+  "to keep working, clone the project again with verse8_open_project into another targetDir and carry over any work that was not pushed; leave the old folder as it is until then";
 
 // ── when a VX Shop item is on sale ──
 //
@@ -479,7 +525,7 @@ export function dateOf(v: unknown): number | null {
 const hasValue = (v: unknown): boolean => v !== undefined && v !== null;
 /** A purchase date that is there and cannot be read. */
 const unreadable = (v: unknown): boolean => hasValue(v) && readPurchaseDate(v) === null;
-const unreadableWindow = (limits: Record<string, unknown>): boolean => unreadable(limits.purchaseStartDate) || unreadable(limits.purchaseEndDate);
+export const unreadableWindow = (limits: Record<string, unknown>): boolean => unreadable(limits.purchaseStartDate) || unreadable(limits.purchaseEndDate);
 /** For a request: which of its purchase dates is not in the accepted form, as an invalid_input hint; null when both are fine. */
 export function purchaseDateProblem(limits: Record<string, unknown> | undefined): string | null {
   for (const key of ["purchaseStartDate", "purchaseEndDate"]) {
@@ -562,12 +608,25 @@ function saleWindow(after: VxSaleValues, level: SaleLevel): string {
 }
 /** One purchase limit value: the two dates as dateText (UTC marked), the counts in full. */
 const limitText = (key: string, v: unknown): string => (key === "purchaseStartDate" || key === "purchaseEndDate" ? (v === undefined || v === null ? "none" : dateText(v)) : full(v));
-/** Each purchase limit that differs, `key: current → new`, in full. */
-function limitChanges(now: Record<string, unknown>, to: Record<string, unknown>): string[] {
+/** The item's purchase limits as one phrase, every key in full — or that it has none. */
+function limitsInFull(limits: Record<string, unknown>): string {
+  const all = Object.keys(limits).sort().map((k) => `${k}: ${limitText(k, limits[k])}`);
+  return all.length === 0 ? "no purchase limits" : `purchase limits (${all.join(", ")})`;
+}
+/**
+ * Every purchase limit before and after, in full: a key that differs as
+ * `key: current → new`, a key that stays as `key: value` — the kept ones
+ * still bound each buyer, so the user sees them too (#66).
+ */
+function limitLines(now: Record<string, unknown>, to: Record<string, unknown>): { lines: string[]; changed: boolean } {
   const keys = [...new Set([...Object.keys(now), ...Object.keys(to)])].sort();
-  return keys
-    .filter((k) => canonicalJson(now[k] ?? null) !== canonicalJson(to[k] ?? null))
-    .map((k) => `${k}: ${limitText(k, now[k])} → ${limitText(k, to[k])}`);
+  let changed = false;
+  const lines = keys.map((k) => {
+    if (canonicalJson(now[k] ?? null) === canonicalJson(to[k] ?? null)) return `${k}: ${limitText(k, to[k])}`;
+    changed = true;
+    return `${k}: ${limitText(k, now[k])} → ${limitText(k, to[k])}`;
+  });
+  return { lines, changed };
 }
 
 function vxEditConfirm(p: Plan): ConfirmText {
@@ -586,10 +645,9 @@ function vxEditConfirm(p: Plan): ConfirmText {
   if ("stock" in body) core.push(`stock: ${full(state.stock)} → ${full(body.stock)}`);
   const limitsNow = rec(state.purchaseConstraints);
   const limitsTo = rec(body.purchaseConstraints);
-  const limits = limitChanges(limitsNow, limitsTo);
-  if (limits.length > 0) {
-    core.push(`${Object.keys(limitsTo).length === 0 ? "ALL purchase limits REMOVED" : "purchase limits"} (${limits.join(", ")})`);
-  }
+  const limits = limitLines(limitsNow, limitsTo);
+  if (limits.lines.length === 0) core.push("no purchase limits");
+  else core.push(`${limits.changed && Object.keys(limitsTo).length === 0 ? "ALL purchase limits REMOVED" : "purchase limits"} (${limits.lines.join(", ")})`);
   // Everything else the request changes, each with its current and new value.
   const also = Object.keys(body)
     .filter((k) => !["price", "isActive", "stock", "purchaseConstraints"].includes(k))
@@ -654,13 +712,10 @@ export const RUN_RULES: Readonly<Record<string, RunRule>> = {
     confirm: (p) => {
       const b = rec(p.body);
       const { after, level } = vxSaleKind(p);
-      const limits = Object.keys(after.limits).sort().map((k) => `${k}: ${limitText(k, after.limits[k])}`);
       return {
         question: "Create this VX Shop item and start selling it?",
         target: `Item: ${shown(b.name)} (productId ${shown(b.productId)}) in verse ${p.target.verseId}`,
-        change:
-          `Price: ${b.price} VX, stock ${b.stock}; ${saleWindow(after, level)}` +
-          (limits.length === 0 ? "; no purchase limits" : `; purchase limits (${limits.join(", ")})`),
+        change: `Price: ${b.price} VX, stock ${b.stock}; ${saleWindow(after, level)}; ${limitsInFull(after.limits)}`,
         // Every other value the request sets.
         also: Object.keys(b).filter((k) => !CREATE_SHOWN.has(k)).sort().map((k) => `${k}: ${shown(b[k])}`),
         alsoLabel: "with",
@@ -687,11 +742,22 @@ export const RUN_RULES: Readonly<Record<string, RunRule>> = {
       return {
         question: "Restore this VX Shop item and put it back on sale?",
         target: `Item: ${shown(s.name)} (item ${p.target.itemId}) in verse ${p.target.verseId}`,
-        change: `Price: ${s.price} VX; ${saleWindow(after, level)}`,
+        // This tool re-sends the limits on a restore, so they stay as shown.
+        change: `Price: ${s.price} VX; ${saleWindow(after, level)}; ${limitsInFull(after.limits)}`,
         undo: "Undo: you can archive it again; purchases already made stay as they are",
       };
     },
     portal: vxShopPortal,
+  },
+  // Project Git access tokens (verse8_git_tokens). Revoking one the user
+  // picked from the list is a preview: it cuts off only the folders cloned
+  // with that token. Revoking all cuts off every clone on every machine at
+  // once and cannot be undone, so it asks.
+  "verse8_git_tokens.revoke": { condition: "preview" },
+  "verse8_git_tokens.revoke_all": {
+    condition: "user_confirm",
+    confirm: gitTokensConfirm,
+    portal: gitTokensPortal,
   },
 };
 
@@ -775,7 +841,7 @@ function portalOf(p: Plan): string {
 }
 
 /** Whether the host has cancelled the tool call. When that cannot be told, it counts as cancelled. */
-function isCancelledNow(host: ConfirmHost | undefined): boolean {
+export function isCancelledNow(host: ConfirmHost | undefined): boolean {
   try {
     return host?.isCancelled?.() ?? false;
   } catch {
