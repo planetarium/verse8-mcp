@@ -137,10 +137,10 @@ verify (new feature, asset swap, UI tweak, gameplay logic, bug fix), run
    If this is a GameServer project (\`server.ts\`, \`server.js\`, or a
    \`server/\` directory present), additionally runs
    \`npx -y @agent8/gameserver-node build\` and
-   \`npx -y @agent8/deploy --preview\` (with the verse and account from
-   \`.env\`, the ones the client connects with) so the local client has a
-   freshly deployed server to call. If \`.agent8.lock\` names another verse
-   than \`.env\`, the result reports it in \`preflight.verseMismatch\` —
+   \`npx -y @agent8/deploy --preview\` (with the verse and account
+   \`.env\` holds, the ones the client connects with) so the local client has a
+   freshly deployed server to call. If \`.agent8.lock\` disagrees with
+   \`.env\`, \`preflight.verseMismatch\` says which file each value came from —
    relay that to the user. Each step is blocking; failure aborts before
    the dev server starts and returns \`preflight_failed\` with the
    failing step + stderr tail.

@@ -1079,7 +1079,7 @@ export async function runDeploy(
   if (lockDiffers.length > 0) {
     warnings.push(
       `.agent8.lock disagrees with .env (${lockDiffers.map((d) => `${d.key}: .agent8.lock ${d.lock}, .env ${d.env}`).join("; ")}). ` +
-        `This deploy publishes the .env verse (${verseId}) and does not read .agent8.lock. ` +
+        `This deploy publishes the .env verse (${verseId}) and does not use the .agent8.lock values. ` +
         "If the game was published before under the .agent8.lock verse, this publishes a separate game — confirm with the user which verse is meant.",
     );
   }

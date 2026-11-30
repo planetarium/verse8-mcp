@@ -197,10 +197,64 @@ test("runPreview serverOnly: a .env verse that could be read as a flag stops bef
 
 test("verseMismatchNotice: with no deploy in the call (skipPreflight) it says so instead of claiming one", () => {
   const dir = project({ lock: STALE_LOCK });
-  const notice = verseMismatchNotice(dir, false);
+  const notice = verseMismatchNotice(dir, null);
   assert.match(notice.hint, /No preview deploy ran in this call/);
-  assert.equal(verseMismatchNotice(project(), false), undefined);
+  assert.equal(notice.deployedWith, null);
+  assert.equal(verseMismatchNotice(project(), null), undefined);
 });
+
+// The notice must describe the deploy that actually ran. For each mix of
+// values in `.env` and `.agent8.lock`, work out what the deploy CLI resolves
+// from the recorded argv (flag > .agent8.lock > .env, as in its
+// resolve-config.js) and require the notice to name the same value and file.
+const kv = (verse, account) =>
+  [account && `VITE_AGENT8_ACCOUNT=${account}`, verse && `VITE_AGENT8_VERSE=${verse}`].filter(Boolean).join("\n") + "\n";
+const NOTICE_CASES = [
+  { name: ".env has both, lock names other values", env: [ENV_VERSE, "0xabc"], lock: [LOCK_VERSE, "0xold"] },
+  { name: ".env has the verse only, lock has both", env: [ENV_VERSE, null], lock: [LOCK_VERSE, "0xold"] },
+  { name: ".env has the account only, lock has both", env: [null, "0xabc"], lock: [LOCK_VERSE, "0xold"] },
+  { name: "no .env values, lock has both", env: [null, null], lock: [LOCK_VERSE, "0xold"] },
+  { name: ".env has both, only the lock account differs", env: [ENV_VERSE, "0xabc"], lock: [ENV_VERSE, "0xold"] },
+  { name: ".env has the verse only, lock has another verse and no account", env: [ENV_VERSE, null], lock: [LOCK_VERSE, null] },
+];
+
+function cliResolves(deployLine, flag, envValue, lockValue) {
+  const m = deployLine.match(new RegExp(`${flag} (\\S+)`));
+  if (m) return { value: m[1], source: ".env" };
+  if (lockValue) return { value: lockValue, source: ".agent8.lock" };
+  // No flag is passed only when .env lacks the value, so nothing is left.
+  assert.equal(envValue, null);
+  return { value: null, source: null };
+}
+
+for (const c of NOTICE_CASES) {
+  test(`verseMismatch notice matches the deploy that ran: ${c.name}`, posixOnly, async () => {
+    const dir = project({ env: kv(...c.env), lock: kv(...c.lock) });
+    const { result, deployLine } = await withFakeNpx(dir, () => serverOnly(dir));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const verse = cliResolves(deployLine, "--verse", c.env[0], c.lock[0]);
+    const account = cliResolves(deployLine, "--account", c.env[1], c.lock[1]);
+    // A flag carries the .env value, never the lock's.
+    if (verse.source === ".env") assert.equal(verse.value, c.env[0]);
+    if (account.source === ".env") assert.equal(account.value, c.env[1]);
+
+    const notice = result.preflight.verseMismatch;
+    assert.ok(notice, "expected preflight.verseMismatch");
+    assert.deepEqual(notice.deployedWith, { verse, account });
+    const said = (v, suffix = "") => (v.value ? `${v.value}${suffix} (from ${v.source})` : "none");
+    assert.ok(
+      notice.hint.includes(`The preview deploy used verse ${said(verse, "-preview")} and account ${said(account)}.`),
+      notice.hint,
+    );
+    // It may only call the verse the client's when it is the .env one, and
+    // must point at verse8_attach whenever a value did not come from .env.
+    assert.equal(notice.hint.includes("the one the client connects to"), verse.source === ".env", notice.hint);
+    const fellBack = verse.source !== ".env" || account.source !== ".env";
+    assert.equal(notice.hint.includes("Run verse8_attach"), fellBack, notice.hint);
+    assert.doesNotMatch(notice.hint, /was not used/);
+    assert.equal(notice.clientVerse, c.env[0] ? `${c.env[0]}-preview` : null);
+  });
+}
 
 // ── verse8_deploy ────────────────────────────────────────────────────────
 

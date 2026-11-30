@@ -171,7 +171,17 @@ export interface VerseMismatchNotice {
   differences: VerseSourceDifference[];
   /** The verse the game client connects to during development (from `.env`). */
   clientVerse: string | null;
+  /**
+   * The verse / account the preview deploy of this call used and the file
+   * each came from; null when no deploy ran (`skipPreflight`).
+   */
+  deployedWith: { verse: DeployedValue; account: DeployedValue } | null;
   hint: string;
+}
+
+export interface DeployedValue {
+  value: string | null;
+  source: ".env" | ".agent8.lock" | null;
 }
 
 /** `.env` values passed to `@agent8/deploy --preview` as flags. */
@@ -519,10 +529,14 @@ export function readPreviewDeployTarget(
 
 /**
  * Notice for a gameserver project whose `.agent8.lock` names another verse
- * or account than `.env`. `deployed` is false when this call ran no preview
+ * or account than `.env`. `target` holds the flags this call passed to the
+ * deploy step, so the hint reports what was actually used; null when it ran no
  * deploy (`skipPreflight`).
  */
-export function verseMismatchNotice(cwd: string, deployed: boolean): VerseMismatchNotice | undefined {
+export function verseMismatchNotice(
+  cwd: string,
+  target: PreviewDeployTarget | null,
+): VerseMismatchNotice | undefined {
   const differences = verseSourceDifferences(cwd);
   if (differences.length === 0) return undefined;
   const envVerse = readEnvVerse(cwd) || null;
@@ -530,20 +544,41 @@ export function verseMismatchNotice(cwd: string, deployed: boolean): VerseMismat
   const listed = differences
     .map((d) => `${d.key}: .agent8.lock ${d.lock}, .env ${d.env ?? "(not set)"}`)
     .join("; ");
-  const lockOnlyVerse = differences.find((d) => d.key === "VITE_AGENT8_VERSE" && d.env === null)?.lock;
+  // What the deploy step used, per value: the flag this call passed, else
+  // the lock value the CLI falls back to (a lock value with no `.env`
+  // counterpart is always among `differences`).
+  const used = (key: VerseSourceDifference["key"], flag: string | null | undefined): DeployedValue => {
+    if (flag) return { value: flag, source: ".env" };
+    const lockOnly = differences.find((d) => d.key === key && d.env === null);
+    return lockOnly ? { value: lockOnly.lock, source: ".agent8.lock" } : { value: null, source: null };
+  };
+  const deployedWith = target
+    ? { verse: used("VITE_AGENT8_VERSE", target.verse), account: used("VITE_AGENT8_ACCOUNT", target.account) }
+    : null;
   let where: string;
-  if (!deployed) {
+  if (!deployedWith) {
     where = `No preview deploy ran in this call. The client connects to ${clientVerse ?? "no verse (.env has none)"}; a deploy run by hand follows .agent8.lock instead.`;
-  } else if (lockOnlyVerse) {
-    where = `.env has no VITE_AGENT8_VERSE, so the game server went to ${lockOnlyVerse}-preview (from .agent8.lock) while the client has no verse to connect to. Run verse8_attach to write .env.`;
   } else {
-    where = `The game server was deployed with the .env values${clientVerse ? ` (${clientVerse})` : ""}, which is where the client connects; .agent8.lock was not used and not changed.`;
+    const { verse, account } = deployedWith;
+    const say = (v: DeployedValue, suffix = "") => (v.value ? `${v.value}${suffix} (from ${v.source})` : "none");
+    const parts = [`The preview deploy used verse ${say(verse, "-preview")} and account ${say(account)}.`];
+    if (verse.source === ".env") {
+      parts.push("That verse is the one the client connects to.");
+    } else if (verse.source === ".agent8.lock") {
+      parts.push(".env has no VITE_AGENT8_VERSE, so the client has no verse to connect to while the server followed .agent8.lock.");
+    }
+    if (account.source === ".agent8.lock") {
+      parts.push(".env has no VITE_AGENT8_ACCOUNT, so the account came from .agent8.lock.");
+    }
+    if (verse.source !== ".env" || account.source !== ".env") parts.push("Run verse8_attach to write the missing .env value.");
+    parts.push(".agent8.lock was not changed.");
+    where = parts.join(" ");
   }
-  const what = differences.some((d) => d.key === "VITE_AGENT8_VERSE") ? "verses" : "accounts";
   return {
     differences,
     clientVerse,
-    hint: `.agent8.lock and .env disagree (${listed}). ${where} Tell the user the two files name different ${what}.`,
+    deployedWith,
+    hint: `.agent8.lock and .env disagree (${listed}). ${where} Tell the user the two files disagree.`,
   };
 }
 
@@ -691,7 +726,7 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
     };
   }
   const verse = readEnvVerse(cwd);
-  const verseMismatch = verseMismatchNotice(cwd, true);
+  const verseMismatch = verseMismatchNotice(cwd, resolved.target);
   return {
     ok: true,
     serverOnly: true,
@@ -759,7 +794,7 @@ export async function runPreview(
   let preflightSummary: PreflightSummary;
   if (input.skipPreflight) {
     const gameserver = detectGameserver(cwd);
-    const verseMismatch = gameserver ? verseMismatchNotice(cwd, false) : undefined;
+    const verseMismatch = gameserver ? verseMismatchNotice(cwd, null) : undefined;
     preflightSummary = {
       ran: false,
       gameserver,
@@ -810,7 +845,7 @@ export async function runPreview(
         gameserver,
       };
     }
-    const verseMismatch = gameserver ? verseMismatchNotice(cwd, true) : undefined;
+    const verseMismatch = resolved?.ok ? verseMismatchNotice(cwd, resolved.target) : undefined;
     preflightSummary = {
       ran: true,
       gameserver,
