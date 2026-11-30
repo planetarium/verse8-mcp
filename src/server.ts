@@ -14,7 +14,8 @@ import { recordToolCall } from "./util/v8CallLog.js";
 import { redactHead, safeErrorHint, safeHint } from "./util/redact.js";
 import { dispatchTool } from "./util/toolDispatch.js";
 import { LOGIN_HINT } from "./util/hints.js";
-import { loadToken } from "./context/token.js";
+import { loadToken, loadTokenForCall } from "./context/token.js";
+import { isSafeAbsPath } from "./util/safePath.js";
 import { ipAssetsInputSchema, runIpAssets } from "./tools/ipAssets.js";
 import { attachInputSchema, runAttach } from "./tools/attach.js";
 import { bootstrapInputSchema, runBootstrap } from "./tools/bootstrap.js";
@@ -576,7 +577,7 @@ export function createServer(): Server {
       if (name === "verse8_credits") {
         const parsed = creditsInputSchema.parse(args ?? {});
         const pd = parsed.projectDir ?? cwd;
-        const result = await dispatchTool(name, () => runCredits(parsed, cwd), { projectDir: pd });
+        const result = await dispatchTool(name, () => runCredits(parsed, cwd, extra.signal), { projectDir: pd });
         return { content: jsonContent(result), isError: !result.ok };
       }
 
@@ -593,9 +594,16 @@ export function createServer(): Server {
         return { content: jsonContent(result), isError: !result.ok };
       }
 
-      // Image proxy fallthrough — gated on token only.
-      const token = loadToken(cwd);
-      if (!token) {
+      // Image proxy fallthrough — gated on token only. Any usable token can
+      // list the tools; the call itself runs with the token for its
+      // projectDir (picked below, once the schema says whether projectDir is
+      // ours), the same rule verse8_credits uses.
+      const rawProjectDir =
+        args && typeof (args as Record<string, unknown>).projectDir === "string" && isSafeAbsPath((args as Record<string, unknown>).projectDir as string)
+          ? ((args as Record<string, unknown>).projectDir as string)
+          : undefined;
+      const listToken = loadTokenForCall(rawProjectDir, cwd) ?? loadToken(cwd);
+      if (!listToken) {
         return {
           content: jsonContent({
             error: "not_logged_in",
@@ -605,7 +613,7 @@ export function createServer(): Server {
         };
       }
 
-      const imageTools = await discoverImageTools(token);
+      const imageTools = await discoverImageTools(listToken);
       const match = imageTools.find((t) => t.name === name);
       if (!match) {
         // Tool name is attacker-controllable; redact via safeHint (US-M0-2).
@@ -621,10 +629,14 @@ export function createServer(): Server {
       // Jam projects: top up right before credits are spent (the web
       // container does it per prompt). Awaited so the credit is there when
       // the generation runs; it never throws and is silent when refused.
-      // projectDir is local only (jam check + call log) and is not forwarded.
+      // projectDir is local only (jam check, account token, call log) and is not forwarded.
       const split = splitProjectDirArg(match.inputSchema, args);
       if (!split.ok) {
         return { content: jsonContent({ error: split.error, hint: split.hint }), isError: true };
+      }
+      const token = loadTokenForCall(split.projectDir, cwd);
+      if (!token) {
+        return { content: jsonContent({ error: "not_logged_in", hint: LOGIN_HINT }), isError: true };
       }
       const topupLine = isAssetGenerationTool(name)
         ? await topupJamCreditBeforeGeneration(split.projectDir ?? cwd, token, extra.signal)
@@ -643,7 +655,7 @@ export function createServer(): Server {
         const notes: string[] = [];
         if (topupLine) notes.push(topupLine);
         if (failure) {
-          const shortfall = await creditShortfallNote(failure.status, failure.text, token);
+          const shortfall = await creditShortfallNote(failure.status, failure.text, token, extra.signal);
           if (shortfall) notes.push(shortfall);
         }
         if (notes.length === 0) return result;

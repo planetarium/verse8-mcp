@@ -17,6 +17,7 @@ import {
   topupJamCreditBeforeGeneration,
 } from "../../dist/tools/credits.js";
 import { clearLog, peekAll } from "../../dist/util/v8CallLog.js";
+import { loadTokenForCall } from "../../dist/context/token.js";
 import { createServer } from "../../dist/server.js";
 import { resetProxyCaches } from "../../dist/proxy/forward.js";
 
@@ -578,4 +579,95 @@ test("verse8_credits gives up on a credit API that does not answer", async () =>
   } finally {
     Object.assign(CREDIT_HOOK_TIMEOUTS, saved);
   }
+});
+
+/**
+ * Runs `f` with no VERSE8_ACCESS_TOKEN and an empty config folder, so only
+ * project token files count.
+ */
+async function withFileTokens(route, f) {
+  return withApi(route, async (calls) => {
+    delete process.env.VERSE8_ACCESS_TOKEN;
+    const savedXdg = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-credits-xdg-"));
+    try {
+      return await f(calls);
+    } finally {
+      if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedXdg;
+    }
+  });
+}
+
+const bearer = (c) => new Headers(c.headers).get("authorization");
+
+test("one token rule: projectDir's folder if given, else the server cwd; VERSE8_ACCESS_TOKEN wins", async () => {
+  const project = verseProject(null);
+  fs.writeFileSync(path.join(project, ".verse8", "token"), "tok-project");
+  const serverCwd = verseProject(null);
+  fs.writeFileSync(path.join(serverCwd, ".verse8", "token"), "tok-cwd");
+  await withFileTokens(() => json(404, {}), async () => {
+    assert.equal(loadTokenForCall(project, serverCwd), "tok-project");
+    assert.equal(loadTokenForCall(undefined, serverCwd), "tok-cwd");
+    process.env.VERSE8_ACCESS_TOKEN = "tok-env";
+    assert.equal(loadTokenForCall(project, serverCwd), "tok-env");
+  });
+});
+
+test("verse8_credits, the jam top-up and the proxied generation use the same account for a projectDir", async () => {
+  const project = verseProject("MSU");
+  fs.writeFileSync(path.join(project, ".verse8", "token"), "tok-project");
+  const serverCwd = verseProject(null);
+  fs.writeFileSync(path.join(serverCwd, ".verse8", "token"), "tok-cwd");
+  const p = platform({
+    tools: ["image_asset_generate"],
+    callResult: { content: [{ type: "text", text: "Insufficient credits" }], isError: true },
+    topup: { toppedUp: false },
+  });
+  const route = (c) => (c.url.pathname === "/v1/credit/user/events" ? json(200, { events: [] }) : p.route(c));
+  await withFileTokens(route, async (calls) => {
+    await inCwd(serverCwd, async () => {
+      await callTool("verse8_credits", { projectDir: project });
+      await callTool("image_asset_generate", { prompt: "a sword", projectDir: project });
+    });
+    const billed = calls.filter((c) => c.url.pathname.endsWith("/credit/topup") || (c.body && JSON.parse(c.body).method === "tools/call") || c.url.pathname.startsWith("/v1/credit/user"));
+    assert.ok(billed.length >= 4, String(billed.length));
+    assert.deepEqual([...new Set(billed.map(bearer))], ["Bearer tok-project"]);
+  });
+});
+
+test("a call cancelled before the top-up is reached sends no top-up request", async () => {
+  const dir = verseProject("MSU");
+  await withApi(() => json(200, { toppedUp: true }), async (calls) => {
+    const ac = new AbortController();
+    ac.abort();
+    assert.equal(await topupJamCreditBeforeGeneration(dir, TOKEN, ac.signal), null);
+    assert.equal(calls.length, 0);
+  });
+});
+
+test("verse8_credits closes the other read when one fails", async () => {
+  let eventsSignal;
+  const route = (c) => {
+    if (c.url.pathname === "/v1/credit/user") return Promise.reject(new Error("connection reset"));
+    eventsSignal = c.signal;
+    return new Promise((_, rej) => c.signal?.addEventListener("abort", () => rej(new Error("aborted"))));
+  };
+  await withApi(route, async () => {
+    const r = await runCredits({}, os.tmpdir());
+    assert.equal(r.error, "upstream_unreachable");
+    assert.equal(eventsSignal?.aborted, true);
+  });
+});
+
+test("verse8_credits stops reading when the call is cancelled", async () => {
+  await withApi((c) => new Promise((_, rej) => c.signal?.addEventListener("abort", () => rej(new Error("aborted")))), async () => {
+    const ac = new AbortController();
+    const started = Date.now();
+    const pending = runCredits({}, os.tmpdir(), ac.signal);
+    setTimeout(() => ac.abort(), 20);
+    const r = await pending;
+    assert.equal(r.error, "upstream_unreachable");
+    assert.ok(Date.now() - started < 2000, "returned on cancel, not at the read limit");
+  });
 });

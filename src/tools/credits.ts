@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import * as path from "node:path";
 import { z } from "zod";
 import {
   formatCreditUsd,
@@ -10,7 +9,7 @@ import {
 } from "../api/credit.js";
 import { creditSettingsUrl } from "../api/verse8Web.js";
 import { resolveJamProject } from "../context/msuProject.js";
-import { loadToken } from "../context/token.js";
+import { loadTokenForCall } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import { safeErrorHint } from "../util/redact.js";
@@ -71,16 +70,23 @@ export function toolCharge(event: CreditEvent): ToolCharge {
 export const CREDIT_HOOK_TIMEOUTS = { readMs: 15_000, topupMs: 10_000, balanceMs: 5_000 };
 
 /**
- * Runs `f` with a signal that aborts after `ms`. A plain timer rather than
- * AbortSignal.timeout, which does not keep the process alive.
+ * Runs `f` with a signal that aborts after `ms`, when `outer` aborts, and
+ * once `f` has settled — so a request still open when another one failed
+ * does not outlive the call. A plain timer rather than AbortSignal.timeout,
+ * which does not keep the process alive.
  */
-async function withTimeout<T>(ms: number, f: (signal: AbortSignal) => Promise<T>): Promise<T> {
+async function withTimeout<T>(ms: number, f: (signal: AbortSignal) => Promise<T>, outer?: AbortSignal): Promise<T> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), ms);
+  const onOuterAbort = (): void => ac.abort();
+  if (outer?.aborted) ac.abort();
+  else outer?.addEventListener("abort", onOuterAbort, { once: true });
   try {
     return await f(ac.signal);
   } finally {
     clearTimeout(timer);
+    outer?.removeEventListener("abort", onOuterAbort);
+    ac.abort();
   }
 }
 
@@ -94,15 +100,21 @@ export type CreditsResult =
     }
   | { ok: false; error: "not_logged_in" | "upstream_error" | "upstream_unreachable"; hint: string; status?: number };
 
-export async function runCredits(input: CreditsInput, serverCwd: string = process.cwd()): Promise<CreditsResult> {
-  const token = loadToken(path.resolve(input.projectDir ?? serverCwd));
+export async function runCredits(
+  input: CreditsInput,
+  serverCwd: string = process.cwd(),
+  signal?: AbortSignal,
+): Promise<CreditsResult> {
+  const token = loadTokenForCall(input.projectDir, serverCwd);
   if (!token) return { ok: false, error: "not_logged_in", hint: LOGIN_HINT };
   const page = input.page ?? 1;
   const limit = input.limit ?? 20;
   const settingsUrl = creditSettingsUrl();
   try {
-    const [balance, events] = await withTimeout(CREDIT_HOOK_TIMEOUTS.readMs, (signal) =>
-      Promise.all([getUserCredit(token, signal), getToolUsageEvents(token, page, limit, signal)]),
+    const [balance, events] = await withTimeout(
+      CREDIT_HOOK_TIMEOUTS.readMs,
+      (s) => Promise.all([getUserCredit(token, s), getToolUsageEvents(token, page, limit, s)]),
+      signal,
     );
     if (!balance.ok) {
       return {
@@ -194,6 +206,8 @@ export async function topupJamCreditBeforeGeneration(
   token: string,
   signal?: AbortSignal,
 ): Promise<string | null> {
+  // Already cancelled (for example during tool discovery): ask nothing.
+  if (signal?.aborted) return null;
   try {
     // projectDir comes straight from the proxied call's arguments here, not
     // through a schema, so it gets the same check every local tool applies.
@@ -232,12 +246,17 @@ export function isProxiedCreditShortfall(status: number, failureText: string): b
  * balance (if it can be read in time) and where to buy more. Null when the
  * failure is about something else.
  */
-export async function creditShortfallNote(status: number, failureText: string, token: string): Promise<string | null> {
+export async function creditShortfallNote(
+  status: number,
+  failureText: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
   if (!isProxiedCreditShortfall(status, failureText)) return null;
   const url = creditSettingsUrl();
   let balance: string | null = null;
   try {
-    const r = await withTimeout(CREDIT_HOOK_TIMEOUTS.balanceMs, (signal) => getUserCredit(token, signal));
+    const r = await withTimeout(CREDIT_HOOK_TIMEOUTS.balanceMs, (s) => getUserCredit(token, s), signal);
     if (r.ok) balance = formatCreditUsd(r.data.credits ?? "0");
   } catch {
     balance = null;

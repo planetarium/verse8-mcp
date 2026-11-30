@@ -6,9 +6,9 @@ import { zodToJsonSchema } from "../util/jsonSchema.js";
  * `projectDir` on proxied asset tools. The installed AGENTS.md already tells
  * agents to pass it on every image-proxy call (the server's cwd may be a
  * parent folder, or not a project at all on Claude Desktop / Cursor). It is a
- * local argument: it picks the project for the jam credit top-up and the call
- * log, and is never sent upstream — a local path means nothing to the asset
- * services. A tool whose upstream schema defines its own `projectDir` keeps it
+ * local argument: it picks the project for the jam credit top-up, the account
+ * token (loadTokenForCall) and the call log, and is never sent upstream — a
+ * local path means nothing to the asset services. A tool whose upstream schema defines its own `projectDir` keeps it
  * untouched.
  */
 
