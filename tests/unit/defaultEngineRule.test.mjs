@@ -66,18 +66,44 @@ test("SERVER_INSTRUCTIONS: defers the R3F steps to AGENTS.md", () => {
   assert.match(createServer()._instructions, /uses R3F — steps in AGENTS\.md/);
 });
 
+/** Specs of the `bun add` / `bun add -d` commands in the 3D section, as unordered sets. */
+function installSpecs() {
+  const start = AGENTS_MD_TEMPLATE.indexOf("## 3D engine: R3F by default");
+  const section = AGENTS_MD_TEMPLATE.slice(start, AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}"));
+  const deps = new Set();
+  const devDeps = new Set();
+  for (const [, dev, specs] of section.matchAll(/`bun add( -d)? ([^`]+)`/g)) {
+    for (const spec of specs.trim().split(/\s+/)) (dev ? devDeps : deps).add(spec);
+  }
+  return { deps, devDeps };
+}
+
+const pkgName = (spec) => spec.replace(/(?<=.)@[^@/]*$/, "");
+
+// Same ranges as agent8-templates main basic-3d-* package.json (2fcae55).
+// React stays on ~19.3 because @react-three/fiber 9.8.2 peers react <19.4.
+const TEMPLATE_DEPS = [
+  "react@~19.3.1", "react-dom@~19.3.1", "three@^0.187.0",
+  "@react-three/fiber@^9.8.2", "@react-three/drei@^10.7.9", "@react-three/rapier@^2.2.0",
+];
+const TEMPLATE_DEV_DEPS = ["@types/react@~19.3.0", "@types/react-dom@~19.3.0", "@types/three@^0.187.0"];
+
+test("AGENTS_MD_TEMPLATE: installs exactly the basic-3d-* template ranges, in any order", () => {
+  const { deps, devDeps } = installSpecs();
+  assert.deepEqual([...deps].sort(), [...TEMPLATE_DEPS].sort());
+  assert.deepEqual([...devDeps].sort(), [...TEMPLATE_DEV_DEPS].sort());
+});
+
 test("AGENTS_MD_TEMPLATE: spells out the R3F steps, no Incanto install", () => {
-  assert.match(AGENTS_MD_TEMPLATE, /bun add react@19 react-dom@19 three @react-three\/fiber@9 @react-three\/drei@10 @react-three\/rapier@2/);
   assert.match(AGENTS_MD_TEMPLATE, /verse8_attach` with `overwriteAgentsDoc: true`/);
+  assert.match(AGENTS_MD_TEMPLATE, /React 18\? Type-check and run it after/);
   assert.match(AGENTS_MD_TEMPLATE, /2D game stays on the 2D stack \(Phaser\)/);
   assert.doesNotMatch(AGENTS_MD_TEMPLATE, /bun add incanto/);
   assert.doesNotMatch(AGENTS_MD_TEMPLATE, /verse8:\/\/skill\/incanto-/);
 });
 
 test("AGENTS_MD_TEMPLATE: the package the rule installs turns the vendored r3f plugin on", () => {
-  const install = AGENTS_MD_TEMPLATE.match(/`bun add (react@19[^`]*)`/);
-  assert.ok(install, "expected the R3F install command");
-  const added = install[1].split(/\s+/).map((spec) => spec.replace(/(?<=.)@[^@/]*$/, ""));
+  const added = [...installSpecs().deps].map(pkgName);
   const gate = readManifest("r3f").requiresPackage;
   assert.ok(gate.some((pkg) => added.includes(pkg)), `install adds none of ${gate.join(", ")}`);
 });
@@ -89,6 +115,16 @@ test("AGENTS_MD_TEMPLATE: points at skills the vendored r3f plugin ships", () =>
   // must not hide an upstream rename.
   const served = new Set(listSkillResources().filter((s) => s.plugin === "r3f").map((s) => s.uri));
   for (const uri of uris) assert.ok(served.has(uri), `${uri} is not shipped by the r3f plugin`);
+});
+
+// Codex reads only the first 32 KiB of AGENTS.md; on stacks that already go
+// past it, every byte added here pushes a later rule out. 891 bytes is the
+// section's size before the switch to R3F.
+test("AGENTS_MD_TEMPLATE: the 3D engine section stays within its 891-byte budget", () => {
+  const start = AGENTS_MD_TEMPLATE.indexOf("## 3D engine: R3F by default");
+  const section = AGENTS_MD_TEMPLATE.slice(start, AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}"));
+  const bytes = Buffer.byteLength(section, "utf8");
+  assert.ok(bytes <= 891, `3D engine section is ${bytes} bytes`);
 });
 
 test("AGENTS_MD_TEMPLATE: the rule precedes the skills catalog and plugin instructions", () => {

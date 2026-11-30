@@ -336,18 +336,14 @@ A project that depends on \`vibe-starter-3d\`, \`vibe-starter-3d-environment\`,
 below (\`verse8_attach\` installs them from \`package.json\`). Keep using that
 stack — never add a second 3D engine next to it.
 
-When the user wants a **3D** game and \`package.json\` depends on none of
-those packages (nor on \`three\`), use **React Three Fiber (R3F)** — the
-stack of the Verse8 web 3D templates (\`basic-3d-*\`, which a new game from
-\`verse8_new_project_start\` already starts on):
+A **3D** game with none of those (nor \`three\`) uses React Three Fiber
+(R3F), like the web 3D templates:
 
-1. Add it at the templates' versions (R3F 9 needs React 19):
-   \`bun add react@19 react-dom@19 three @react-three/fiber@9 @react-three/drei@10 @react-three/rapier@2\`
-   and \`bun add -d @types/react@19 @types/react-dom@19 @types/three\`.
-2. Re-run \`verse8_attach\` with \`overwriteAgentsDoc: true\` so the R3F
-   skills and rules are installed and listed here.
-3. Before adding physics, colliders or sensors, read
-   \`verse8://skill/r3f-rapier-essentials/SKILL.md\`.
+1. \`bun add react@~19.3.1 react-dom@~19.3.1 three@^0.187.0 @react-three/fiber@^9.8.2 @react-three/drei@^10.7.9 @react-three/rapier@^2.2.0\`
+   and \`bun add -d @types/react@~19.3.0 @types/react-dom@~19.3.0 @types/three@^0.187.0\`.
+   Had React 18? Type-check and run it after.
+2. Re-run \`verse8_attach\` with \`overwriteAgentsDoc: true\`.
+3. Read \`verse8://skill/r3f-rapier-essentials/SKILL.md\` before physics.
 
 A 2D game stays on the 2D stack (Phaser).
 
