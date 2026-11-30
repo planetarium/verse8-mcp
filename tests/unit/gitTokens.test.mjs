@@ -46,10 +46,16 @@ function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "verse8-gittokens-"));
 }
 
-/** Runs f with a mocked agent8-backend holding `tokens` (mutable) and a login. */
-async function withBackend(f, { listStatus = 200 } = {}) {
+/**
+ * Runs f with a mocked agent8-backend holding `tokens` (mutable) and a login.
+ * `deleteAnswer`: a status the DELETE answers with (without acting), "throw"
+ * for a dropped connection, or "garbled" for a 200 whose body is not JSON.
+ * VERSE8_CREATE_URL is cleared so the web editor addresses are the defaults.
+ */
+async function withBackend(f, { listStatus = 200, deleteAnswer } = {}) {
   const tokens = [entry(31, "tokend-a1b2c3", "2026-11-20T01:00:00.000Z"), entry(30, "tokend-z9y8x7", "2026-11-01T01:00:00.000Z")];
-  const saved = { fetch: globalThis.fetch, tok: process.env.VERSE8_ACCESS_TOKEN };
+  const saved = { fetch: globalThis.fetch, tok: process.env.VERSE8_ACCESS_TOKEN, create: process.env.VERSE8_CREATE_URL };
+  delete process.env.VERSE8_CREATE_URL;
   const calls = [];
   globalThis.fetch = async (u, init = {}) => {
     const url = new URL(u);
@@ -61,6 +67,9 @@ async function withBackend(f, { listStatus = 200 } = {}) {
       return json(200, { success: true, data: { projectPath: url.searchParams.get("projectPath"), hasToken: tokens.length > 0, tokenName: tokens[0]?.name, tokens } });
     }
     if (method === "DELETE") {
+      if (deleteAnswer === "throw") throw new TypeError("fetch failed: socket hang up");
+      if (deleteAnswer === "garbled") return new Response("<html>gateway</html>", { status: 200 });
+      if (deleteAnswer !== undefined) return json(deleteAnswer, { success: false, message: `Failed to revoke project access token: injected ${deleteAnswer}` });
       const b = JSON.parse(init.body);
       if (b.tokenId) {
         const i = tokens.findIndex((t) => t.id === b.tokenId);
@@ -79,10 +88,12 @@ async function withBackend(f, { listStatus = 200 } = {}) {
     globalThis.fetch = saved.fetch;
     if (saved.tok === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
     else process.env.VERSE8_ACCESS_TOKEN = saved.tok;
+    if (saved.create === undefined) delete process.env.VERSE8_CREATE_URL;
+    else process.env.VERSE8_CREATE_URL = saved.create;
   }
 }
 
-const run = (input, host) => runGitTokens(gitTokensInputSchema.parse({ project: PROJECT, ...input }), tmpDir(), host);
+const run =(input, host) => runGitTokens(gitTokensInputSchema.parse({ project: PROJECT, ...input }), tmpDir(), host);
 const deletes = (calls) => calls.filter((c) => c.method === "DELETE");
 function hostThat(answer, { canAsk = true } = {}) {
   const asked = [];
@@ -368,4 +379,126 @@ test("revoke_all: with no active token there is nothing to do and no DELETE", as
     assert.equal(r.unchanged, true);
     assert.deepEqual(deletes(calls), []);
   });
+});
+
+// ── PR review: a cancelled call, an unclear DELETE failure, the prompt's wording ──
+
+test("revoke: a call the host cancels while the target is read again sends no DELETE", async () => {
+  await withBackend(async (calls) => {
+    const pre = await run({ action: "revoke", tokenId: 30 });
+    let cancelled = false;
+    const mocked = globalThis.fetch;
+    globalThis.fetch = async (u, init = {}) => {
+      const res = await mocked(u, init);
+      if ((init.method ?? "GET") === "GET") cancelled = true; // the host gives up while the GET is answered
+      return res;
+    };
+    const host = { canAsk: true, ask: async () => RUN, isCancelled: () => cancelled };
+    const r = await run({ action: "revoke", tokenId: 30, planId: pre.planId }, host);
+    assert.equal(r.error, "confirm_unavailable", JSON.stringify(r));
+    assert.match(r.hint, /^Nothing was revoked: the host cancelled this tool call/);
+    assert.deepEqual(deletes(calls), []);
+  });
+});
+
+test("a DELETE that may have gone through says so (5xx, dropped connection, unreadable 2xx); a 4xx does not", async () => {
+  for (const [answer, may] of [[500, true], [502, true], ["throw", true], ["garbled", true], [403, false], [400, false]]) {
+    for (const action of ["revoke", "revoke_all"]) {
+      await withBackend(async () => {
+        const args = action === "revoke" ? { action, tokenId: 30 } : { action };
+        const pre = await run(args);
+        const r = await run({ ...args, planId: pre.planId }, hostThat(RUN));
+        assert.equal(r.ok, false, `${action} ${answer}`);
+        assert.equal(r.mayHaveRevoked === true, may, `${action} ${answer}: ${JSON.stringify(r)}`);
+        if (may) assert.match(r.hint, /Some or all of the tokens may already be revoked: call action list before anything else/);
+        else assert.doesNotMatch(r.hint, /may already be revoked/);
+      }, { deleteAnswer: answer });
+    }
+  }
+});
+
+test("revoke_all: the result says its count is as read just before, and tokens granted in between were revoked too", async () => {
+  await withBackend(async () => {
+    const pre = await run({ action: "revoke_all" });
+    const r = await run({ action: "revoke_all", planId: pre.planId }, hostThat(RUN));
+    assert.equal(r.revokedCount, 2);
+    assert.match(r.note, /read just before the revoke; .*one granted in between was revoked too/);
+  });
+});
+
+test("revoke_all prompt: the project path and names in full, CI / automation named, and the way back is a new folder", async () => {
+  await withBackend(async () => {
+    const long = `someone/${"g".repeat(90)}`;
+    const pre = await runGitTokens(gitTokensInputSchema.parse({ action: "revoke_all", project: long }), tmpDir());
+    assert.ok(pre.confirmation.includes(`Project: "${long}"`), pre.confirmation);
+    assert.match(pre.confirmation, /any CI job or automation that uses one of these tokens \(one made by hand with repository read and write counts too\) stops working/);
+    assert.match(pre.confirmation, /clone the project again with verse8_open_project into another targetDir and carry over any work that was not pushed/);
+    assert.doesNotMatch(pre.confirmation, /clone it again with verse8_open_project\)/);
+    assert.ok(pre.warnings.some((w) => /CI job or automation/.test(w)));
+    const one = await run({ action: "revoke", tokenId: 30 });
+    assert.match(one.warnings[0], /into another targetDir/);
+  });
+});
+
+test("list: tokens without an id are not pointed to the web editor (its per-token Revoke would revoke all)", async () => {
+  await withBackend(async (_calls, tokens) => {
+    tokens.push({ name: "noid", created_at: "2026-11-21T01:00:00.000Z", expires_at: "2026-12-21" });
+    const r = await run({ action: "list" });
+    assert.match(r.warnings[0], /only revoke_all revokes them; no tool can revoke one of them alone/);
+    assert.doesNotMatch(r.warnings[0], /web editor|Git Clone/);
+  });
+});
+
+test("only daysLeft changed since the preview: revoke and revoke_all still run", async () => {
+  await withBackend(async (calls, tokens) => {
+    const pre1 = await run({ action: "revoke", tokenId: 30 });
+    const preAll = await run({ action: "revoke_all" });
+    for (const t of tokens) t.daysLeft -= 1; // midnight passed
+    const r1 = await run({ action: "revoke", tokenId: 30, planId: pre1.planId });
+    assert.equal(r1.ok, true, JSON.stringify(r1));
+    const rest = await run({ action: "revoke_all" });
+    assert.notEqual(rest.planId, preAll.planId, "the list itself changed (30 is gone), so this is a new plan");
+    for (const t of tokens) t.daysLeft -= 1;
+    const r2 = await run({ action: "revoke_all", planId: rest.planId }, hostThat(RUN));
+    assert.equal(r2.ok, true, JSON.stringify(r2));
+    assert.equal(deletes(calls).length, 2);
+  });
+});
+
+test("revoke_all: a stale planId on an empty list is refused, nothing sent", async () => {
+  await withBackend(async (calls, tokens) => {
+    const pre = await run({ action: "revoke_all" });
+    tokens.splice(0); // all revoked elsewhere
+    const r = await run({ action: "revoke_all", planId: pre.planId }, hostThat(RUN));
+    assert.equal(r.error, "plan_mismatch", JSON.stringify(r));
+    assert.deepEqual(deletes(calls), []);
+  });
+});
+
+test("revoke_all through the MCP server: the server hands the host's prompt to the gate — Cancel sends nothing, Run sends one DELETE", async () => {
+  for (const [choice, expectDeletes] of [["Cancel", 0], ["Run", 1]]) {
+    await withBackend(async (calls) => {
+      const server = createServer();
+      const client = new Client({ name: "test-host", version: "0" }, { capabilities: { elicitation: { form: {} } } });
+      const seen = [];
+      client.setRequestHandler(ElicitRequestSchema, async (req) => {
+        seen.push(req.params);
+        return { action: "accept", content: { choice } };
+      });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(a), client.connect(b)]);
+      try {
+        const call = async (args) => JSON.parse((await client.callTool({ name: "verse8_git_tokens", arguments: { project: PROJECT, projectDir: tmpDir(), ...args } })).content[0].text);
+        const pre = await call({ action: "revoke_all" });
+        const r = await call({ action: "revoke_all", planId: pre.planId });
+        assert.equal(seen.length, 1, choice);
+        assert.equal(seen[0].message, pre.confirmation);
+        assert.deepEqual(seen[0].requestedSchema.properties.choice.enum, ["Cancel", "Run"]);
+        assert.equal(r.ok === true, choice === "Run", JSON.stringify(r));
+        assert.equal(deletes(calls).length, expectDeletes, choice);
+      } finally {
+        await client.close();
+      }
+    });
+  }
 });

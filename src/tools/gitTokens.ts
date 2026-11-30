@@ -12,7 +12,10 @@ import { LOGIN_HINT } from "../util/hints.js";
 import {
   apiFail,
   checkPlan,
+  GIT_TOKENS_AUTOMATION,
+  GIT_TOKENS_RECLONE,
   isApproved,
+  isCancelledNow,
   opFail,
   planGate,
   planIdField,
@@ -160,8 +163,31 @@ async function readTokens(projectPath: string, token: string): Promise<({ ok: tr
 }
 
 /** What a revoked token breaks — said with every revoke preview. */
-const CUTS_OFF =
-  "Every folder cloned with a revoked token — on this machine or another — can no longer push or pull until it is set up with a new token; a revoked token cannot be restored.";
+const CUTS_OFF = `Every folder cloned with a revoked token — on this machine or another — can no longer push or pull, and a revoked token cannot be restored; ${GIT_TOKENS_RECLONE}.`;
+
+/**
+ * A DELETE that did not come back as a clear success may still have revoked:
+ * the backend's revoke-all revokes token by token in parallel and answers 500
+ * when one of them fails, a dropped connection loses the answer to a revoke
+ * that went through, and a 2xx body this tool cannot read says nothing
+ * either way. Those cases say so; a 4xx (refused before acting) does not.
+ */
+function deleteFail(what: string, r: Extract<ApiResult<unknown>, { ok: false }>): OpFail {
+  const f = backendFail(what, r);
+  const unclear = r.status === 0 || r.status >= 500 || (r.status >= 200 && r.status < 300);
+  if (!unclear) return f;
+  return {
+    ...f,
+    mayHaveRevoked: true,
+    hint: `${f.hint} Some or all of the tokens may already be revoked: call action list before anything else, and do not repeat the revoke blindly.`,
+  };
+}
+
+/** Stops a revoke the host gave up on (its tool timeout) before the DELETE, which cannot be undone. */
+function cancelledBeforeDelete(host: ConfirmHost | undefined): OpFail | null {
+  if (!isCancelledNow(host)) return null;
+  return opFail("confirm_unavailable", "Nothing was revoked: the host cancelled this tool call before the revoke request was sent. Call again (with a fresh preview) if it is still wanted.");
+}
 
 /** The project path from `project`, or from projectDir's gitlab.verse8.io origin. */
 function resolveProject(input: GitTokensInput, projectDir: string): { ok: true; projectPath: string } | OpFail {
@@ -229,7 +255,9 @@ async function runWith(input: GitTokensInput, projectDir: string, auth: TokenRes
             ? {
                 unidentified: listed.unidentified,
                 warnings: [
-                  `${listed.unidentified.length} active token(s) came from the server without an id (\`unidentified\`): they count against the limit and revoke_all revokes them, but they cannot be revoked one by one here — see the web editor's Git Clone menu.`,
+                  // No pointer to the web editor: its per-token Revoke sends the
+                  // missing id as nothing, which the backend reads as "revoke all".
+                  `${listed.unidentified.length} active token(s) came from the server without an id (\`unidentified\`): they count against the limit and only revoke_all revokes them; no tool can revoke one of them alone.`,
                 ],
               }
             : {}),
@@ -240,7 +268,7 @@ async function runWith(input: GitTokensInput, projectDir: string, auth: TokenRes
         };
       }
       case "revoke":
-        return await runRevoke(input, projectPath, token);
+        return await runRevoke(input, projectPath, token, host);
       case "revoke_all":
         return await runRevokeAll(input, projectPath, token, host);
     }
@@ -249,7 +277,7 @@ async function runWith(input: GitTokensInput, projectDir: string, auth: TokenRes
   }
 }
 
-async function runRevoke(input: GitTokensInput, projectPath: string, token: string): Promise<GitTokensResult> {
+async function runRevoke(input: GitTokensInput, projectPath: string, token: string, host: ConfirmHost | undefined): Promise<GitTokensResult> {
   if (input.tokenId === undefined) {
     return opFail("invalid_input", "revoke needs tokenId (from action list). Revoking every token is the separate action revoke_all.");
   }
@@ -274,8 +302,10 @@ async function runRevoke(input: GitTokensInput, projectPath: string, token: stri
     warnings: [CUTS_OFF],
   });
   if (!isApproved(gate)) return gate;
+  const cancelled = cancelledBeforeDelete(host);
+  if (cancelled) return cancelled;
   const r = await revokeProjectAccessToken(projectPath, t.tokenId, token);
-  if (!r.ok) return backendFail(`DELETE /api/gitlab/project-access-token (token ${t.tokenId})`, r);
+  if (!r.ok) return deleteFail(`DELETE /api/gitlab/project-access-token (token ${t.tokenId})`, r);
   return { ok: true, action: "revoke", dryRun: false, projectPath, revoked: t };
 }
 
@@ -311,14 +341,16 @@ async function runRevokeAll(input: GitTokensInput, projectPath: string, token: s
       activeCount: activeCount(listed),
       revokes: listed.tokens,
       ...(listed.unidentified.length > 0 ? { alsoRevokesUnidentified: listed.unidentified } : {}),
-      warnings: [CUTS_OFF],
+      warnings: [CUTS_OFF, `Also: ${GIT_TOKENS_AUTOMATION}.`],
     },
     host,
     again,
   );
   if (!isApproved(gate)) return gate;
+  const cancelled = cancelledBeforeDelete(host);
+  if (cancelled) return cancelled;
   const r = await revokeAllProjectAccessTokens(projectPath, token);
-  if (!r.ok) return backendFail("DELETE /api/gitlab/project-access-token (all tokens)", r);
+  if (!r.ok) return deleteFail("DELETE /api/gitlab/project-access-token (all tokens)", r);
   return {
     ok: true,
     action: "revoke_all",
@@ -327,5 +359,6 @@ async function runRevokeAll(input: GitTokensInput, projectPath: string, token: s
     revokedCount: activeCount(listed),
     revoked: listed.tokens,
     ...(listed.unidentified.length > 0 ? { revokedUnidentified: listed.unidentified } : {}),
+    note: "revokedCount and revoked are the tokens read just before the revoke; the backend revokes every active token at that moment, so one granted in between was revoked too. Call action list to see what is left.",
   };
 }

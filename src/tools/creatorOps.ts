@@ -420,18 +420,32 @@ function gitTokensConfirm(p: Plan): ConfirmText {
   const day = (v: unknown): string => (typeof v === "string" && v.length > 0 ? v.slice(0, 10) : "unknown");
   const dates = (t: Record<string, unknown>): string => `created ${day(t.createdAt)}, expires ${day(t.expiresAt)}`;
   const named = (t: Record<string, unknown>): boolean => typeof t.name === "string" && t.name.length > 0;
-  const each = tokens.map((t) => (named(t) ? `${shown(t.name)} (${dates(t)})` : `1 token that cannot be told apart (id ${t.tokenId}, no name; ${dates(t)})`));
+  // Names and the project path in full: they are what tells the user which
+  // tokens and which project this is (names are at most 100 characters).
+  const each = tokens.map((t) => (named(t) ? `${full(t.name)} (${dates(t)})` : `1 token that cannot be told apart (id ${t.tokenId}, no name; ${dates(t)})`));
   if (unidentified.length > 0) {
     const n = unidentified.length;
-    each.push(`${n} token${n === 1 ? "" : "s"} that cannot be told apart (no id from the server; ${unidentified.map((t) => (named(t) ? `${shown(t.name)}, ` : "") + dates(t)).join(" / ")})`);
+    each.push(`${n} token${n === 1 ? "" : "s"} that cannot be told apart (no id from the server; ${unidentified.map((t) => (named(t) ? `${full(t.name)}, ` : "") + dates(t)).join(" / ")})`);
   }
   return {
     question: "Revoke EVERY Git access token of this project?",
-    target: `Project: ${shown(p.target.projectPath)}`,
-    change: `Revokes all ${total} active token${total === 1 ? "" : "s"}: ${each.join(", ")}; every folder cloned with them, on this machine or another, can no longer push or pull`,
-    undo: "Undo: none — a revoked token cannot be restored; each folder needs a new token (clone it again with verse8_open_project)",
+    target: `Project: ${full(p.target.projectPath)}`,
+    // The backend revokes every active token with repository read and write,
+    // not only the ones Verse8 granted (agent8 isActiveProjectAccessToken).
+    change: `Revokes all ${total} active token${total === 1 ? "" : "s"}: ${each.join(", ")}; every folder cloned with them, on this machine or another, can no longer push or pull, and ${GIT_TOKENS_AUTOMATION}`,
+    undo: `Undo: none — a revoked token cannot be restored; ${GIT_TOKENS_RECLONE}`,
   };
 }
+/** Said wherever revoke_all is described: what else it cuts off. */
+export const GIT_TOKENS_AUTOMATION =
+  "any CI job or automation that uses one of these tokens (one made by hand with repository read and write counts too) stops working";
+/**
+ * How a cut-off folder gets going again. verse8_open_project into the same
+ * folder answers clone_target_exists and points to verse8_attach, which does
+ * not touch the origin URL — so the old token would stay in it.
+ */
+export const GIT_TOKENS_RECLONE =
+  "to keep working, clone the project again with verse8_open_project into another targetDir and carry over any work that was not pushed; leave the old folder as it is until then";
 
 // ── when a VX Shop item is on sale ──
 //
@@ -827,7 +841,7 @@ function portalOf(p: Plan): string {
 }
 
 /** Whether the host has cancelled the tool call. When that cannot be told, it counts as cancelled. */
-function isCancelledNow(host: ConfirmHost | undefined): boolean {
+export function isCancelledNow(host: ConfirmHost | undefined): boolean {
   try {
     return host?.isCancelled?.() ?? false;
   } catch {
