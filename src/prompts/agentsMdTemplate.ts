@@ -9,7 +9,9 @@ import { NEW_PROJECT_CONFIRM_STEPS } from "./newProjectSteps.js";
 // catalog and the plugin rules (#66 review): hosts that read only the first
 // N bytes of AGENTS.md (Codex `project_doc_max_bytes`, 32 KiB by default)
 // cut it first instead of the rules before it, and the same flow is in the
-// verse8_vxshop tool description.
+// verse8_vxshop tool description. For the same reason, notes that only
+// matter in rare cases (the preview `verseMismatch` line) go after the
+// catalog, not into the rules before it.
 
 export const AGENTS_MD_TEMPLATE = `# Verse8 Project — Agent Instructions
 
@@ -137,15 +139,10 @@ verify (new feature, asset swap, UI tweak, gameplay logic, bug fix), run
    If this is a GameServer project (\`server.ts\`, \`server.js\`, or a
    \`server/\` directory present), additionally runs
    \`npx -y @agent8/gameserver-node build\` and
-   \`npx -y @agent8/deploy --preview\` (with the verse and account the
-   client connects with: \`.env\`, unless \`.env.local\` / \`.env.development\` /
-   \`.env.development.local\` sets them) so the local client has a
-   freshly deployed server to call. If \`.agent8.lock\` disagrees with
-   those files, \`verseMismatch\` says which file each value came from —
-   relay that to the user, and ask before running \`verse8_attach\` (it
-   makes a new verse rather than copying the lock's). Each step is blocking;
-   failure aborts before the dev server starts and returns
-   \`preflight_failed\` with the failing step + stderr tail.
+   \`npx -y @agent8/deploy --preview\` so the local client has a freshly
+   deployed server to call. Each step is blocking; failure aborts before
+   the dev server starts and returns \`preflight_failed\` with the
+   failing step + stderr tail.
 3. Launches \`bun run dev\` detached on port 5173
 4. Returns the preview URL (\`http://localhost:5173\`) for you to relay
 
@@ -358,6 +355,8 @@ A 2D game stays on the 2D stack (Phaser).
 
 Call \`verse8_status\`. If \`project.attached\` is false, call
 \`verse8_attach\` — it is idempotent.
+
+If a \`verse8_preview\` result has \`verseMismatch\`, relay its hint to the user.
 
 ## VX Shop items (only when the game sells something for VX)
 

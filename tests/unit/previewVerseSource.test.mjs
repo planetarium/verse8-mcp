@@ -3,10 +3,14 @@
 // `.env.development` > `.env.local` > `.env`), while `@agent8/deploy`
 // resolves the verse as flag > `.agent8.lock` > `.env`. These tests pin that
 // verse8_preview hands the client's verse / account to the deploy step as
-// flags (so a stale lock cannot send the server elsewhere), that the result
-// says so when the files disagree — on success and on failure, from the
-// values read before the steps ran — and that verse8_deploy publishes the
-// `.env` verse under the same fixture.
+// flags (so a stale lock cannot send the server elsewhere), that it always
+// re-uploads server.js (`.deployed` keeps one hash for every verse), that the
+// result says so when the files disagree — on success and on failure — that
+// the lookup tools read the same preview verse, and that verse8_deploy
+// publishes the `.env` verse under the same fixture.
+//
+// No test here releases a port and binds it again: runPreview gets a port
+// held open for the call (`already_running`, nothing spawned).
 
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
@@ -18,6 +22,10 @@ import { createServer } from "node:net";
 
 import * as preview from "../../dist/tools/preview.js";
 import { deployInputSchema, runDeploy } from "../../dist/tools/deploy.js";
+import { runCheckpoint } from "../../dist/tools/checkpoint.js";
+import { gameserverInputSchema, runGameserver } from "../../dist/tools/gameserver.js";
+import { deployStatusInputSchema, runDeployStatus } from "../../dist/tools/deployStatus.js";
+import { AGENTS_MD_TEMPLATE } from "../../dist/prompts/agentsMdTemplate.js";
 import * as envFile from "../../dist/context/envFile.js";
 import { unsafeShellTokens } from "../../dist/util/shellArgv.js";
 
@@ -30,29 +38,24 @@ const readEnvValue = (...a) => envFile.readEnvValue(...a);
 const ENV_VERSE = "0xabc-1700000000000";
 const LOCK_VERSE = "0xold-1600000000000";
 const LOCAL_VERSE = "0xabc-1800000000000";
-// Spawning the dev server and killing it is POSIX-only in these tests.
-const posixOnly = { skip: process.platform === "win32" };
 
 const made = [];
-const spawnedPids = [];
 after(() => {
-  for (const pid of spawnedPids) {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      /* already dead */
-    }
-  }
   for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
 });
+
+function tmp(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  made.push(dir);
+  return dir;
+}
 
 /**
  * A gameserver project; `env` / `lock` are file bodies (null = no file),
  * `files` maps other file names (e.g. `.env.local`) to bodies.
  */
 function project({ env = `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n`, lock = null, files = {} } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-verse-source-"));
-  made.push(dir);
+  const dir = tmp("verse8-verse-source-");
   fs.mkdirSync(path.join(dir, "server"));
   if (env !== null) fs.writeFileSync(path.join(dir, ".env"), env);
   if (lock !== null) fs.writeFileSync(path.join(dir, ".agent8.lock"), lock);
@@ -70,8 +73,9 @@ const STALE_LOCK = `VITE_AGENT8_ACCOUNT=0xold\nVITE_AGENT8_VERSE=${LOCK_VERSE}\n
  */
 async function withFakeNpx(dir, fn, hooks = {}) {
   const bin = path.join(dir, "_bin");
-  fs.mkdirSync(bin);
+  fs.mkdirSync(bin, { recursive: true });
   const log = path.join(dir, "_npx.log");
+  fs.rmSync(log, { force: true });
   fs.writeFileSync(
     path.join(bin, "npx.cjs"),
     [
@@ -104,22 +108,7 @@ function serverOnly(dir) {
   return runPreview(previewInputSchema.parse({ projectDir: dir, serverOnly: true }), dir);
 }
 
-async function reservePort() {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
-/**
- * A port held open for the test, so runPreview reports `already_running` and
- * spawns nothing. Held only as long as one runPreview call: another test
- * file that picked the same free port would see it in use.
- */
+/** A port held open for the call, so runPreview reports `already_running` and spawns nothing. */
 async function occupiedPort() {
   const srv = createServer((c) => c.end());
   await new Promise((resolve, reject) => {
@@ -129,19 +118,45 @@ async function occupiedPort() {
   return { port: srv.address().port, close: () => new Promise((r) => srv.close(r)) };
 }
 
-/** runPreview without a checkpoint against an occupied port (no dev server spawn). */
-async function startOnlyPreview(dir, port, extra = {}) {
-  return runPreview(
-    previewInputSchema.parse({
-      projectDir: dir,
-      startOnly: true,
-      installCommand: "node -e 0",
-      previewPort: port,
-      ...extra,
-    }),
-    dir,
-  );
+/** runPreview without a checkpoint, against a port held open for the call. */
+async function startOnlyPreview(dir, extra = {}) {
+  const held = await occupiedPort();
+  try {
+    return await runPreview(
+      previewInputSchema.parse({
+        projectDir: dir,
+        startOnly: true,
+        installCommand: "node -e 0",
+        previewPort: held.port,
+        ...extra,
+      }),
+      dir,
+    );
+  } finally {
+    await held.close();
+  }
 }
+
+/** Stub fetch (recording the paths asked) and the login for `fn`. */
+async function withFetch(handler, fn) {
+  const asked = [];
+  const saved = { fetch: globalThis.fetch, tok: process.env.VERSE8_ACCESS_TOKEN };
+  globalThis.fetch = async (url, init) => {
+    const u = new URL(url);
+    asked.push(`${u.pathname}${u.search}`);
+    return handler(u, init);
+  };
+  process.env.VERSE8_ACCESS_TOKEN = "test-token";
+  try {
+    return { result: await fn(), asked };
+  } finally {
+    globalThis.fetch = saved.fetch;
+    if (saved.tok === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
+    else process.env.VERSE8_ACCESS_TOKEN = saved.tok;
+  }
+}
+
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
@@ -158,6 +173,13 @@ test("readEnvValue: Vite's dev order — .env.development.local > .env.developme
   // Only the files given are read (verse8_deploy reads .env alone).
   assert.deepEqual(readEnvValue(dir, key, [".env"]), { value: "a", file: ".env" });
   assert.deepEqual(readEnvValue(project({ env: null }), key), { value: null, file: null });
+});
+
+test("readEnvValue: `export ` and a trailing comment are read as Vite and the deploy CLI read them", () => {
+  const key = "VITE_AGENT8_VERSE";
+  const dir = project({ env: `VITE_AGENT8_VERSE=${ENV_VERSE} # note\n`, files: { ".env.local": `export VITE_AGENT8_VERSE=${LOCAL_VERSE}\n` } });
+  assert.deepEqual(readEnvValue(dir, key), { value: LOCAL_VERSE, file: ".env.local" });
+  assert.deepEqual(readEnvValue(dir, key, [".env"]), { value: ENV_VERSE, file: ".env" });
 });
 
 test("verseSourceDifferences: no lock, a matching lock and an empty lock value are not differences", () => {
@@ -204,6 +226,14 @@ test("buildPreflightSteps: the preview deploy step carries the target verse and 
   assert.deepEqual(bare[bare.length - 1].args.slice(2), ["--preview"]);
 });
 
+test("AGENTS.md template: the verseMismatch note sits after the skills catalog; the preflight rule is as long as before", () => {
+  const catalog = AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}");
+  assert.ok(catalog > 0);
+  assert.equal(AGENTS_MD_TEMPLATE.slice(0, catalog).includes("verseMismatch"), false);
+  assert.ok(AGENTS_MD_TEMPLATE.slice(catalog).includes("verseMismatch"));
+  assert.ok(AGENTS_MD_TEMPLATE.includes("`npx -y @agent8/deploy --preview` so the local client has a freshly\n"));
+});
+
 // ── verse8_preview ───────────────────────────────────────────────────────
 
 test("runPreview serverOnly: a stale .agent8.lock does not move the deploy — the .env verse goes in as flags and the result says the files disagree", async () => {
@@ -218,7 +248,6 @@ test("runPreview serverOnly: a stale .agent8.lock does not move the deploy — t
   assert.deepEqual(notice.differences.map((d) => d.key), ["VITE_AGENT8_VERSE", "VITE_AGENT8_ACCOUNT"]);
   assert.match(notice.hint, new RegExp(LOCK_VERSE));
   assert.match(notice.hint, new RegExp(`${ENV_VERSE}-preview`));
-  assert.ok(notice.hint.includes(".agent8.lock was not changed."), notice.hint);
   // The lock is another tool's file: left as it was.
   assert.equal(fs.readFileSync(path.join(dir, ".agent8.lock"), "utf8"), STALE_LOCK);
 });
@@ -239,22 +268,26 @@ test("runPreview serverOnly: a .env.local verse is the one the client uses, so i
   assert.ok(notice.hint.includes(`ran with verse ${LOCAL_VERSE}-preview (from .env.local)`), notice.hint);
 });
 
-test("runPreview serverOnly: the notice describes the values read before the steps, even when the deploy rewrites .agent8.lock", async () => {
+test("runPreview serverOnly: a .env verse with a trailing comment deploys the value before the comment", async () => {
+  const dir = project({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE} # main verse\n` });
+  const { result, deployLine } = await withFakeNpx(dir, () => serverOnly(dir));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.match(deployLine, new RegExp(`--preview --verse ${ENV_VERSE} --account 0xabc$`));
+});
+
+test("runPreview serverOnly: the notice is built from the files as read before the steps, even if the deploy rewrites .agent8.lock", async () => {
   const dir = project({ lock: STALE_LOCK });
   const synced = `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n`;
   const { result } = await withFakeNpx(dir, () => serverOnly(dir), {
     deploy: `fs.writeFileSync(".agent8.lock", ${JSON.stringify(synced)});`,
   });
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(fs.readFileSync(path.join(dir, ".agent8.lock"), "utf8"), synced);
   const notice = result.preflight.verseMismatch;
   assert.ok(notice, "the lock now agrees, but this call deployed against the stale one");
   assert.deepEqual(notice.differences.map((d) => d.lock), [LOCK_VERSE, "0xold"]);
-  assert.ok(notice.hint.includes(".agent8.lock changed while the steps ran"), notice.hint);
-  assert.ok(!notice.hint.includes(".agent8.lock was not changed."), notice.hint);
 });
 
-test("runPreview serverOnly: a failed deploy still carries the notice, with the flags the deploy was given", async () => {
+test("runPreview serverOnly: a failed deploy carries the notice, the flags it was given, and says the mismatch may be why", async () => {
   const dir = project({ lock: STALE_LOCK });
   const { result } = await withFakeNpx(dir, () => serverOnly(dir), { deploy: "process.exit(1);" });
   assert.equal(result.ok, false);
@@ -264,83 +297,82 @@ test("runPreview serverOnly: a failed deploy still carries the notice, with the 
     verse: { value: ENV_VERSE, source: ".env" },
     account: { value: "0xabc", source: ".env" },
   });
-  assert.match(result.hint, /see verseMismatch/);
+  assert.match(result.hint, /see verseMismatch\); the mismatch may be why the deploy failed/);
 });
 
-test("runPreview serverOnly: a build that fails before the deploy → notice without deployedWith", async () => {
+test("runPreview serverOnly: a build that fails before the deploy → notice without deployedWith, and no claim it caused the failure", async () => {
   const dir = project({ lock: STALE_LOCK });
   const { result, deployLine } = await withFakeNpx(dir, () => serverOnly(dir), { build: "process.exit(1);" });
   assert.equal(result.stage, "preflight_failed");
   assert.equal(deployLine, null);
   assert.equal(result.verseMismatch.deployedWith, null);
   assert.match(result.verseMismatch.hint, /No preview deploy ran in this call/);
+  assert.match(result.hint, /see verseMismatch/);
+  assert.doesNotMatch(result.hint, /may be why/);
 });
 
-test("runPreview (full preflight): the deploy step gets the .env verse and the result carries the notice", posixOnly, async () => {
+test("runPreview (full preflight): the deploy step gets the .env verse and the result carries the notice", async () => {
   const dir = project({ lock: STALE_LOCK });
-  const port = await reservePort();
-  const listen = path.join(dir, "_listen.cjs");
-  fs.writeFileSync(listen, `require('net').createServer(c => c.end()).listen(${port}, '127.0.0.1');\n`);
-  const { result, deployLine } = await withFakeNpx(dir, () =>
-    runPreview(
-      previewInputSchema.parse({
-        projectDir: dir,
-        startOnly: true,
-        installCommand: "node -e 0",
-        previewCommand: `node ${listen}`,
-        previewPort: port,
-        logPath: "preview.log",
-        readinessTimeoutMs: 5000,
-      }),
-      dir,
-    ),
-  );
-  if (result.ok && typeof result.preview?.pid === "number") spawnedPids.push(result.preview.pid);
+  const { result, deployLine } = await withFakeNpx(dir, () => startOnlyPreview(dir));
   assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.preview.status, "already_running");
   assert.match(deployLine, new RegExp(`--preview --verse ${ENV_VERSE} --account 0xabc$`));
   assert.equal(result.preflight.verseMismatch?.clientVerse, `${ENV_VERSE}-preview`);
 });
 
-// The next two return before the port check, so they hold no port: other
-// test files reserve a free port and bind it again later, and a port held
-// here in between would read as `already_running` there.
+test("runPreview (full preflight): with a server.js hash in .deployed, a change of target verse still uploads server.js", async () => {
+  const dir = project();
+  // The fake deploy notes whether .deployed still held a server.js hash
+  // (the real CLI then skips the upload) and records one, as the CLI does.
+  const hook = [
+    'const d = fs.existsSync(".deployed") ? JSON.parse(fs.readFileSync(".deployed", "utf8")) : {};',
+    'fs.appendFileSync("_hash.log", ("server.js" in d ? "skip" : "upload") + " " + process.argv.slice(2).join(" ") + "\\n");',
+    'fs.writeFileSync(".deployed", JSON.stringify({ ...d, "server.js": "h" }));',
+  ].join("\n");
+  const first = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: hook });
+  assert.equal(first.result.ok, true, JSON.stringify(first.result));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, ".deployed"), "utf8")), { "server.js": "h" });
+  // The target verse changes (as after verse8_attach overwriteEnv).
+  fs.writeFileSync(path.join(dir, ".env"), `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${LOCAL_VERSE}\n`);
+  const second = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: hook });
+  assert.equal(second.result.ok, true, JSON.stringify(second.result));
+  const runs = fs.readFileSync(path.join(dir, "_hash.log"), "utf8").trim().split(/\r?\n/);
+  assert.equal(runs.length, 2);
+  assert.match(runs[1], new RegExp(`^upload .*--verse ${LOCAL_VERSE}`), runs.join("\n"));
+});
+
 test("runPreview (full preflight): a failed deploy carries the notice", async () => {
   const dir = project({ lock: STALE_LOCK });
-  const port = await reservePort();
-  const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir, port), { deploy: "process.exit(1);" });
+  const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: "process.exit(1);" });
   assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
   assert.equal(result.verseMismatch?.deployedWith?.verse.value, ENV_VERSE);
-  assert.match(result.hint, /see verseMismatch/);
+  assert.match(result.hint, /may be why the deploy failed/);
 });
 
 test("runPreview (full preflight): a .env verse that could be read as a flag stops before any step", async () => {
   const dir = project({ env: "VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=--prod\n" });
-  const port = await reservePort();
-  const { result, lines } = await withFakeNpx(dir, () => startOnlyPreview(dir, port));
+  fs.writeFileSync(path.join(dir, ".deployed"), JSON.stringify({ "server.js": "h" }));
+  const { result, lines } = await withFakeNpx(dir, () => startOnlyPreview(dir));
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(result.stage, "preflight_failed");
   assert.match(result.hint, /unexpected characters/);
   assert.deepEqual(lines, [], "no npx step may run");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, ".deployed"), "utf8")), { "server.js": "h" });
 });
 
 test("runPreview skipPreflight: the notice says no deploy ran (deployedWith null)", async () => {
   const dir = project({ lock: STALE_LOCK });
-  const held = await occupiedPort();
-  try {
-    const result = await startOnlyPreview(dir, held.port, { skipPreflight: true });
-    assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(result.preview.status, "already_running");
-    const notice = result.preflight.verseMismatch;
-    assert.ok(notice, "expected preflight.verseMismatch");
-    assert.equal(notice.deployedWith, null);
-    assert.match(notice.hint, /No preview deploy ran in this call/);
-    assert.ok(notice.hint.includes(`The client connects to ${ENV_VERSE}-preview (from .env)`), notice.hint);
-    // Files that agree → no notice.
-    const clean = await startOnlyPreview(project(), held.port, { skipPreflight: true });
-    assert.equal("verseMismatch" in clean.preflight, false);
-  } finally {
-    await held.close();
-  }
+  const result = await startOnlyPreview(dir, { skipPreflight: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.preview.status, "already_running");
+  const notice = result.preflight.verseMismatch;
+  assert.ok(notice, "expected preflight.verseMismatch");
+  assert.equal(notice.deployedWith, null);
+  assert.match(notice.hint, /No preview deploy ran in this call/);
+  assert.ok(notice.hint.includes(`The client connects to ${ENV_VERSE}-preview (from .env)`), notice.hint);
+  // Files that agree → no notice.
+  const clean = await startOnlyPreview(project(), { skipPreflight: true });
+  assert.equal("verseMismatch" in clean.preflight, false);
 });
 
 test("runPreview serverOnly: files that agree (or no lock) → same flags, no notice", async () => {
@@ -374,13 +406,24 @@ test("runPreview serverOnly: a .env verse that could be read as a flag stops bef
   }
 });
 
+test("verseMismatchNotice: a verse the checkpoint created in this call is named, with the lock verse it did not copy", () => {
+  const sources = { verse: { value: ENV_VERSE, file: ".env" }, account: { value: "0xabc", file: ".env" }, differences: [
+    { key: "VITE_AGENT8_VERSE", env: ENV_VERSE, envFile: ".env", lock: LOCK_VERSE },
+  ] };
+  const notice = preview.verseMismatchNotice(sources, { verse: ENV_VERSE, account: "0xabc" }, { createdVerse: ENV_VERSE });
+  assert.ok(notice.hint.includes(`verse8_checkpoint created VITE_AGENT8_VERSE=${ENV_VERSE} in .env during this call`), notice.hint);
+  assert.ok(notice.hint.includes(`.agent8.lock names ${LOCK_VERSE}`), notice.hint);
+  const plain = preview.verseMismatchNotice(sources, { verse: ENV_VERSE, account: "0xabc" });
+  assert.ok(!plain.hint.includes("verse8_checkpoint created"), plain.hint);
+});
+
 // The notice must describe the deploy that actually ran. Each case states,
 // as literals, the flags the deploy CLI must get, what it then resolves
 // (flag > .agent8.lock > .env, as in its resolve-config.js) and the
 // sentences the hint must carry.
 const kv = (verse, account) =>
   [account && `VITE_AGENT8_ACCOUNT=${account}`, verse && `VITE_AGENT8_VERSE=${verse}`].filter(Boolean).join("\n") + "\n";
-const ATTACH = "verse8_attach does not copy the .agent8.lock values: it creates a new verse and writes the logged-in wallet as the account.";
+const ATTACH = "verse8_attach does not copy the .agent8.lock verse: it creates a new one.";
 const CLIENT = "That verse is the one the client connects to.";
 const NO_VERSE = "No env file sets VITE_AGENT8_VERSE, so the client has no verse to connect to while the server followed .agent8.lock.";
 const NO_ACCOUNT = "No env file sets VITE_AGENT8_ACCOUNT, so the account came from .agent8.lock.";
@@ -396,14 +439,16 @@ const NOTICE_CASES = [
     lacks: [NO_VERSE, NO_ACCOUNT, ATTACH],
   },
   {
+    // Only the account is missing: attach would keep the verse and add the
+    // account, so the "creates a new verse" warning must not appear.
     name: ".env has the verse only, lock has both",
     env: [ENV_VERSE, null],
     lock: [LOCK_VERSE, "0xold"],
     flags: `--preview --verse ${ENV_VERSE}`,
     deployedWith: { verse: { value: ENV_VERSE, source: ".env" }, account: { value: "0xold", source: ".agent8.lock" } },
     ran: `The preview deploy ran with verse ${ENV_VERSE}-preview (from .env) and account 0xold (from .agent8.lock).`,
-    has: [CLIENT, NO_ACCOUNT, ATTACH],
-    lacks: [NO_VERSE],
+    has: [CLIENT, NO_ACCOUNT],
+    lacks: [NO_VERSE, ATTACH],
   },
   {
     name: ".env has the account only, lock has both",
@@ -464,6 +509,69 @@ for (const c of NOTICE_CASES) {
   });
 }
 
+// ── verse8_checkpoint ────────────────────────────────────────────────────
+
+/** A git project the checkpoint can commit in and push (to a local bare repo). */
+function checkpointProject({ env, lock }) {
+  const root = tmp("verse8-verse-source-ckpt-");
+  const bare = path.join(root, "origin.git");
+  execFileSync("git", ["init", "-q", "--bare", bare]);
+  const dir = path.join(root, "proj");
+  fs.mkdirSync(dir);
+  const git = (...a) => execFileSync("git", a, { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  git("init", "-q");
+  git("config", "user.email", "t@t");
+  git("config", "user.name", "t");
+  git("remote", "add", "origin", "https://gitlab.verse8.io/u/demo.git");
+  git("remote", "set-url", "--push", "origin", bare);
+  fs.mkdirSync(path.join(dir, ".verse8"));
+  fs.writeFileSync(path.join(dir, ".verse8", "project.json"), JSON.stringify({ version: 1, projectId: "demo" }));
+  fs.writeFileSync(path.join(dir, ".env"), env);
+  if (lock) fs.writeFileSync(path.join(dir, ".agent8.lock"), lock);
+  fs.writeFileSync(path.join(dir, "index.html"), "<title>demo</title>\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "init");
+  return dir;
+}
+
+test("runCheckpoint: when the .env self-heal creates a verse while .agent8.lock has one, the result says so", async () => {
+  const dir = checkpointProject({ env: "VITE_AGENT8_ACCOUNT=0xabc\n", lock: `VITE_AGENT8_VERSE=${LOCK_VERSE}\n` });
+  fs.writeFileSync(path.join(dir, "game.js"), "1\n");
+  const input = { projectDir: dir, skipAttachCheck: true, useAutoToolLog: false, message: "[verse8] test" };
+  const { result } = await withFetch(() => json(500, {}), () => runCheckpoint(input, dir));
+  const created = envFile.readEnvVerse(dir);
+  assert.match(created ?? "", /^0xabc-\d+$/);
+  assert.equal(result.envCreatedVerse, created, JSON.stringify(result));
+  assert.ok(result.envCreatedVerseHint.includes(`.agent8.lock names ${LOCK_VERSE}`), result.envCreatedVerseHint);
+  // The next call finds the verse in place: nothing to report.
+  fs.writeFileSync(path.join(dir, "game.js"), "2\n");
+  const again = await withFetch(() => json(500, {}), () => runCheckpoint(input, dir));
+  assert.equal("envCreatedVerse" in again.result, false);
+});
+
+// ── lookup tools ─────────────────────────────────────────────────────────
+
+test("verse8_gameserver preview and verse8_deploy_status read the preview verse the way the preview deploy does (.env.local wins)", async () => {
+  const dir = checkpointProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n` });
+  fs.writeFileSync(path.join(dir, ".env.local"), `VITE_AGENT8_VERSE=${LOCAL_VERSE}\n`);
+  const gw = await withFetch(() => json(200, { version: "1" }), () =>
+    runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "preview" }), dir),
+  );
+  assert.equal(gw.result.verse, `${LOCAL_VERSE}-preview`, JSON.stringify(gw.result));
+  assert.ok(gw.asked.every((p) => !p.includes(`${ENV_VERSE}-preview`)), gw.asked.join("\n"));
+  // prod stays the .env verse.
+  const prod = await withFetch(() => json(200, { version: "1" }), () =>
+    runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "prod" }), dir),
+  );
+  assert.equal(prod.result.verse, ENV_VERSE);
+  const st = await withFetch((u) => (u.pathname.startsWith("/v1/verses/") ? json(200, { version: "1" }) : json(404, { message: "Verse not found" })), () =>
+    runDeployStatus(deployStatusInputSchema.parse({ projectDir: dir }), dir),
+  );
+  assert.equal(st.result.verseId, ENV_VERSE, JSON.stringify(st.result));
+  assert.equal(st.result.gameServer.preview.verse, `${LOCAL_VERSE}-preview`);
+  assert.equal(st.result.gameServer.prod.verse, ENV_VERSE);
+});
+
 // ── verse8_deploy ────────────────────────────────────────────────────────
 
 /** A first-deploy dryRun of `dir` against a stub verse API; returns the result and the API paths asked. */
@@ -476,40 +584,25 @@ async function deployDryRun(dir) {
     JSON.stringify({ version: 1, projectId: "demo", attachedAt: new Date().toISOString() }),
   );
   fs.writeFileSync(path.join(dir, "thumb.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-  const asked = [];
-  const savedFetch = globalThis.fetch;
-  const savedToken = process.env.VERSE8_ACCESS_TOKEN;
-  globalThis.fetch = async (url) => {
-    const u = new URL(url);
-    asked.push(`${u.pathname}${u.search}`);
-    const found = u.pathname === "/v1/verse/id-available";
-    return new Response(JSON.stringify(found ? { verseId: ENV_VERSE, available: true } : { message: "Verse not found" }), {
-      status: found ? 200 : 404,
-      headers: { "Content-Type": "application/json" },
-    });
-  };
-  process.env.VERSE8_ACCESS_TOKEN = "test-token";
-  try {
-    const res = await runDeploy(
-      deployInputSchema.parse({
-        projectDir: dir,
-        skipAttachCheck: true,
-        dryRun: true,
-        title: "My Game",
-        tags: ["rpg"],
-        thumbnailPath: "thumb.png",
-        releaseNoteTitle: "Initial release",
-        releaseNoteTypes: ["New"],
-        releaseNoteDescription: "First playable build.",
-      }),
-      dir,
-    );
-    return { res, asked };
-  } finally {
-    globalThis.fetch = savedFetch;
-    if (savedToken === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
-    else process.env.VERSE8_ACCESS_TOKEN = savedToken;
-  }
+  const { result: res, asked } = await withFetch(
+    (u) => (u.pathname === "/v1/verse/id-available" ? json(200, { verseId: ENV_VERSE, available: true }) : json(404, { message: "Verse not found" })),
+    () =>
+      runDeploy(
+        deployInputSchema.parse({
+          projectDir: dir,
+          skipAttachCheck: true,
+          dryRun: true,
+          title: "My Game",
+          tags: ["rpg"],
+          thumbnailPath: "thumb.png",
+          releaseNoteTitle: "Initial release",
+          releaseNoteTypes: ["New"],
+          releaseNoteDescription: "First playable build.",
+        }),
+        dir,
+      ),
+  );
+  return { res, asked };
 }
 
 test("runDeploy dryRun: with a stale .agent8.lock the publish still targets the .env verse, and a warning names both", async () => {
@@ -521,7 +614,23 @@ test("runDeploy dryRun: with a stale .agent8.lock the publish still targets the 
   assert.ok(warning, JSON.stringify(res.warnings));
   assert.match(warning, new RegExp(LOCK_VERSE));
   assert.ok(warning.includes(`This deploy will publish to the .env verse (${ENV_VERSE})`), warning);
+  assert.match(warning, /separate game/);
   assert.doesNotMatch(warning, /confirm with the user/);
+});
+
+test("runDeploy dryRun: a lock that differs only in the account → warning without the separate-game sentence", async () => {
+  const { res } = await deployDryRun(project({ lock: `VITE_AGENT8_ACCOUNT=0xold\nVITE_AGENT8_VERSE=${ENV_VERSE}\n` }));
+  assert.equal(res.ok, true, JSON.stringify(res));
+  const warning = res.warnings.find((w) => w.includes(".agent8.lock"));
+  assert.ok(warning, JSON.stringify(res.warnings));
+  assert.match(warning, /VITE_AGENT8_ACCOUNT: \.agent8\.lock 0xold, \.env 0xabc/);
+  assert.doesNotMatch(warning, /separate game/);
+});
+
+test("runDeploy dryRun: a .env verse with a trailing comment publishes the value before it", async () => {
+  const { res } = await deployDryRun(project({ env: `VITE_AGENT8_ACCOUNT=0xabc # me\nexport VITE_AGENT8_VERSE=${ENV_VERSE} # main\n` }));
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.publishBody.verseId, ENV_VERSE);
 });
 
 test("runDeploy: a .env verse or account that the deploy CLI would read as a flag is refused before any network", async () => {

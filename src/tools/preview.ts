@@ -9,7 +9,6 @@ import {
   AGENT8_LOCK_FILE,
   VERSE_KEY,
   isSafeCliValue,
-  readAgent8Lock,
   readEnvValue,
   verseSourceDifferences,
   type EnvValue,
@@ -22,6 +21,7 @@ import {
   checkpointInputSchema,
   runCheckpoint,
   type CheckpointResult,
+  type EnvCreatedVerse,
 } from "./checkpoint.js";
 import { isSafeAbsPath } from "../util/safePath.js";
 import { LOGIN_HINT } from "../util/hints.js";
@@ -521,16 +521,14 @@ function previewDeployCommand(target?: PreviewDeployTarget): string {
 
 /**
  * What the game client and `@agent8/deploy` would each read, taken once
- * before any preflight step runs so the notice describes the inputs of this
- * call even if a step rewrites a file.
+ * before any preflight step runs, so the notice and the deploy flags come
+ * from one read.
  */
 export interface VerseSources {
   /** The client's verse / account: the env files in Vite's dev order. */
   verse: EnvValue;
   account: EnvValue;
   differences: VerseSourceDifference[];
-  /** Raw `.agent8.lock` body (null = no file), to tell whether a step changed it. */
-  lockRaw: string | null;
 }
 
 export function readVerseSources(cwd: string): VerseSources {
@@ -538,7 +536,6 @@ export function readVerseSources(cwd: string): VerseSources {
     verse: readEnvValue(cwd, VERSE_KEY),
     account: readEnvValue(cwd, ACCOUNT_KEY),
     differences: verseSourceDifferences(cwd),
-    lockRaw: readAgent8Lock(cwd),
   };
 }
 
@@ -568,13 +565,13 @@ export function readPreviewDeployTarget(
  * or account than the env files the client reads. Built from `sources`, read
  * before the steps ran. `target` holds the flags this call passed to the
  * deploy step, so the hint reports what the deploy was given; null when no
- * deploy ran (`skipPreflight`, or an earlier step failed). `lockAfter` is the
- * lock body after the steps; undefined when nothing ran.
+ * deploy ran (`skipPreflight`, or an earlier step failed). `createdVerse` is
+ * the verse this call's checkpoint wrote into `.env` because it had none.
  */
 export function verseMismatchNotice(
   sources: VerseSources,
   target: PreviewDeployTarget | null,
-  lockAfter?: string | null,
+  opts: { createdVerse?: string | null } = {},
 ): VerseMismatchNotice | undefined {
   const { differences } = sources;
   if (differences.length === 0) return undefined;
@@ -614,20 +611,20 @@ export function verseMismatchNotice(
       parts.push("No env file sets VITE_AGENT8_ACCOUNT, so the account came from .agent8.lock.");
     }
   }
-  // A value only the lock holds: verse8_attach would not copy it but mint a
-  // new verse (and write the logged-in wallet), moving client and server
-  // off a verse that may already be published.
-  if (differences.some((d) => d.env === null)) {
+  // A verse only the lock holds: verse8_attach would not copy it but mint a
+  // new verse, moving client and server off a verse that may already be
+  // published. A missing account alone is not that case — attach then keeps
+  // the verse and only adds the account.
+  const lockVerse = differences.find((d) => d.key === VERSE_KEY);
+  if (lockVerse && opts.createdVerse) {
     parts.push(
-      "verse8_attach does not copy the .agent8.lock values: it creates a new verse and writes the logged-in wallet as the account. " +
-        "Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into .env instead of running verse8_attach.",
+      `verse8_checkpoint created VITE_AGENT8_VERSE=${opts.createdVerse} in .env during this call because .env had none, while .agent8.lock names ${lockVerse.lock}. ` +
+        "Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into .env and re-run.",
     );
-  }
-  if (lockAfter !== undefined) {
+  } else if (lockVerse && lockVerse.env === null) {
     parts.push(
-      lockAfter === sources.lockRaw
-        ? ".agent8.lock was not changed."
-        : ".agent8.lock changed while the steps ran (the deploy CLI or another step rewrote it); the values above are the ones read before the steps.",
+      "verse8_attach does not copy the .agent8.lock verse: it creates a new one. " +
+        "Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into .env instead of running verse8_attach.",
     );
   }
   return {
@@ -655,25 +652,28 @@ function preflightTargetFailure(hint: string, gameserver: boolean): PreviewResul
 }
 
 /**
- * The notice for a preflight that stopped at `failed`: the deploy flags
- * count as used only when the deploy step itself is the one that failed.
+ * The notice for a preflight that stopped at `failed`, and the line its hint
+ * gets. The deploy flags count as used only when the deploy step itself
+ * failed, and only then can the mismatch be the cause (an install or build
+ * step does not read the verse).
  */
 function failedPreflightNotice(
   sources: VerseSources,
   target: PreviewDeployTarget,
   steps: PreflightSpec[],
   failed: PreflightStepResult,
-  cwd: string,
-): VerseMismatchNotice | undefined {
+  opts: { createdVerse?: string | null } = {},
+): { notice: VerseMismatchNotice | undefined; hintSuffix: string } {
   const deployStep = steps[steps.length - 1];
   const deployRan = deployStep !== undefined && failed.command === deployStep.command;
-  return verseMismatchNotice(sources, deployRan ? target : null, readAgent8Lock(cwd));
-}
-
-function mismatchFailureSuffix(notice: VerseMismatchNotice | undefined): string {
-  return notice
-    ? "\n.agent8.lock disagrees with the env files (see verseMismatch); the mismatch may be why it failed — tell the user."
-    : "";
+  const notice = verseMismatchNotice(sources, deployRan ? target : null, opts);
+  if (!notice) return { notice, hintSuffix: "" };
+  return {
+    notice,
+    hintSuffix: deployRan
+      ? "\n.agent8.lock disagrees with the env files (see verseMismatch); the mismatch may be why the deploy failed — tell the user."
+      : "\n.agent8.lock disagrees with the env files (see verseMismatch) — tell the user.",
+  };
 }
 
 function runPreflightSteps(
@@ -792,13 +792,13 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
   const steps = buildPreflightSteps(input.installCommand, true, { token, skipInstall: true, target: resolved.target });
   const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
   if (!result.ok) {
-    const verseMismatch = failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep, cwd);
+    const { notice: verseMismatch, hintSuffix } = failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep);
     return {
       ok: false,
       stage: "preflight_failed",
       hint:
         `Server-only preview deploy aborted at: ${result.failedStep.command} (exit ${result.failedStep.exitCode}). The running dev server was not touched.` +
-        mismatchFailureSuffix(verseMismatch) +
+        hintSuffix +
         (result.failedStep.stderrTail ? `\n--- stderr (last lines) ---\n${result.failedStep.stderrTail}` : ""),
       failedStep: result.failedStep,
       stepsCompleted: result.completed,
@@ -807,7 +807,7 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
     };
   }
   const verse = resolved.sources.verse.value;
-  const verseMismatch = verseMismatchNotice(resolved.sources, resolved.target, readAgent8Lock(cwd));
+  const verseMismatch = verseMismatchNotice(resolved.sources, resolved.target);
   return {
     ok: true,
     serverOnly: true,
@@ -825,7 +825,7 @@ export async function runPreview(
 
   if (input.serverOnly) return runServerOnlyPreview(input, cwd);
 
-  let checkpoint: CheckpointResult | null = null;
+  let checkpoint: (CheckpointResult & EnvCreatedVerse) | null = null;
   if (!input.startOnly) {
     // Build the checkpoint input by stripping preview-specific fields.
     const ckInput = checkpointInputSchema.parse({
@@ -872,10 +872,13 @@ export async function runPreview(
     }
   }
 
+  // The checkpoint's .env self-heal may have just minted a verse; the notice
+  // says so, since a lock-only verse is then no longer "missing from .env".
+  const createdVerse = checkpoint?.envCreatedVerse ?? null;
   let preflightSummary: PreflightSummary;
   if (input.skipPreflight) {
     const gameserver = detectGameserver(cwd);
-    const verseMismatch = gameserver ? verseMismatchNotice(readVerseSources(cwd), null) : undefined;
+    const verseMismatch = gameserver ? verseMismatchNotice(readVerseSources(cwd), null, { createdVerse }) : undefined;
     preflightSummary = {
       ran: false,
       gameserver,
@@ -909,19 +912,26 @@ export async function runPreview(
     // Read after the checkpoint: its self-heal may have just written .env.
     const resolved = gameserver ? readPreviewDeployTarget(cwd) : null;
     if (resolved && !resolved.ok) return preflightTargetFailure(resolved.hint, gameserver);
+    // `.deployed` keeps one server.js hash for every verse, and the deploy
+    // CLI skips the upload when it matches — so after the target verse
+    // changed (an `.env` edit, or this PR's flags replacing the lock's verse)
+    // the new verse would get no server while the result says it was
+    // deployed. Drop the hash so the upload always happens, as serverOnly does.
+    if (gameserver) forgetDeployedServerHash(cwd);
     const steps = buildPreflightSteps(input.installCommand, gameserver, { token, target: resolved?.target });
     const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
     if (!result.ok) {
-      const verseMismatch = resolved?.ok
-        ? failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep, cwd)
-        : undefined;
+      const failed = resolved?.ok
+        ? failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep, { createdVerse })
+        : { notice: undefined, hintSuffix: "" };
+      const verseMismatch = failed.notice;
       return {
         ok: false,
         stage: "preflight_failed",
         hint:
           `Preflight aborted at: ${result.failedStep.command} (exit ${result.failedStep.exitCode}). ` +
           `Dev server NOT started — fix the failure and re-run, or pass skipPreflight: true if you have already provisioned the environment.` +
-          mismatchFailureSuffix(verseMismatch) +
+          failed.hintSuffix +
           (result.failedStep.stderrTail
             ? `\n--- stderr (last lines) ---\n${result.failedStep.stderrTail}`
             : ""),
@@ -932,7 +942,7 @@ export async function runPreview(
       };
     }
     const verseMismatch = resolved?.ok
-      ? verseMismatchNotice(resolved.sources, resolved.target, readAgent8Lock(cwd))
+      ? verseMismatchNotice(resolved.sources, resolved.target, { createdVerse })
       : undefined;
     preflightSummary = {
       ran: true,

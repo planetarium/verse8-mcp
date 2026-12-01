@@ -289,7 +289,8 @@ test("runDeploy (update, no dryRun): a stale .agent8.lock is reported after the 
   const { res } = await deployWithFakes(dir, {});
   const warning = res.warnings.find((w) => w.includes(".agent8.lock"));
   assert.ok(warning, JSON.stringify(res.warnings));
-  assert.ok(warning.includes(`This deploy published to the .env verse (${VERSE}); the .agent8.lock values were not used.`), warning);
+  assert.ok(warning.includes(`This deploy published to the .env verse (${VERSE}) with the .env account; the .agent8.lock values were not used.`), warning);
+  assert.match(warning, /separate game/);
   assert.doesNotMatch(warning, /confirm with the user|will publish/);
 });
 

@@ -1087,9 +1087,12 @@ export async function runDeploy(
     warnings.push(
       `.agent8.lock disagrees with .env (${listed}). ` +
         (input.dryRun
-          ? `This deploy will publish to the .env verse (${verseId}), not the .agent8.lock one. `
-          : `This deploy published to the .env verse (${verseId}); the .agent8.lock values were not used. `) +
-        "If the game was published before under the .agent8.lock verse, that is a separate game from this one — tell the user.",
+          ? `This deploy will publish to the .env verse (${verseId}) with the .env account, not the .agent8.lock values.`
+          : `This deploy published to the .env verse (${verseId}) with the .env account; the .agent8.lock values were not used.`) +
+        // Only another verse makes another game; an account difference alone does not.
+        (lockDiffers.some((d) => d.key === "VITE_AGENT8_VERSE")
+          ? " If the game was published before under the .agent8.lock verse, that is a separate game from this one — tell the user."
+          : ""),
     );
   }
 

@@ -4,7 +4,7 @@ import { gatewayGet } from "../api/gameserverGateway.js";
 import { getVerse } from "../api/v8MemeApi.js";
 import { rejectedTokenHint } from "../context/token.js";
 import { redactHead, safeErrorHint } from "../util/redact.js";
-import { projectDirField, resolveVerseContext, verseIdField } from "./verseContext.js";
+import { projectDirField, resolvePreviewVerse, resolveVerseContext, verseIdField } from "./verseContext.js";
 
 /**
  * `verse8_deploy_status` — what is live: the published commit (playUrl
@@ -120,9 +120,12 @@ export async function runDeployStatus(
   } catch (e) {
     return { ok: false, error: "upstream_unreachable", hint: safeErrorHint(e) };
   }
+  // The preview server is where verse8_preview deployed it: the verse the
+  // client reads (a `.env.local` can override `.env`).
+  const pv = resolvePreviewVerse(input, ctx);
   const [prodServer, previewServer] = await Promise.all([
     serverState(ctx.verseId, ctx.token),
-    serverState(`${ctx.verseId}-preview`, ctx.token),
+    pv.ok ? serverState(`${pv.verseId}-preview`, ctx.token) : Promise.resolve({ verse: null, error: pv.hint }),
   ]);
   const gameServer = { prod: prodServer, preview: previewServer, serverCodeUploadedAt: null, serverCodeUploadedAtNote: SERVER_UPLOAD_TIME_NOTE };
 

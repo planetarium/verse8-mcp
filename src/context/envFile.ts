@@ -51,26 +51,32 @@ export interface EnsureVerse8EnvOptions {
 }
 
 /**
- * Parse a .env-style string into a key→value map. Skips blank/comment
- * lines. Only the LAST assignment for a given key is kept (matches how
- * Vite / dotenv handle duplicates).
+ * Parse a .env-style string into a key→value map, reading single-line
+ * entries the way dotenv does (Vite and `@agent8/deploy` both parse with
+ * it): blank / `#` lines are skipped, an `export ` prefix is dropped, a
+ * quoted value ends at its closing quote (anything after it, such as a
+ * comment, is ignored) and an unquoted value ends at the first `#`. Only the
+ * LAST assignment for a given key is kept (matches how Vite / dotenv handle
+ * duplicates).
  */
 export function parseDotenv(raw: string): Map<string, string> {
   const out = new Map<string, string>();
   if (!raw) return out;
   for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
+    const trimmed = line.trim().replace(/^export\s+/, "");
     if (!trimmed || trimmed.startsWith("#")) continue;
     const eq = trimmed.indexOf("=");
     if (eq <= 0) continue;
     const key = trimmed.slice(0, eq).trim();
-    let value = trimmed.slice(eq + 1).trim();
-    // Strip a single layer of matching quotes — dotenv does the same.
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
+    const rest = trimmed.slice(eq + 1).trim();
+    const quote = rest[0];
+    let value: string;
+    const close = quote === '"' || quote === "'" || quote === "`" ? rest.indexOf(quote, 1) : -1;
+    if (close > 0) {
+      value = rest.slice(1, close);
+    } else {
+      const hash = rest.indexOf("#");
+      value = (hash === -1 ? rest : rest.slice(0, hash)).trim();
     }
     out.set(key, value);
   }
@@ -92,13 +98,14 @@ export function upsertEnvLines(
   // keep the original line endings visually the same when possible.
   const endsWithNewline = body.length === 0 || /\n$/.test(body);
   for (const [key, value] of updates) {
-    const lineRe = new RegExp(`^(\\s*${escapeRegex(key)}\\s*=).*$`, "m");
-    const replacement = `${key}=${value}`;
+    // `export KEY=…` is the same entry to dotenv; replace it in place (keeping
+    // the prefix) rather than appending a second line for the key.
+    const lineRe = new RegExp(`^\\s*(export\\s+)?${escapeRegex(key)}\\s*=.*$`, "m");
     if (lineRe.test(body)) {
-      body = body.replace(lineRe, replacement);
+      body = body.replace(lineRe, (_line, exp: string | undefined) => `${exp ?? ""}${key}=${value}`);
     } else {
       if (body.length > 0 && !/\n$/.test(body)) body += "\n";
-      body += `${replacement}\n`;
+      body += `${key}=${value}\n`;
     }
   }
   if (!endsWithNewline && !/\n$/.test(body)) body += "\n";

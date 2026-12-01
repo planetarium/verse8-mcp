@@ -8,7 +8,7 @@ import {
 } from "../api/gameserverGateway.js";
 import { safeErrorHint } from "../util/redact.js";
 import { rejectedTokenHint, type TokenWhere } from "../context/token.js";
-import { projectDirField, resolveVerseContext, verseIdField } from "./verseContext.js";
+import { projectDirField, resolvePreviewVerse, resolveVerseContext, verseIdField } from "./verseContext.js";
 
 /**
  * `verse8_gameserver` — read the game server of this project's verse:
@@ -76,7 +76,14 @@ export async function runGameserver(
 ): Promise<GameserverResult> {
   const ctx = resolveVerseContext(input, serverCwd);
   if (!ctx.ok) return ctx;
-  const verse = input.target === "preview" ? `${ctx.verseId}-preview` : ctx.verseId;
+  let verse = ctx.verseId;
+  if (input.target === "preview") {
+    // The preview server lives where verse8_preview deployed it: the verse
+    // the client reads, which a `.env.local` can override.
+    const pv = resolvePreviewVerse(input, ctx);
+    if (!pv.ok) return pv;
+    verse = `${pv.verseId}-preview`;
+  }
   const base = { ok: true as const, action: input.action, target: input.target, verse };
 
   try {

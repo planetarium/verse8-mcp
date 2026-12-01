@@ -51,6 +51,39 @@ test("parseDotenv: last assignment wins", () => {
   assert.equal(m.get("X"), "new");
 });
 
+test("parseDotenv: reads `export ` lines and trailing comments as dotenv (Vite, @agent8/deploy) does", () => {
+  const m = parseDotenv(
+    [
+      "export A=1",
+      "B=abc # note",
+      "C=abc#note",
+      'D="quoted # kept" # dropped',
+      "E='single' # dropped",
+      "F=",
+      "G= # only a comment",
+    ].join("\n"),
+  );
+  assert.equal(m.get("A"), "1");
+  assert.equal(m.get("B"), "abc");
+  assert.equal(m.get("C"), "abc");
+  assert.equal(m.get("D"), "quoted # kept");
+  assert.equal(m.get("E"), "single");
+  assert.equal(m.get("F"), "");
+  assert.equal(m.get("G"), "");
+  assert.equal(m.has("export A"), false);
+});
+
+test("readEnvVerse / readEnvAccount: a trailing comment and `export ` are not part of the value", () => {
+  const dir = tmpProject();
+  try {
+    fs.writeFileSync(path.join(dir, ".env"), `export ${ACCOUNT_KEY}=${WALLET_A}\n${VERSE_KEY}=${WALLET_A}-1 # main verse\n`);
+    assert.equal(readEnvAccount(dir), WALLET_A);
+    assert.equal(readEnvVerse(dir), `${WALLET_A}-1`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ------------------------------------------------------------------
 // upsertEnvLines
 // ------------------------------------------------------------------
@@ -65,6 +98,32 @@ test("upsertEnvLines: replaces only the matching line", () => {
   const out = upsertEnvLines("A=old\nB=keep\n", [["A", "new"]]);
   assert.match(out, /^A=new$/m);
   assert.match(out, /^B=keep$/m);
+});
+
+test("upsertEnvLines: an `export KEY=` line is replaced in place, keeping the prefix, not duplicated", () => {
+  const out = upsertEnvLines("export A=old\nB=keep\n", [["A", "new"]]);
+  assert.equal(out, "export A=new\nB=keep\n");
+});
+
+test("ensureVerse8EnvFile: `export ` lines and trailing comments count as set — nothing is minted or rewritten (attach / checkpoint)", () => {
+  const dir = tmpProject();
+  try {
+    const body = `export ${ACCOUNT_KEY}=${WALLET_A} # me\nexport ${VERSE_KEY}=${WALLET_A}-1 # main\n`;
+    fs.writeFileSync(path.join(dir, ".env"), body);
+    const r = ensureVerse8EnvFile(dir, WALLET_A);
+    assert.equal(r.status, "already-present");
+    assert.equal(r.verse, `${WALLET_A}-1`);
+    assert.equal(readEnv(dir), body);
+    // overwriteEnv replaces both lines in place.
+    const o = ensureVerse8EnvFile(dir, WALLET_B, { overwrite: true });
+    assert.equal(o.status, "overwrote");
+    const after = readEnv(dir);
+    assert.equal(after.split("\n").filter((l) => l.includes(VERSE_KEY)).length, 1, after);
+    assert.equal(readEnvVerse(dir), o.verse);
+    assert.equal(readEnvAccount(dir), WALLET_B);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ------------------------------------------------------------------
