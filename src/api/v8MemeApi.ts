@@ -287,6 +287,8 @@ export async function v8Request<T>(
     body?: unknown;
     /** Aborts the request and the read of its body. */
     signal?: AbortSignal;
+    /** Called with the status as soon as the response headers arrive, before the body is read. */
+    onStatus?: (status: number) => void;
   } = {},
 ): Promise<{ ok: true; status: number; data: T | null } | { ok: false; status: number; body: string }> {
   const qs = new URLSearchParams();
@@ -303,6 +305,7 @@ export async function v8Request<T>(
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
     signal: opts.signal,
   });
+  opts.onStatus?.(res.status);
   // Keep the status when the body cannot be read: a 401 must stay a 401.
   let raw: string;
   try {

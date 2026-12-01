@@ -4,8 +4,10 @@ import {
   formatCreditUsd,
   getToolUsageEvents,
   getUserCredit,
+  isFailureStatus,
   requestJamTopup,
   type CreditEvent,
+  type CreditReadOptions,
 } from "../api/credit.js";
 import { creditSettingsUrl } from "../api/verse8Web.js";
 import { resolveJamProject } from "../context/msuProject.js";
@@ -92,55 +94,79 @@ async function withTimeout<T>(ms: number, f: (signal: AbortSignal) => Promise<T>
 
 type ApiFailure = { ok: false; status: number; body: string };
 
+type Which = "first" | "second";
+
 /**
  * Run two credit reads side by side. The first thing that goes wrong decides
- * the result, and the other read is cancelled at that moment:
- *  - an error answer (e.g. a 401) is returned as is;
- *  - a read that throws (network, cancel, time limit) is rethrown.
- * Whatever the cancelled read does afterwards is ignored — in particular a 2xx
- * whose body our own abort cut off is not an error answer, and its AbortError
- * does not replace the real cause. A 2xx cut off by the caller's cancel or
- * time limit counts as that abort, not as an answer.
+ * the result (the rule for what "wrong" is lives in `getCredit`):
+ *  - a failing status, the moment its headers arrive — the body is still
+ *    read for detail, the other read is cancelled at once;
+ *  - a 2xx whose body is not a valid answer (e.g. no `credits`);
+ *  - a read that throws (network, cancel, time limit), which is rethrown.
+ * Each read has its own cancel switch, so cancelling the other read never
+ * cuts the deciding read's own body. Whatever the cancelled read does after
+ * that is ignored: a 2xx our cancel cut off is not an error answer, and its
+ * AbortError does not replace the real cause. A 2xx cut off by the caller's
+ * cancel or time limit counts as that abort.
  */
 async function firstFailureOrBoth<A extends { ok: true }, B extends { ok: true }>(
   outer: AbortSignal,
-  first: (signal: AbortSignal) => Promise<A | ApiFailure>,
-  second: (signal: AbortSignal) => Promise<B | ApiFailure>,
-): Promise<{ ok: true; results: [A, B] } | { ok: false; which: "first" | "second"; failure: ApiFailure }> {
-  const inner = new AbortController();
-  const onOuterAbort = (): void => inner.abort();
-  if (outer.aborted) inner.abort();
-  else outer.addEventListener("abort", onOuterAbort, { once: true });
-  type FirstProblem =
-    | { kind: "answer"; which: "first" | "second"; failure: ApiFailure }
-    | { kind: "thrown"; error: unknown };
-  let problem: FirstProblem | undefined;
-  const settle = (p: FirstProblem): void => {
-    if (problem) return; // the first one wins; later outcomes come from our abort
-    problem = p;
-    inner.abort();
+  first: (opts: CreditReadOptions) => Promise<A | ApiFailure>,
+  second: (opts: CreditReadOptions) => Promise<B | ApiFailure>,
+): Promise<{ ok: true; results: [A, B] } | { ok: false; which: Which; failure: ApiFailure }> {
+  const controllers: Record<Which, AbortController> = { first: new AbortController(), second: new AbortController() };
+  const other = (w: Which): Which => (w === "first" ? "second" : "first");
+  const onOuterAbort = (): void => {
+    controllers.first.abort(outer.reason);
+    controllers.second.abort(outer.reason);
   };
-  const watch = <T>(which: "first" | "second", p: Promise<T | ApiFailure>): Promise<T | ApiFailure> =>
-    p.then(
+  if (outer.aborted) onOuterAbort();
+  else outer.addEventListener("abort", onOuterAbort, { once: true });
+
+  type Decision = { kind: "answer"; which: Which } | { kind: "thrown"; error: unknown };
+  let decision: Decision | undefined;
+  const statusSeen: Partial<Record<Which, number>> = {};
+  const decide = (d: Decision, cancel: Which | "both"): void => {
+    if (decision) return; // the first thing that went wrong wins
+    decision = d;
+    if (cancel === "both") onOuterAbort();
+    else controllers[cancel].abort();
+  };
+  const run = <T>(which: Which, read: (opts: CreditReadOptions) => Promise<T | ApiFailure>): Promise<T | ApiFailure> =>
+    read({
+      signal: controllers[which].signal,
+      onStatus: (status) => {
+        statusSeen[which] = status;
+        if (isFailureStatus(status)) decide({ kind: "answer", which }, other(which));
+      },
+    }).then(
       (r) => {
-        if (!(r as { ok: boolean }).ok) {
-          const failure = r as ApiFailure;
-          const cutOff = failure.status >= 200 && failure.status < 300 && inner.signal.aborted;
-          if (cutOff) settle({ kind: "thrown", error: outer.reason ?? new DOMException("aborted", "AbortError") });
-          else settle({ kind: "answer", which, failure });
+        const failure = r as ApiFailure;
+        if (failure.ok === false && !isFailureStatus(failure.status)) {
+          // A 2xx that is not a valid answer: an error answer unless a
+          // cancel cut its body off (ours: ignored; the caller's: that abort).
+          if (!controllers[which].signal.aborted) decide({ kind: "answer", which }, other(which));
+          else if (outer.aborted) decide({ kind: "thrown", error: outer.reason }, "both");
         }
         return r;
       },
       (e) => {
-        settle({ kind: "thrown", error: e });
+        decide({ kind: "thrown", error: e }, other(which));
         throw e;
       },
     );
   try {
-    const settled = await Promise.allSettled([watch("first", first(inner.signal)), watch("second", second(inner.signal))]);
-    const found = problem as FirstProblem | undefined;
-    if (found?.kind === "answer") return { ok: false, which: found.which, failure: found.failure };
-    if (found?.kind === "thrown") throw found.error;
+    const settled = await Promise.allSettled([run("first", first), run("second", second)]);
+    const d = decision as Decision | undefined;
+    if (d?.kind === "thrown") throw d.error;
+    if (d?.kind === "answer") {
+      const s = settled[d.which === "first" ? 0 : 1];
+      const failure =
+        s.status === "fulfilled" && (s.value as ApiFailure).ok === false
+          ? (s.value as ApiFailure)
+          : { ok: false as const, status: statusSeen[d.which] ?? 0, body: "the answer could not be read" };
+      return { ok: false, which: d.which, failure };
+    }
     return { ok: true, results: [(settled[0] as PromiseFulfilledResult<A>).value, (settled[1] as PromiseFulfilledResult<B>).value] };
   } finally {
     outer.removeEventListener("abort", onOuterAbort);
@@ -175,7 +201,7 @@ export async function runCredits(
     // time limit.
     const reads = await withTimeout(
       CREDIT_HOOK_TIMEOUTS.readMs,
-      (s) => firstFailureOrBoth(s, (sig) => getUserCredit(token, sig), (sig) => getToolUsageEvents(token, page, limit, sig)),
+      (s) => firstFailureOrBoth(s, (o) => getUserCredit(token, o), (o) => getToolUsageEvents(token, page, limit, o)),
       signal,
     );
     if (!reads.ok) {
@@ -192,7 +218,8 @@ export async function runCredits(
     const list = Array.isArray(events.data.events) ? events.data.events : [];
     return {
       ok: true,
-      balanceUsd: formatCreditUsd(balance.data.credits ?? "0") ?? "0.00",
+      // getUserCredit only returns ok with an integer `credits`.
+      balanceUsd: formatCreditUsd(balance.data.credits) as string,
       toolUsage: {
         total: typeof events.data.total === "number" ? events.data.total : list.length,
         page: typeof events.data.page === "number" ? events.data.page : page,
@@ -232,6 +259,11 @@ function untilAborted<T>(p: Promise<T | null>, signal?: AbortSignal): Promise<T 
  * each be granted up to the cap; they wait on the same request instead.
  */
 const topupsInFlight = new Map<string, Promise<string | null>>();
+
+/** Tests: forget top-ups still in flight, so one test's pending request cannot join the next test's. */
+export function _resetCreditStateForTests(): void {
+  topupsInFlight.clear();
+}
 
 async function postTopup(jam: "MSU" | "9C", token: string): Promise<string | null> {
   try {
@@ -313,8 +345,9 @@ export async function creditShortfallNote(
   const url = creditSettingsUrl();
   let balance: string | null = null;
   try {
-    const r = await withTimeout(CREDIT_HOOK_TIMEOUTS.balanceMs, (s) => getUserCredit(token, s), signal);
-    if (r.ok) balance = formatCreditUsd(r.data.credits ?? "0");
+    const r = await withTimeout(CREDIT_HOOK_TIMEOUTS.balanceMs, (s) => getUserCredit(token, { signal: s }), signal);
+    // Same rule as verse8_credits: no valid `credits`, no balance (never $0.00).
+    if (r.ok) balance = formatCreditUsd(r.data.credits);
   } catch {
     balance = null;
   }

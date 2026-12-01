@@ -32,12 +32,27 @@ interface ServiceCacheEntry {
   timeoutMs: number;
 }
 
-// Per-service cache — keyed by resolved URL so env overrides are honored.
-const serviceCache: Map<string, ServiceCacheEntry> = new Map();
-// Discoveries in flight, per service URL and token: a call never takes over
-// another token's discovery, whose refusal (or success) is that token's.
-const discoveryInFlight: Map<string, Promise<UpstreamTool[]>> = new Map();
-const inFlightKey = (url: string, token: string): string => `${url}\n${tokenKey(token)}`;
+/**
+ * Everything known about one asset service's tool list, keyed by resolved URL
+ * (so env overrides are honored). This is the single source for the listing
+ * cache, the tokens it refused and the listings in flight; only
+ * `applyListing` (and the explicit evict / reset) changes it.
+ */
+interface ServiceState {
+  /** The last good listing: set only from a real tool array, never cleared by a failure. */
+  cache: ServiceCacheEntry | null;
+  /** Tokens (sha256) whose latest listing here was refused with HTTP 401 while `cache` is empty. */
+  refused: Set<string>;
+  /** Listings in flight, per token: a call never takes over another token's listing. */
+  inFlight: Map<string, Promise<UpstreamTool[]>>;
+}
+const services: Map<string, ServiceState> = new Map();
+const stateOf = (url: string): ServiceState => {
+  let s = services.get(url);
+  if (!s) services.set(url, (s = { cache: null, refused: new Set(), inFlight: new Map() }));
+  return s;
+};
+const cachedEntry = (url: string): ServiceCacheEntry | undefined => services.get(url)?.cache ?? undefined;
 // Tool-name → owning service URL, populated as services discover.
 const toolOwner: Map<string, string> = new Map();
 
@@ -98,71 +113,60 @@ async function postRpc(
   return { status: res.status, json, sessionId: sid, raw };
 }
 
-/**
- * Per service URL, the tokens (as sha256) that service refused with HTTP 401
- * while listing its tools, so a call that then finds no tool can say the
- * token was rejected instead of "not registered". An entry lives only while
- * that URL has no cached tool list: it is dropped as soon as any token fills
- * the URL's cache (the service's tools are known again), so the hint cannot
- * go stale, and each service is judged on its own answer — a 401 from one
- * service and a 200 from another keep the hint regardless of which answered
- * last.
- */
-const discoveryRejected = new Map<string, Set<string>>();
 const tokenKey = (token: string): string => createHash("sha256").update(token).digest("hex");
 
+/** What one listing attempt at one service gave, before any state is touched. */
+type ListingOutcome =
+  | { kind: "tools"; tools: UpstreamTool[]; sessionId: string | null }
+  /** HTTP 401 on initialize or tools/list. */
+  | { kind: "refused" }
+  /** Any other status, a 2xx without a tool array (e.g. a JSON-RPC error), a network error. */
+  | { kind: "failed" };
+
 /**
- * Keep the outcome of this token's latest listing at `url`: a 401 records a
- * refusal, any other failure (another status, a network error) drops an
- * earlier one, since the service's latest answer to this token is no longer
- * "refused".
+ * The only writer of a service's listing state. Rules (tests pin each one):
+ *  1. Only a real tool array fills the cache, and a cache that is already
+ *     there is kept (a later listing never replaces it).
+ *  2. A failure or a 2xx without tools never replaces or clears a good cache.
+ *  3. The caller gets the cached tools whenever there are any, whatever its
+ *     own listing gave — a call whose listing failed after another token
+ *     filled the cache still finds its tool.
+ *  4. Refusals: a 401 records this token while the cache is empty; filling
+ *     the cache drops them all (the tools are known again); any other failure
+ *     drops this token's (its latest answer is no longer "refused").
+ * Listings made without knowing whose `projectDir` they serve go through
+ * `probeProxiedTools`, which reaches this function only when the caller
+ * commits.
  */
-function noteDiscoveryFailure(url: string, token: string, status: number | null): void {
+function applyListing(service: ResolvedService, token: string, outcome: ListingOutcome): UpstreamTool[] {
+  const state = stateOf(service.url);
   const key = tokenKey(token);
-  let keys = discoveryRejected.get(url);
-  if (status === 401) {
-    if (!keys) discoveryRejected.set(url, (keys = new Set()));
-    keys.add(key);
-    return;
+  if (outcome.kind === "tools") {
+    if (!state.cache) {
+      state.cache = {
+        tools: outcome.tools,
+        sessionId: outcome.sessionId,
+        url: service.url,
+        serviceKey: service.key,
+        timeoutMs: service.timeout,
+      };
+      for (const t of outcome.tools) {
+        if (!toolOwner.has(t.name)) toolOwner.set(t.name, service.url);
+      }
+    }
+    state.refused.clear();
+  } else if (outcome.kind === "refused") {
+    if (!state.cache) state.refused.add(key);
+  } else {
+    state.refused.delete(key);
   }
-  keys?.delete(key);
-  if (keys && keys.size === 0) discoveryRejected.delete(url);
+  return state.cache?.tools ?? [];
 }
 
-/**
- * Did a service whose tools are still unknown refuse this token (HTTP 401)
- * while listing them?
- */
-export function discoveryRejectedToken(token: string): boolean {
-  const key = tokenKey(token);
-  for (const [url, keys] of discoveryRejected) {
-    if (!serviceCache.has(url) && keys.has(key)) return true;
-  }
-  return false;
-}
-
-/**
- * The cached listing of a proxied tool, without sending anything. Lets the
- * caller read the tool's schema before it picks a token.
- */
-export function cachedProxiedTool(name: string): UpstreamTool | undefined {
-  const url = toolOwner.get(name);
-  return url ? serviceCache.get(url)?.tools.find((t) => t.name === name) : undefined;
-}
-
-async function discoverServiceTools(
-  service: ResolvedService,
-  token: string,
-): Promise<UpstreamTool[]> {
-  const cached = serviceCache.get(service.url);
-  if (cached) return cached.tools;
-  const flightKey = inFlightKey(service.url, token);
-  const inFlight = discoveryInFlight.get(flightKey);
-  if (inFlight) return inFlight;
-
-  const task = (async (): Promise<UpstreamTool[]> => {
-    try {
-      const init = await postRpc(
+/** One listing attempt (initialize → initialized → tools/list); touches no state. */
+async function listService(service: ResolvedService, token: string): Promise<ListingOutcome> {
+  try {
+    const init = await postRpc(
         service.url,
         {
           jsonrpc: "2.0",
@@ -178,11 +182,10 @@ async function discoverServiceTools(
         null,
       );
       if (init.status < 200 || init.status >= 300) {
-        noteDiscoveryFailure(service.url, token, init.status);
         console.error(
           `[verse8-proxy:${service.key}] initialize failed: HTTP ${init.status}`,
         );
-        return [];
+        return init.status === 401 ? { kind: "refused" } : { kind: "failed" };
       }
       const sessionId = init.sessionId;
       await postRpc(
@@ -198,40 +201,110 @@ async function discoverServiceTools(
         sessionId,
       );
       if (list.status < 200 || list.status >= 300) {
-        noteDiscoveryFailure(service.url, token, list.status);
         console.error(
           `[verse8-proxy:${service.key}] tools/list failed: HTTP ${list.status}`,
         );
-        return [];
+        return list.status === 401 ? { kind: "refused" } : { kind: "failed" };
       }
-      const tools = (list.json?.result?.tools ?? []) as UpstreamTool[];
-      discoveryRejected.delete(service.url);
-      serviceCache.set(service.url, {
-        tools,
-        sessionId,
-        url: service.url,
-        serviceKey: service.key,
-        timeoutMs: service.timeout,
-      });
-      for (const t of tools) {
-        if (!toolOwner.has(t.name)) {
-          toolOwner.set(t.name, service.url);
-        }
+      const tools = list.json?.result?.tools;
+      if (!Array.isArray(tools)) {
+        // e.g. a 200 carrying a JSON-RPC error: not a listing.
+        console.error(`[verse8-proxy:${service.key}] tools/list answered without a tool list`);
+        return { kind: "failed" };
       }
-      return tools;
-    } catch (e) {
-      noteDiscoveryFailure(service.url, token, null);
-      console.error(
-        `[verse8-proxy:${service.key}] discovery error: ${(e as Error).message}`,
-      );
-      return [];
-    } finally {
-      discoveryInFlight.delete(flightKey);
-    }
-  })();
+      return { kind: "tools", tools: tools as UpstreamTool[], sessionId };
+  } catch (e) {
+    console.error(
+      `[verse8-proxy:${service.key}] discovery error: ${(e as Error).message}`,
+    );
+    return { kind: "failed" };
+  }
+}
 
-  discoveryInFlight.set(flightKey, task);
+/** This token's view of one service's tools, through `applyListing`. */
+async function discoverServiceTools(
+  service: ResolvedService,
+  token: string,
+): Promise<UpstreamTool[]> {
+  const state = stateOf(service.url);
+  if (state.cache) return state.cache.tools;
+  const key = tokenKey(token);
+  const inFlight = state.inFlight.get(key);
+  if (inFlight) return inFlight;
+  const task = listService(service, token)
+    .then((outcome) => applyListing(service, token, outcome))
+    .finally(() => {
+      // Only this attempt's own entry (an evict may have replaced the map's content).
+      if (state.inFlight.get(key) === task) state.inFlight.delete(key);
+    });
+  state.inFlight.set(key, task);
   return task;
+}
+
+/**
+ * Did a service whose tools are still unknown refuse this token (HTTP 401)
+ * while listing them? (Refusals only exist while that service has no cache.)
+ */
+export function discoveryRejectedToken(token: string): boolean {
+  const key = tokenKey(token);
+  for (const state of services.values()) {
+    if (!state.cache && state.refused.has(key)) return true;
+  }
+  return false;
+}
+
+/**
+ * The cached listing of a proxied tool, without sending anything. Lets the
+ * caller read the tool's schema before it picks a token.
+ */
+export function cachedProxiedTool(name: string): UpstreamTool | undefined {
+  const url = toolOwner.get(name);
+  return url ? cachedEntry(url)?.tools.find((t) => t.name === name) : undefined;
+}
+
+function annotate(results: Array<{ service: ResolvedService; tools: UpstreamTool[] }>): ProxiedTool[] {
+  const seen = new Set<string>();
+  const combined: ProxiedTool[] = [];
+  for (const { service, tools } of results) {
+    for (const t of tools) {
+      if (seen.has(t.name)) continue;
+      seen.add(t.name);
+      combined.push({ ...t, serviceKey: service.key, serviceLabel: service.label, serviceUrl: service.url });
+    }
+  }
+  return combined;
+}
+
+/**
+ * List the asset tools with `token` WITHOUT changing any shared state (cache,
+ * refusals): for a listing whose purpose depends on whose `projectDir` it
+ * serves, which only its result can tell. Cached services answer from the
+ * cache. `commit()` hands the outcomes to `applyListing` — call it only once
+ * the listing is known to be the caller's own; otherwise drop the result.
+ */
+export async function probeProxiedTools(
+  token: string,
+): Promise<{ tools: ProxiedTool[]; refused: boolean; commit: () => void }> {
+  const enabled = resolveMcpServices().services.filter((s) => s.enabled);
+  const outcomes = await Promise.all(
+    enabled.map(async (service) => {
+      const cache = cachedEntry(service.url);
+      return { service, outcome: cache ? null : await listService(service, token) };
+    }),
+  );
+  const tools = annotate(
+    outcomes.map(({ service, outcome }) => ({
+      service,
+      tools: cachedEntry(service.url)?.tools ?? (outcome?.kind === "tools" ? outcome.tools : []),
+    })),
+  );
+  return {
+    tools,
+    refused: outcomes.some(({ outcome }) => outcome?.kind === "refused"),
+    commit: () => {
+      for (const { service, outcome } of outcomes) if (outcome) applyListing(service, token, outcome);
+    },
+  };
 }
 
 /**
@@ -251,22 +324,7 @@ export async function discoverAllProxiedTools(
   const perServiceResults = await Promise.all(
     enabled.map(async (s) => ({ service: s, tools: await discoverServiceTools(s, token) })),
   );
-
-  const seen = new Set<string>();
-  const combined: ProxiedTool[] = [];
-  for (const { service, tools } of perServiceResults) {
-    for (const t of tools) {
-      if (seen.has(t.name)) continue;
-      seen.add(t.name);
-      combined.push({
-        ...t,
-        serviceKey: service.key,
-        serviceLabel: service.label,
-        serviceUrl: service.url,
-      });
-    }
-  }
-  return combined;
+  return annotate(perServiceResults);
 }
 
 /**
@@ -362,7 +420,7 @@ export async function callProxiedTool(
       hint: `tool '${name}' was not discovered from any enabled proxy service`,
     };
   }
-  let cacheEntry = serviceCache.get(url);
+  let cacheEntry = cachedEntry(url);
   let serviceKey = cacheEntry?.serviceKey;
   let sessionId = cacheEntry?.sessionId ?? null;
   let timeoutMs = cacheEntry?.timeoutMs ?? parseProxyTimeout();
@@ -395,7 +453,7 @@ export async function callProxiedTool(
     const match = services.find((s) => s.url === url && s.enabled);
     if (match) {
       await discoverServiceTools(match, token);
-      cacheEntry = serviceCache.get(url);
+      cacheEntry = cachedEntry(url);
       sessionId = cacheEntry?.sessionId ?? null;
       serviceKey = cacheEntry?.serviceKey ?? serviceKey;
       const second = await runCall();
@@ -458,10 +516,9 @@ export async function callImageTool(
  * unreachable mid-session so the next tools/list re-attempts discovery).
  */
 function evictServiceCache(url: string): void {
-  serviceCache.delete(url);
-  for (const key of discoveryInFlight.keys()) {
-    if (key.startsWith(`${url}\n`)) discoveryInFlight.delete(key);
-  }
+  // Deliberate: an expired session or an unreachable service drops the whole
+  // record (cache, refusals, listings in flight) so the next call lists anew.
+  services.delete(url);
   for (const [toolName, owner] of toolOwner) {
     if (owner === url) toolOwner.delete(toolName);
   }
@@ -473,10 +530,8 @@ function evictServiceCache(url: string): void {
  * tied to the previous account are discarded.
  */
 export function resetProxyCaches(): void {
-  serviceCache.clear();
-  discoveryInFlight.clear();
+  services.clear();
   toolOwner.clear();
-  discoveryRejected.clear();
 }
 
 /** Test-only alias — kept for back-compat with the smoke suite. */

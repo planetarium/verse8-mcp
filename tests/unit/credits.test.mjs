@@ -1,7 +1,7 @@
 // verse8_credits (balance + tool-usage charges) and the jam credit top-up
 // that runs right before a proxied *_generate call. fetch is mocked.
 
-import { test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -11,6 +11,7 @@ import * as path from "node:path";
 import { formatCreditUsd } from "../../dist/api/credit.js";
 import {
   CREDIT_HOOK_TIMEOUTS,
+  _resetCreditStateForTests,
   creditShortfallNote,
   isAssetGenerationTool,
   runCredits,
@@ -22,6 +23,17 @@ import { createServer } from "../../dist/server.js";
 import { resetProxyCaches } from "../../dist/proxy/forward.js";
 
 const TOKEN = "test-token-credits";
+
+// Shared module state (top-ups in flight, tool listings, the call log) is
+// reset around every test, so no test depends on the order they run in
+// (checked with --test-randomize).
+const resetShared = () => {
+  _resetCreditStateForTests();
+  resetProxyCaches();
+  clearLog();
+};
+beforeEach(resetShared);
+afterEach(resetShared);
 const AUDIT_LOG = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "verse8-credits-audit-")), "mcp.log");
 
 function json(status, body) {
@@ -997,7 +1009,9 @@ test("a call never takes over another token's discovery in flight", async () => 
       callTool("sfx_generate", { prompt: "a", projectDir: a }),
       new Promise((r) => setTimeout(r, 5)).then(() => callTool("sfx_generate", { prompt: "b", projectDir: b })),
     ]);
-    assert.equal(JSON.parse(ra.content[0].text).error, "unknown_tool");
+    // A's own listing is refused, but B filled the cache meanwhile: A finds
+    // the tool (rule 3) and its call is refused with A's own token.
+    assert.equal(JSON.parse(ra.content[0].text).error, "upstream_http_401");
     assert.equal(rb.isError, false, JSON.stringify(rb));
   });
 });
@@ -1087,5 +1101,170 @@ test("cancelling through the server stops verse8_credits and the shortfall balan
     const r = await callTool("sfx_generate", { prompt: "boom", projectDir: dir }, { signal: ac.signal });
     assert.ok(Date.now() - started < 2000, "the shortfall read stopped on cancel");
     assert.match(r.content.at(-1).text, /^Not enough Verse8 credits\. Add credits/);
+  });
+});
+
+// ── Sixth review: the listing-state rules (applyListing), with concurrent
+//    calls under two tokens in both orders ─────────────────────────────────
+
+/**
+ * Asset service mock. `answer(token, method)` returns "ok" (list the tool),
+ * "401", "503", "rpc-error" (200 with a JSON-RPC error instead of tools) or
+ * "throw"; `delayMs(token)` staggers the tokens.
+ */
+function scriptedService({ answer, delayMs = () => 0, tool = "sfx_generate", schema = { type: "object" } }) {
+  return async (c) => {
+    if (c.url.host === "v8-meme-api.verse8.io") return json(200, c.url.pathname.endsWith("/credit/topup") ? { toppedUp: false } : { credits: "0" });
+    const msg = JSON.parse(c.body);
+    const token = bearer(c).replace(/^Bearer /, "");
+    await new Promise((r) => setTimeout(r, delayMs(token, msg.method)));
+    const rpc = (result) => json(200, { jsonrpc: "2.0", id: msg.id, result });
+    if (msg.method === "notifications/initialized") return new Response("", { status: 202 });
+    const a = answer(token, msg.method);
+    if (a === "throw") throw new TypeError("fetch failed");
+    if (a === "401" || a === "503") return new Response("no", { status: Number(a) });
+    if (msg.method === "initialize") return rpc({});
+    if (msg.method === "tools/list") {
+      if (a === "rpc-error") return json(200, { jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "internal" } });
+      return rpc({ tools: [{ name: tool, inputSchema: schema }] });
+    }
+    return rpc({ content: [{ type: "text", text: `ran as ${token}` }] });
+  };
+}
+
+/** Two project folders whose token files hold `tokA` / `tokB` (no cwd token). */
+function twoProjects(tokA, tokB) {
+  const a = verseProject(null);
+  fs.writeFileSync(path.join(a, ".verse8", "token"), tokA);
+  const b = verseProject(null);
+  fs.writeFileSync(path.join(b, ".verse8", "token"), tokB);
+  return { a, b };
+}
+
+const errorOf = (r) => (r.isError ? JSON.parse(r.content[0].text).error : "ok");
+
+for (const order of ["good first", "bad first"]) {
+  for (const bad of ["401", "503", "rpc-error", "throw"]) {
+    test(`listing rules, two tokens (${order}, other token's listing: ${bad}): a good list is never wiped, both calls see it`, async () => {
+      const { a, b } = twoProjects("tok-good", "tok-bad");
+      // The bad listing answers after the good one ("good first") or before it.
+      const delayMs = (token) => (order === "good first" ? (token === "tok-bad" ? 40 : 0) : token === "tok-bad" ? 0 : 40);
+      const answer = (token, method) => (token === "tok-bad" && (method !== "tools/call" || bad === "401") ? (bad === "rpc-error" && method === "initialize" ? "ok" : bad) : "ok");
+      await withFileTokens(scriptedService({ answer, delayMs }), async () => {
+        const [ra, rb] = await Promise.all([
+          callTool("sfx_generate", { prompt: "a", projectDir: a }),
+          callTool("sfx_generate", { prompt: "b", projectDir: b }),
+        ]);
+        assert.equal(errorOf(ra), "ok", JSON.stringify(ra));
+        // Rule 3: when the good list is already cached as the bad listing
+        // ends, the bad token's call finds the tool (and runs with its own
+        // token). Ending first, before any list exists, it has nothing to find.
+        const expected = order === "bad first" ? "unknown_tool" : bad === "401" ? "upstream_http_401" : "ok";
+        assert.equal(errorOf(rb), expected, JSON.stringify(rb));
+        // Rules 1–2: the cache still lists the tool for a third call.
+        const rc = await callTool("sfx_generate", { prompt: "c", projectDir: a });
+        assert.equal(errorOf(rc), "ok");
+      });
+    });
+  }
+}
+
+test("listing rules: a 200 with a JSON-RPC error instead of tools is never cached as an empty list", async () => {
+  let broken = true;
+  const answer = (_t, method) => (broken && method === "tools/list" ? "rpc-error" : "ok");
+  await withApi(scriptedService({ answer }), async () => {
+    assert.equal(errorOf(await callTool("sfx_generate", {})), "unknown_tool");
+    broken = false;
+    // Not cached as []: the next call lists again and finds the tool.
+    assert.equal(errorOf(await callTool("sfx_generate", {})), "ok");
+  });
+});
+
+test("an upstream-owned projectDir's probe changes no shared state: later calls are unaffected", async () => {
+  const project = verseProject("MSU");
+  fs.writeFileSync(path.join(project, ".verse8", "token"), "tok-project");
+  const serverCwd = verseProject(null);
+  fs.writeFileSync(path.join(serverCwd, ".verse8", "token"), "tok-cwd-expired");
+  const answer = (token) => (token === "tok-cwd-expired" ? "401" : "ok");
+  const route = scriptedService({ answer, tool: "remote_generate", schema: { type: "object", properties: { projectDir: { type: "string" } } } });
+  await withFileTokens(route, async (calls) => {
+    await inCwd(serverCwd, async () => {
+      const first = JSON.parse((await callTool("remote_generate", { prompt: "x", projectDir: project })).content[0].text);
+      assert.equal(first.error, "unknown_tool");
+      // The probe was dropped: the cache is still empty and the cwd refusal stands.
+      const later = JSON.parse((await callTool("remote_generate", { prompt: "y" })).content[0].text);
+      assert.equal(later.error, "unknown_tool");
+      assert.match(later.hint, /refused the token while listing/);
+    });
+    assert.ok(!calls.some((c) => c.url.host !== "v8-meme-api.verse8.io" && JSON.parse(c.body).method === "tools/call"), "no tools/call");
+    assert.ok(!calls.some((c) => c.url.pathname.endsWith("/credit/topup")), "no top-up");
+  });
+});
+
+test("no second listing when the projectDir's token is the cwd's (e.g. VERSE8_ACCESS_TOKEN)", async () => {
+  const project = verseProject(null);
+  await withApi(scriptedService({ answer: () => "401" }), async (calls) => {
+    // withApi sets VERSE8_ACCESS_TOKEN: cwd and projectDir resolve to the same token.
+    const out = JSON.parse((await callTool("sfx_generate", { prompt: "x", projectDir: project })).content[0].text);
+    assert.equal(out.error, "unknown_tool");
+    assert.equal(calls.filter((c) => label(c) === "mcp initialize").length, 1, "listed once");
+  });
+});
+
+test("not_logged_in for a local projectDir known from the cached schema is logged under that project", async () => {
+  const project = verseProject(null);
+  const serverCwd = verseProject(null);
+  await withFileTokens(scriptedService({ answer: () => "ok" }), async () => {
+    await inCwd(serverCwd, async () => {
+      process.env.VERSE8_ACCESS_TOKEN = "tok-env"; // fills the cache
+      await callTool("sfx_generate", { prompt: "x" });
+      delete process.env.VERSE8_ACCESS_TOKEN;
+      clearLog();
+      const out = JSON.parse((await callTool("sfx_generate", { prompt: "y", projectDir: project })).content[0].text);
+      assert.equal(out.error, "not_logged_in");
+    });
+  });
+  assert.deepEqual(peekAll(project).map((e) => e.status), ["error"]);
+  assert.equal(peekAll(serverCwd).length, 0);
+});
+
+test("verse8_credits: a 401 decides when its headers arrive, even if the other read throws before its body ends", async () => {
+  const route = (c) => {
+    if (c.url.pathname === "/v1/credit/user") {
+      const body = new ReadableStream({
+        start(controller) {
+          setTimeout(() => {
+            controller.enqueue(new TextEncoder().encode('{"message":"Unauthorized"}'));
+            controller.close();
+          }, 40);
+        },
+      });
+      return new Response(body, { status: 401 });
+    }
+    return new Promise((_, rej) => setTimeout(() => rej(new TypeError("connection reset")), 10));
+  };
+  await withApi(route, async () => {
+    const r = await runCredits({}, os.tmpdir());
+    assert.equal(r.error, "upstream_error", JSON.stringify(r));
+    assert.equal(r.status, 401);
+    assert.match(r.hint, /VERSE8_ACCESS_TOKEN/);
+    assert.match(r.hint, /Unauthorized/, "its own body is still read");
+  });
+});
+
+test("a 2xx without `credits` (or without `events`) is an error, never a $0.00 balance or no charges", async () => {
+  for (const [balance, events, route] of [
+    [{ id: "u1" }, { events: [] }, "/v1/credit/user"],
+    [{ credits: "1000000000" }, { total: 0 }, "/v1/credit/user/events"],
+  ]) {
+    await withApi(({ url }) => json(200, url.pathname === "/v1/credit/user" ? balance : events), async () => {
+      const r = await runCredits({}, os.tmpdir());
+      assert.equal(r.error, "upstream_error", JSON.stringify(r));
+      assert.ok(r.hint.startsWith(`GET ${route} failed: HTTP 200`), r.hint);
+    });
+  }
+  await withApi(() => json(200, { id: "u1" }), async () => {
+    const note = await creditShortfallNote(402, "", TOKEN);
+    assert.match(note, /^Not enough Verse8 credits\. Add credits/, "no balance rather than $0.00");
   });
 });

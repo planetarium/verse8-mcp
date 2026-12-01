@@ -74,6 +74,7 @@ import {
   discoverImageTools,
   cachedProxiedTool,
   discoveryRejectedToken,
+  probeProxiedTools,
   type UpstreamTool,
 } from "./proxy/forward.js";
 import { splitProjectDirArg, upstreamDefinesProjectDir, withProjectDirParam } from "./proxy/projectDirArg.js";
@@ -616,13 +617,17 @@ export function createServer(): Server {
       //    projectDir's token only when the cwd has none (the listing carries
       //    no account data; the call still gets its own token below);
       //  - not cached and the cwd token refused (401) while listing: the
-      //    tools are listed once more with the projectDir's token. That second
-      //    listing only reveals the schema (the same for every account). If it
-      //    shows the value is the upstream's, its result is not used and the
-      //    call ends exactly as it would have without it — so an upstream value
-      //    still decides no token and no outcome.
-      // The call log uses the cwd until the value is known to be local.
-      proxiedLogProjectDir = cwd;
+      //    tools are listed once more with the projectDir's token as a probe
+      //    (probeProxiedTools), which changes no shared state. Only when the
+      //    probe shows the value is ours is it committed to the cache; if the
+      //    value is the upstream's the probe is dropped, so neither this call
+      //    nor any later one is affected by it.
+      // Where the call is logged follows one decision, `ownedBy`: the local
+      // projectDir once the schema shows the value is ours, else the cwd.
+      const ownedBy = (s: { projectDir: string | undefined }): void => {
+        proxiedLogProjectDir = s.projectDir ?? cwd;
+      };
+      proxiedLogProjectDir = cwd; // not known yet
       const argsRecord = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
       const rawProjectDir =
         typeof argsRecord.projectDir === "string" && isSafeAbsPath(argsRecord.projectDir) ? argsRecord.projectDir : undefined;
@@ -642,6 +647,7 @@ export function createServer(): Server {
         // Schema known: a local projectDir is checked before anything is sent.
         const early = splitProjectDirArg(cached.inputSchema, args);
         if (!early.ok) return { content: jsonContent({ error: early.error, hint: early.hint }), isError: true };
+        ownedBy(early);
       }
       let listAuth: TokenResolution;
       if (rawProjectDir === undefined || (cached && upstreamDefinesProjectDir(cached.inputSchema))) {
@@ -667,16 +673,19 @@ export function createServer(): Server {
           : "";
         if (listRefused && !cached && rawProjectDir !== undefined && listAuth === cwdAuth) {
           const local = projectToken(rawProjectDir);
+          // Same token as the cwd's (e.g. VERSE8_ACCESS_TOKEN): a second listing could only repeat the refusal.
           if (local.token && local.token !== listToken) {
-            const retryMatch = (await discoverImageTools(local.token)).find((t) => t.name === name);
+            const probe = await probeProxiedTools(local.token);
+            const retryMatch = probe.tools.find((t) => t.name === name);
             if (retryMatch && !upstreamDefinesProjectDir(retryMatch.inputSchema)) {
-              match = retryMatch; // the value is ours: its token lists and runs the call
-            } else if (!retryMatch && discoveryRejectedToken(local.token)) {
+              probe.commit(); // the value is ours: its listing joins the shared cache
+              match = retryMatch;
+            } else if (!retryMatch && probe.refused) {
               const { token: _localToken, ...localWhere } = local;
               rejected += ` The projectDir's token was refused too. ${rejectedTokenHint(localWhere)}`;
             }
-            // retryMatch owning projectDir: the value is the upstream's, so
-            // the result stays what the cwd listing gave.
+            // Otherwise the probe is dropped: an upstream-owned value changes
+            // nothing — not this call's result, not the shared cache.
           }
         }
       }
@@ -700,7 +709,7 @@ export function createServer(): Server {
       if (!split.ok) {
         return { content: jsonContent({ error: split.error, hint: split.hint }), isError: true };
       }
-      proxiedLogProjectDir = split.projectDir ?? cwd;
+      ownedBy(split);
       const auth = split.projectDir === undefined ? cwdToken() : projectToken(split.projectDir);
       if (!auth.token) return notLoggedIn(auth);
       const { token: authToken, ...tokenWhere } = auth;

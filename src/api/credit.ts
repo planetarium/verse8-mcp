@@ -42,27 +42,53 @@ export function formatCreditUsd(raw: unknown): string | null {
 
 export type CreditApiResult<T> = { ok: true; data: T } | { ok: false; status: number; body: string };
 
+/**
+ * How every credit read is judged — the one place the rule lives:
+ *  - a non-2xx status is a failure the moment the status line arrives
+ *    (`onStatus` reports it before the body is read; the body only adds detail);
+ *  - a 2xx is a success only when its body has the expected shape (`valid`):
+ *    a balance without an integer `credits` is an error, never shown as $0.00.
+ */
+export interface CreditReadOptions {
+  signal?: AbortSignal;
+  /** The status, as soon as the headers arrive. */
+  onStatus?: (status: number) => void;
+}
+
 async function getCredit<T>(
   pathname: string,
   token: string,
-  query?: Record<string, string | number | undefined>,
-  signal?: AbortSignal,
+  query: Record<string, string | number | undefined> | undefined,
+  valid: (data: T) => string | null,
+  opts: CreditReadOptions = {},
 ): Promise<CreditApiResult<T>> {
-  const r = await v8Request<T>("GET", pathname, { token, query, signal });
+  const r = await v8Request<T>("GET", pathname, { token, query, signal: opts.signal, onStatus: opts.onStatus });
   if (!r.ok) return { ok: false, status: r.status, body: r.body };
   if (r.data === null || typeof r.data !== "object") {
     return { ok: false, status: r.status, body: "empty or non-JSON response" };
   }
+  const problem = valid(r.data);
+  if (problem) return { ok: false, status: r.status, body: problem };
   return { ok: true, data: r.data };
 }
 
+/** True for a status that is a failure as soon as it arrives. */
+export function isFailureStatus(status: number): boolean {
+  return status < 200 || status >= 300;
+}
+
 export interface UserCredit {
-  credits?: string;
+  credits: string;
   [k: string]: unknown;
 }
 
-export async function getUserCredit(token: string, signal?: AbortSignal): Promise<CreditApiResult<UserCredit>> {
-  return getCredit<UserCredit>("/v1/credit/user", token, undefined, signal);
+export async function getUserCredit(token: string, opts: CreditReadOptions = {}): Promise<CreditApiResult<UserCredit>> {
+  return getCredit<UserCredit>("/v1/credit/user", token, undefined, (d) => {
+    const c = (d as { credits?: unknown }).credits;
+    return (typeof c === "string" && /^-?\d+$/.test(c.trim())) || (typeof c === "number" && Number.isInteger(c))
+      ? null
+      : "the answer has no credit balance (`credits`)";
+  }, opts);
 }
 
 export interface ToolUsageEvent {
@@ -96,9 +122,16 @@ export async function getToolUsageEvents(
   token: string,
   page: number,
   limit: number,
-  signal?: AbortSignal,
+  opts: CreditReadOptions = {},
 ): Promise<CreditApiResult<CreditEventsPage>> {
-  return getCredit<CreditEventsPage>("/v1/credit/user/events", token, { eventType: "toolUsage", page, limit }, signal);
+  return getCredit<CreditEventsPage>(
+    "/v1/credit/user/events",
+    token,
+    { eventType: "toolUsage", page, limit },
+    // Same rule as the balance: no `events` list is an error, not "no charges".
+    (d) => (Array.isArray(d.events) ? null : "the answer has no event list (`events`)"),
+    opts,
+  );
 }
 
 export const JAM_TOPUP_PATHS: Record<Exclude<JamProject, null>, string> = {
