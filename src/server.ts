@@ -620,8 +620,10 @@ export function createServer(): Server {
       //    tools are listed once more with the projectDir's token as a probe
       //    (probeProxiedTools), which changes no shared state. Only when the
       //    probe shows the value is ours is it committed to the cache; if the
-      //    value is the upstream's the probe is dropped, so neither this call
-      //    nor any later one is affected by it.
+      //    value is the upstream's the probe is dropped: it changes neither
+      //    this call's token and result nor the shared tool cache and
+      //    refusals. (Resolving that folder's token still registers the
+      //    folder for verse8_logout, as any token lookup does.)
       // Where the call is logged follows one decision, `ownedBy`: the local
       // projectDir once the schema shows the value is ours, else the cwd.
       const ownedBy = (s: { projectDir: string | undefined }): void => {

@@ -207,8 +207,10 @@ async function listService(service: ResolvedService, token: string): Promise<Lis
         return list.status === 401 ? { kind: "refused" } : { kind: "failed" };
       }
       const tools = list.json?.result?.tools;
-      if (!Array.isArray(tools)) {
-        // e.g. a 200 carrying a JSON-RPC error: not a listing.
+      const named = (t: unknown): boolean =>
+        !!t && typeof t === "object" && typeof (t as { name?: unknown }).name === "string";
+      if (!Array.isArray(tools) || !tools.every(named)) {
+        // e.g. a 200 carrying a JSON-RPC error, or an item without a name: not a listing.
         console.error(`[verse8-proxy:${service.key}] tools/list answered without a tool list`);
         return { kind: "failed" };
       }
@@ -324,7 +326,9 @@ export async function discoverAllProxiedTools(
   const perServiceResults = await Promise.all(
     enabled.map(async (s) => ({ service: s, tools: await discoverServiceTools(s, token) })),
   );
-  return annotate(perServiceResults);
+  // Rule 3 again after the wait: another call may have filled a service's
+  // cache while this one was still waiting for a slower service.
+  return annotate(perServiceResults.map(({ service, tools }) => ({ service, tools: cachedEntry(service.url)?.tools ?? tools })));
 }
 
 /**

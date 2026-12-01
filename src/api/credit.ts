@@ -84,10 +84,8 @@ export interface UserCredit {
 
 export async function getUserCredit(token: string, opts: CreditReadOptions = {}): Promise<CreditApiResult<UserCredit>> {
   return getCredit<UserCredit>("/v1/credit/user", token, undefined, (d) => {
-    const c = (d as { credits?: unknown }).credits;
-    return (typeof c === "string" && /^-?\d+$/.test(c.trim())) || (typeof c === "number" && Number.isInteger(c))
-      ? null
-      : "the answer has no credit balance (`credits`)";
+    // Valid exactly when it can be shown: the same function formats it later.
+    return formatCreditUsd((d as { credits?: unknown }).credits) !== null ? null : "the answer has no credit balance (`credits`)";
   }, opts);
 }
 

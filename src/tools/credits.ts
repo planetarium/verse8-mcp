@@ -307,7 +307,11 @@ export async function topupJamCreditBeforeGeneration(
     let pending = topupsInFlight.get(key);
     const sent = !pending;
     if (!pending) {
-      pending = postTopup(jam, token).finally(() => topupsInFlight.delete(key));
+      const own: Promise<string | null> = postTopup(jam, token).finally(() => {
+        // Only our own entry: after a reset, a newer top-up may hold the key.
+        if (topupsInFlight.get(key) === own) topupsInFlight.delete(key);
+      });
+      pending = own;
       topupsInFlight.set(key, pending);
     }
     const line = await untilAborted(pending, signal);

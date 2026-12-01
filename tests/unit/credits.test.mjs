@@ -1110,14 +1110,16 @@ test("cancelling through the server stops verse8_credits and the shortfall balan
 /**
  * Asset service mock. `answer(token, method)` returns "ok" (list the tool),
  * "401", "503", "rpc-error" (200 with a JSON-RPC error instead of tools) or
- * "throw"; `delayMs(token)` staggers the tokens.
+ * "throw"; `hold(token)` is awaited before answering, so a test releases a
+ * token's answers explicitly instead of relying on timers. `tools(token)`
+ * names the listed tools (default: `tool`).
  */
-function scriptedService({ answer, delayMs = () => 0, tool = "sfx_generate", schema = { type: "object" } }) {
+function scriptedService({ answer, hold = () => null, tool = "sfx_generate", tools, schema = { type: "object" } }) {
   return async (c) => {
     if (c.url.host === "v8-meme-api.verse8.io") return json(200, c.url.pathname.endsWith("/credit/topup") ? { toppedUp: false } : { credits: "0" });
     const msg = JSON.parse(c.body);
     const token = bearer(c).replace(/^Bearer /, "");
-    await new Promise((r) => setTimeout(r, delayMs(token, msg.method)));
+    await hold(token, msg.method);
     const rpc = (result) => json(200, { jsonrpc: "2.0", id: msg.id, result });
     if (msg.method === "notifications/initialized") return new Response("", { status: 202 });
     const a = answer(token, msg.method);
@@ -1126,10 +1128,17 @@ function scriptedService({ answer, delayMs = () => 0, tool = "sfx_generate", sch
     if (msg.method === "initialize") return rpc({});
     if (msg.method === "tools/list") {
       if (a === "rpc-error") return json(200, { jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "internal" } });
-      return rpc({ tools: [{ name: tool, inputSchema: schema }] });
+      return rpc({ tools: (tools ? tools(token) : [tool]).map((name) => ({ name, inputSchema: schema })) });
     }
     return rpc({ content: [{ type: "text", text: `ran as ${token}` }] });
   };
+}
+
+/** A promise with its resolve function, to release held answers. */
+function gate() {
+  let open;
+  const promise = new Promise((r) => (open = r));
+  return { promise, open };
 }
 
 /** Two project folders whose token files hold `tokA` / `tokB` (no cwd token). */
@@ -1147,14 +1156,17 @@ for (const order of ["good first", "bad first"]) {
   for (const bad of ["401", "503", "rpc-error", "throw"]) {
     test(`listing rules, two tokens (${order}, other token's listing: ${bad}): a good list is never wiped, both calls see it`, async () => {
       const { a, b } = twoProjects("tok-good", "tok-bad");
-      // The bad listing answers after the good one ("good first") or before it.
-      const delayMs = (token) => (order === "good first" ? (token === "tok-bad" ? 40 : 0) : token === "tok-bad" ? 0 : 40);
+      // The later token's answers are held until the earlier token's call has
+      // finished: "good first" holds the bad token, "bad first" the good one.
+      const later = gate();
+      const heldToken = order === "good first" ? "tok-bad" : "tok-good";
+      const hold = (token) => (token === heldToken ? later.promise : null);
       const answer = (token, method) => (token === "tok-bad" && (method !== "tools/call" || bad === "401") ? (bad === "rpc-error" && method === "initialize" ? "ok" : bad) : "ok");
-      await withFileTokens(scriptedService({ answer, delayMs }), async () => {
-        const [ra, rb] = await Promise.all([
-          callTool("sfx_generate", { prompt: "a", projectDir: a }),
-          callTool("sfx_generate", { prompt: "b", projectDir: b }),
-        ]);
+      await withFileTokens(scriptedService({ answer, hold }), async () => {
+        const pa = callTool("sfx_generate", { prompt: "a", projectDir: a });
+        const pb = callTool("sfx_generate", { prompt: "b", projectDir: b });
+        (order === "good first" ? pa : pb).then(later.open);
+        const [ra, rb] = await Promise.all([pa, pb]);
         assert.equal(errorOf(ra), "ok", JSON.stringify(ra));
         // Rule 3: when the good list is already cached as the bad listing
         // ends, the bad token's call finds the tool (and runs with its own
@@ -1231,12 +1243,18 @@ test("not_logged_in for a local projectDir known from the cached schema is logge
 test("verse8_credits: a 401 decides when its headers arrive, even if the other read throws before its body ends", async () => {
   const route = (c) => {
     if (c.url.pathname === "/v1/credit/user") {
+      // The body honours its request's cancel: a shared cancel switch would
+      // cut it off and the hint would lose "Unauthorized".
       const body = new ReadableStream({
         start(controller) {
-          setTimeout(() => {
+          const timer = setTimeout(() => {
             controller.enqueue(new TextEncoder().encode('{"message":"Unauthorized"}'));
             controller.close();
           }, 40);
+          c.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            controller.error(new DOMException("aborted", "AbortError"));
+          });
         },
       });
       return new Response(body, { status: 401 });
@@ -1267,4 +1285,111 @@ test("a 2xx without `credits` (or without `events`) is an error, never a $0.00 b
     const note = await creditShortfallNote(402, "", TOKEN);
     assert.match(note, /^Not enough Verse8 credits\. Add credits/, "no balance rather than $0.00");
   });
+});
+
+// ── Seventh review ───────────────────────────────────────────────────────
+
+test("listing rule 1: a cache already there is kept when another token's different good listing ends later", async () => {
+  const { a, b } = twoProjects("tok-a", "tok-b");
+  const later = gate();
+  const hold = (token) => (token === "tok-b" ? later.promise : null);
+  const tools = (token) => (token === "tok-a" ? ["a_generate"] : ["b_generate"]);
+  await withFileTokens(scriptedService({ answer: () => "ok", hold, tools }), async () => {
+    const pa = callTool("a_generate", { prompt: "a", projectDir: a });
+    const pb = callTool("b_generate", { prompt: "b", projectDir: b });
+    pa.then(later.open);
+    const [ra, rb] = await Promise.all([pa, pb]);
+    assert.equal(errorOf(ra), "ok");
+    // B's own list arrived second: A's cached list stays, so b_generate is not in it.
+    assert.equal(errorOf(rb), "unknown_tool");
+    assert.equal(errorOf(await callTool("a_generate", { prompt: "again", projectDir: b })), "ok");
+  });
+});
+
+test("several services: a call that waited for a slower service sees the cache another call filled meanwhile", async () => {
+  const { a, b } = twoProjects("tok-a", "tok-b");
+  const later = gate();
+  const route = async (c) => {
+    if (c.url.host === "v8-meme-api.verse8.io") return json(200, { toppedUp: false });
+    const msg = JSON.parse(c.body);
+    const token = bearer(c).replace(/^Bearer /, "");
+    const image = c.url.host === "mcp-image-svc.verse8.io";
+    // tok-a: the image service fails at once; the audio service is held until tok-b's call is done.
+    if (token === "tok-a" && image) return new Response("busy", { status: 503 });
+    if (token === "tok-a") await later.promise;
+    const rpc = (result) => json(200, { jsonrpc: "2.0", id: msg.id, result });
+    if (msg.method === "initialize") return rpc({});
+    if (msg.method === "notifications/initialized") return new Response("", { status: 202 });
+    if (msg.method === "tools/list") return rpc({ tools: [{ name: image ? "sfx_generate" : "music_generate", inputSchema: { type: "object" } }] });
+    return rpc({ content: [{ type: "text", text: "ok" }] });
+  };
+  await withFileTokens(route, async () => {
+    process.env.VERSE8_MCP_PROXIES = "image,audio";
+    const pa = callTool("sfx_generate", { prompt: "a", projectDir: a });
+    const rb = await callTool("sfx_generate", { prompt: "b", projectDir: b });
+    assert.equal(errorOf(rb), "ok");
+    later.open();
+    // Found from the cache tok-b filled; the call itself runs with tok-a (503 there).
+    assert.equal(errorOf(await pa), "upstream_http_503");
+  });
+});
+
+test("a tool list with a non-object or nameless item is not a listing; built-in tools still list", async () => {
+  let broken = true;
+  const route = (c) => {
+    if (c.url.host === "v8-meme-api.verse8.io") return json(404, {});
+    const msg = JSON.parse(c.body);
+    const rpc = (result) => json(200, { jsonrpc: "2.0", id: msg.id, result });
+    if (msg.method === "initialize") return rpc({});
+    if (msg.method === "notifications/initialized") return new Response("", { status: 202 });
+    if (msg.method === "tools/list") return rpc({ tools: broken ? [null, { inputSchema: {} }, { name: "sfx_generate", inputSchema: {} }] : [{ name: "sfx_generate", inputSchema: {} }] });
+    return rpc({ content: [{ type: "text", text: "ok" }] });
+  };
+  await withApi(route, async () => {
+    const { tools } = await createServer()._requestHandlers.get("tools/list")({ method: "tools/list", params: {} }, {});
+    assert.ok(tools.some((t) => t.name === "verse8_credits"));
+    assert.ok(!tools.some((t) => t.name === "sfx_generate"), "the broken list is not used");
+    assert.equal(errorOf(await callTool("sfx_generate", {})), "unknown_tool");
+    broken = false;
+    assert.equal(errorOf(await callTool("sfx_generate", {})), "ok", "not cached: listed again");
+  });
+});
+
+test("a numeric `credits` that cannot be shown exactly (1e21) is an error, never balanceUsd null", async () => {
+  await withApi(({ url }) => json(200, url.pathname === "/v1/credit/user" ? { credits: 1e21 } : { events: [] }), async () => {
+    const r = await runCredits({}, os.tmpdir());
+    assert.equal(r.error, "upstream_error", JSON.stringify(r));
+  });
+});
+
+test("after a reset, an older top-up finishing does not drop the newer top-up's entry", async () => {
+  const dir = verseProject("MSU");
+  const first = gate();
+  let posts = 0;
+  const route = async (c) => {
+    if (!c.url.pathname.endsWith("/credit/topup")) return json(404, {});
+    posts += 1;
+    if (posts === 1) await first.promise;
+    else await new Promise((r) => c.signal?.addEventListener("abort", r));
+    return json(200, { toppedUp: false });
+  };
+  const saved = { ...CREDIT_HOOK_TIMEOUTS };
+  CREDIT_HOOK_TIMEOUTS.topupMs = 2000; // the newer request ends at this limit, not at test end
+  await withApi(route, async () => {
+    const older = topupJamCreditBeforeGeneration(dir, TOKEN);
+    await new Promise((r) => setImmediate(r));
+    _resetCreditStateForTests();
+    const ac = new AbortController();
+    const newer = topupJamCreditBeforeGeneration(dir, TOKEN, ac.signal);
+    await new Promise((r) => setImmediate(r));
+    first.open();
+    await older;
+    // The newer request is still in flight: a third call joins it instead of POSTing again.
+    const third = topupJamCreditBeforeGeneration(dir, TOKEN, ac.signal);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(posts, 2);
+    ac.abort();
+    await Promise.all([newer, third]);
+  });
+  Object.assign(CREDIT_HOOK_TIMEOUTS, saved);
 });
