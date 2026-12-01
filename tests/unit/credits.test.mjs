@@ -17,7 +17,7 @@ import {
   topupJamCreditBeforeGeneration,
 } from "../../dist/tools/credits.js";
 import { clearLog, peekAll } from "../../dist/util/v8CallLog.js";
-import { loadTokenForCall } from "../../dist/context/token.js";
+import { resolveTokenForCall } from "../../dist/context/token.js";
 import { createServer } from "../../dist/server.js";
 import { resetProxyCaches } from "../../dist/proxy/forward.js";
 
@@ -610,10 +610,10 @@ test("one token rule: projectDir's folder if given, else the server cwd; VERSE8_
   const serverCwd = verseProject(null);
   fs.writeFileSync(path.join(serverCwd, ".verse8", "token"), "tok-cwd");
   await withFileTokens(() => json(404, {}), async () => {
-    assert.equal(loadTokenForCall(project, serverCwd), "tok-project");
-    assert.equal(loadTokenForCall(undefined, serverCwd), "tok-cwd");
+    assert.equal(resolveTokenForCall(project, serverCwd).token, "tok-project");
+    assert.equal(resolveTokenForCall(undefined, serverCwd).token, "tok-cwd");
     process.env.VERSE8_ACCESS_TOKEN = "tok-env";
-    assert.equal(loadTokenForCall(project, serverCwd), "tok-env");
+    assert.equal(resolveTokenForCall(project, serverCwd).token, "tok-env");
   });
 });
 
@@ -644,7 +644,12 @@ test("verse8_credits, the jam top-up and the proxied generation use the same acc
       "mcp tools/call",
       "GET /v1/credit/user",
     ]);
-    assert.deepEqual([...new Set(calls.map(bearer))], ["Bearer tok-project"]);
+    // With a cold cache the tools are listed with the cwd token (an argument
+    // that may turn out to be the upstream's own picks no token); everything
+    // that reads or spends this account's credits uses the project's token.
+    const listing = new Set(["mcp initialize", "mcp notifications/initialized", "mcp tools/list"]);
+    assert.deepEqual([...new Set(calls.filter((c) => listing.has(label(c))).map(bearer))], ["Bearer tok-cwd"]);
+    assert.deepEqual([...new Set(calls.filter((c) => !listing.has(label(c))).map(bearer))], ["Bearer tok-project"]);
   });
 });
 
@@ -684,29 +689,64 @@ test("verse8_credits stops reading when the call is cancelled", async () => {
   });
 });
 
-test("an upstream-owned projectDir picks nothing local: the cwd token is used and the value is forwarded", async () => {
-  const project = verseProject(null);
-  fs.writeFileSync(path.join(project, ".verse8", "token"), "tok-project");
+test("an upstream-owned projectDir picks nothing local: listing and call use the cwd token, no jam check, cwd log bucket", async () => {
+  // The value names an MSU project whose token the asset services refuse:
+  // if anything local read it, the listing would be refused (unknown_tool),
+  // a top-up would be POSTed, or the call would be logged under it.
+  const project = verseProject("MSU");
+  fs.writeFileSync(path.join(project, ".verse8", "token"), "tok-refused");
   const serverCwd = verseProject(null);
   fs.writeFileSync(path.join(serverCwd, ".verse8", "token"), "tok-cwd");
   const p = platform({
     tools: ["remote_generate"],
     callResult: { content: [{ type: "text", text: "ok" }] },
-    topup: {},
+    topup: { toppedUp: true },
     schema: { type: "object", properties: { projectDir: { type: "string" } } },
   });
-  await withFileTokens(p.route, async (calls) => {
+  const route = (c) =>
+    c.url.host !== "v8-meme-api.verse8.io" && bearer(c) === "Bearer tok-refused" ? new Response("Unauthorized", { status: 401 }) : p.route(c);
+  clearLog();
+  await withFileTokens(route, async (calls) => {
     await inCwd(serverCwd, async () => {
-      for (const projectDir of [project, "remote/x"]) {
+      // The first call lists the tools (cold cache), the later ones read the cache.
+      for (const projectDir of [project, "remote/x", project]) {
         const r = await callTool("remote_generate", { prompt: "x", projectDir });
         assert.equal(r.isError, false, JSON.stringify(r));
       }
     });
-    assert.deepEqual(p.forwarded.map((a) => a.projectDir), [project, "remote/x"]);
-    // The calls that bill run with the cwd token (listing only needs a usable one).
-    const billed = calls.filter((c) => c.url.host !== "v8-meme-api.verse8.io" && JSON.parse(c.body).method === "tools/call");
-    assert.equal(billed.length, 2);
-    assert.deepEqual([...new Set(billed.map(bearer))], ["Bearer tok-cwd"]);
+    assert.deepEqual(p.forwarded.map((a) => a.projectDir), [project, "remote/x", project]);
+    assert.deepEqual([...new Set(calls.map(bearer))], ["Bearer tok-cwd"]);
+    assert.ok(calls.some((c) => label(c) === "mcp tools/list"));
+    assert.ok(!calls.some((c) => c.url.pathname.endsWith("/credit/topup")), "no jam top-up from an upstream value");
+  });
+  assert.equal(peekAll(project).length, 0, "not logged under the upstream value");
+  assert.equal(peekAll(serverCwd).filter((e) => e.name === "remote_generate").length, 3);
+  clearLog();
+});
+
+test("a local projectDir is logged under that project, not the server cwd", async () => {
+  const project = verseProject(null);
+  const serverCwd = verseProject(null);
+  const p = platform({ tools: ["sfx_generate"], callResult: { content: [{ type: "text", text: "ok" }] }, topup: {} });
+  clearLog();
+  await withApi(p.route, () => inCwd(serverCwd, () => callTool("sfx_generate", { prompt: "boom", projectDir: project })));
+  assert.deepEqual(peekAll(project).map((e) => e.name), ["sfx_generate"]);
+  assert.deepEqual(peekAll(project)[0].input, { prompt: "boom", projectDir: project });
+  assert.equal(peekAll(serverCwd).length, 0);
+  clearLog();
+});
+
+test("an invalid projectDir: with the listing cached nothing is sent; without it only the listing is", async () => {
+  const p = platform({ tools: ["sfx_generate"], callResult: { content: [{ type: "text", text: "ok" }] }, topup: { toppedUp: true } });
+  await withApi(p.route, async (calls) => {
+    for (const cache of ["cold", "warm"]) {
+      const before = calls.length;
+      const r = await callTool("sfx_generate", { prompt: "boom", projectDir: "./asset" });
+      assert.equal(JSON.parse(r.content[0].text).error, "invalid_input", cache);
+      const sent = calls.slice(before).map(label);
+      assert.deepEqual(sent, cache === "cold" ? ["mcp initialize", "mcp notifications/initialized", "mcp tools/list"] : [], cache);
+    }
+    assert.deepEqual(p.order, []);
   });
 });
 
@@ -739,13 +779,13 @@ test("a rejected project token names its file: on the call, during discovery, an
     if (msg.method === "tools/list") return json(200, { jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "sfx_generate", inputSchema: { type: "object" } }] } });
     return json(200, { jsonrpc: "2.0", id: msg.id, result: { content: [] } });
   };
-  for (const rejectAt of ["tools/call", "initialize"]) {
+  for (const rejectAt of ["tools/call", "initialize", "tools/list"]) {
     await withFileTokens(mcpRoute(rejectAt), async () => {
       const r = await callTool("sfx_generate", { prompt: "boom", projectDir: project });
       assert.equal(r.isError, true);
       const out = JSON.parse(r.content[0].text);
       // A refused discovery cannot tell whether the tool exists: unknown_tool, with the token named.
-      assert.equal(out.error, rejectAt === "initialize" ? "unknown_tool" : "upstream_http_401", rejectAt);
+      assert.equal(out.error, rejectAt === "tools/call" ? "upstream_http_401" : "unknown_tool", rejectAt);
       assert.ok(out.hint.includes(`project token file ${tokenFile}`), `${rejectAt}: ${out.hint}`);
     });
   }
@@ -753,6 +793,71 @@ test("a rejected project token names its file: on the call, during discovery, an
     const r = await runCredits({ projectDir: project }, os.tmpdir());
     assert.equal(r.error, "upstream_error");
     assert.ok(r.hint.includes(`project token file ${tokenFile}`), r.hint);
+  });
+});
+
+/** Asset services that refuse `refused` tokens while listing; `delayMs` per service host. */
+function listingRoute({ refused = new Set(), refusedHosts = new Set(), delayMs = {} }) {
+  return async (c) => {
+    if (c.url.host === "v8-meme-api.verse8.io") return json(404, {});
+    const msg = JSON.parse(c.body);
+    await new Promise((r) => setTimeout(r, delayMs[c.url.host] ?? 0));
+    if (msg.method === "initialize" && (refused.has(bearer(c)) || refusedHosts.has(c.url.host))) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    const rpc = (result) => json(200, { jsonrpc: "2.0", id: msg.id, result });
+    if (msg.method === "initialize") return rpc({});
+    if (msg.method === "notifications/initialized") return new Response("", { status: 202 });
+    if (msg.method === "tools/list") return rpc({ tools: [{ name: `${c.url.host.split(".")[0]}_tool`, inputSchema: { type: "object" } }] });
+    return rpc({ content: [] });
+  };
+}
+
+const REFUSED_HINT = /refused the token while listing/;
+
+test("discovery 401 hint: gone once another token fills that service's tool list", async () => {
+  const refused = new Set(["Bearer tok-a"]);
+  await withApi(listingRoute({ refused }), async () => {
+    process.env.VERSE8_ACCESS_TOKEN = "tok-a";
+    const first = JSON.parse((await callTool("no_such_generate", {})).content[0].text);
+    assert.match(first.hint, REFUSED_HINT);
+    process.env.VERSE8_ACCESS_TOKEN = "tok-b";
+    assert.doesNotMatch(JSON.parse((await callTool("no_such_generate", {})).content[0].text).hint, REFUSED_HINT);
+    // Back to the first token: the service's tools are known now, so the
+    // name is simply unknown — no stale "refused" hint.
+    process.env.VERSE8_ACCESS_TOKEN = "tok-a";
+    assert.doesNotMatch(JSON.parse((await callTool("no_such_generate", {})).content[0].text).hint, REFUSED_HINT);
+  });
+});
+
+test("discovery 401 hint: one service refusing and another listing keeps the hint, whichever answers last", async () => {
+  for (const slow of ["mcp-image-svc.verse8.io", "mcp-audio-svc.verse8.io"]) {
+    await withApi(listingRoute({ refusedHosts: new Set(["mcp-image-svc.verse8.io"]), delayMs: { [slow]: 30 } }), async () => {
+      process.env.VERSE8_MCP_PROXIES = "image,audio";
+      const r = await callTool("no_such_generate", {});
+      assert.match(JSON.parse(r.content[0].text).hint, REFUSED_HINT, `slow=${slow}`);
+      // The listed service's tool still runs.
+      assert.equal((await callTool("mcp-audio-svc_tool", {})).isError, false);
+    });
+  }
+});
+
+test("verse8_credits returns a 401 at once and cancels the other read", async () => {
+  let eventsSignal;
+  const route = (c) => {
+    if (c.url.pathname === "/v1/credit/user") return json(401, { message: "Unauthorized" });
+    eventsSignal = c.signal;
+    return new Promise((_, rej) => c.signal?.addEventListener("abort", () => rej(new Error("aborted"))));
+  };
+  await withApi(route, async () => {
+    const started = Date.now();
+    const r = await runCredits({}, os.tmpdir());
+    assert.equal(r.error, "upstream_error");
+    assert.equal(r.status, 401);
+    assert.match(r.hint, /^GET \/v1\/credit\/user failed: HTTP 401/);
+    assert.match(r.hint, /VERSE8_ACCESS_TOKEN/);
+    assert.equal(eventsSignal?.aborted, true);
+    assert.ok(Date.now() - started < 2000, "did not wait for the read limit");
   });
 });
 

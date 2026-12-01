@@ -7,9 +7,9 @@ import { zodToJsonSchema } from "../util/jsonSchema.js";
  * agents to pass it on every image-proxy call (the server's cwd may be a
  * parent folder, or not a project at all on Claude Desktop / Cursor). It is a
  * local argument: it picks the project for the jam credit top-up, the account
- * token (loadTokenForCall) and the call log, and is never sent upstream — a
- * local path means nothing to the asset services. A tool whose upstream schema defines its own `projectDir` keeps it
- * untouched.
+ * token (resolveTokenForCall) and the call log, and is never sent upstream — a
+ * local path means nothing to the asset services. A tool whose upstream schema
+ * defines its own `projectDir` keeps it untouched.
  */
 
 const PROJECT_DIR_JSON_SCHEMA = (
@@ -18,7 +18,8 @@ const PROJECT_DIR_JSON_SCHEMA = (
 
 type JsonObjectSchema = { type?: unknown; properties?: Record<string, unknown>; [k: string]: unknown };
 
-function upstreamDefinesProjectDir(schema: unknown): boolean {
+/** Does the upstream tool's own schema define `projectDir` (then the value is its)? */
+export function upstreamDefinesProjectDir(schema: unknown): boolean {
   const props = (schema as JsonObjectSchema | null | undefined)?.properties;
   return !!props && typeof props === "object" && Object.prototype.hasOwnProperty.call(props, "projectDir");
 }
@@ -39,8 +40,9 @@ export type SplitProjectDir =
  * Take the local `projectDir` out of a proxied call's arguments, checked the
  * same way as every local tool's `projectDir`. When the upstream schema owns
  * `projectDir`, the value is the upstream's: it is forwarded untouched and
- * `projectDir` is undefined, so nothing local (token, jam check, call log)
- * reads it.
+ * `projectDir` is undefined, so the call's token, the jam check and the call
+ * log do not read it (the proxy branch in server.ts keeps it out of the
+ * listing token too).
  */
 export function splitProjectDirArg(upstreamSchema: unknown, args: unknown): SplitProjectDir {
   const input = args && typeof args === "object" ? (args as Record<string, unknown>) : {};

@@ -72,10 +72,11 @@ import {
 import {
   callImageTool,
   discoverImageTools,
+  cachedProxiedTool,
   discoveryRejectedToken,
   type UpstreamTool,
 } from "./proxy/forward.js";
-import { splitProjectDirArg, withProjectDirParam } from "./proxy/projectDirArg.js";
+import { splitProjectDirArg, upstreamDefinesProjectDir, withProjectDirParam } from "./proxy/projectDirArg.js";
 import {
   listSkillResources,
   readSkillResource,
@@ -603,18 +604,24 @@ export function createServer(): Server {
         return { content: jsonContent(result), isError: !result.ok };
       }
 
-      // Image proxy fallthrough — gated on token only. The token follows the
-      // rule verse8_credits uses (resolveTokenForCall on the call's
-      // projectDir, else the cwd) and is resolved once for discovery and the
-      // call. The cwd token is resolved as well only when the call's
-      // projectDir has none or turns out to be the upstream's own argument
-      // (then the tool runs with the cwd token: that value is not ours).
+      // Image proxy fallthrough — gated on token only. The call's token
+      // follows the rule verse8_credits uses (resolveTokenForCall on the
+      // call's local projectDir, else the cwd) and is picked once. Whether a
+      // `projectDir` argument is ours or the upstream tool's own is read from
+      // the tool's schema; an upstream-owned value never picks a token, not
+      // even the one that lists the tools:
+      //  - listing cached: the schema is known before anything is sent, so the
+      //    listing token is the call's token;
+      //  - not cached: the tools are listed with the cwd token, and with the
+      //    projectDir's token only when the cwd has none (the listing carries
+      //    no account data; the call still gets its own token below).
       const argsRecord = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
       const rawProjectDir =
         typeof argsRecord.projectDir === "string" && isSafeAbsPath(argsRecord.projectDir) ? argsRecord.projectDir : undefined;
-      let auth = resolveTokenForCall(rawProjectDir, cwd);
-      let cwdAuth: TokenResolution | undefined = rawProjectDir === undefined ? auth : undefined;
+      let cwdAuth: TokenResolution | undefined;
       const cwdToken = (): TokenResolution => (cwdAuth ??= resolveTokenForCall(undefined, cwd));
+      let pdAuth: TokenResolution | undefined;
+      const projectToken = (pd: string): TokenResolution => (pdAuth ??= resolveTokenForCall(pd, cwd));
       const notLoggedIn = (where: TokenResolution) => ({
         content: jsonContent({
           error: "not_logged_in",
@@ -622,10 +629,21 @@ export function createServer(): Server {
         }),
         isError: true,
       });
-      // Listing needs any usable token; a projectDir without one may still
-      // be the upstream's own argument.
-      const listAuth = auth.token ? auth : cwdToken();
-      if (!listAuth.token) return notLoggedIn(auth);
+      const cached = cachedProxiedTool(name);
+      if (cached) {
+        // Schema known: a local projectDir is checked before anything is sent.
+        const early = splitProjectDirArg(cached.inputSchema, args);
+        if (!early.ok) return { content: jsonContent({ error: early.error, hint: early.hint }), isError: true };
+      }
+      let listAuth: TokenResolution;
+      if (rawProjectDir === undefined || (cached && upstreamDefinesProjectDir(cached.inputSchema))) {
+        listAuth = cwdToken();
+      } else if (cached) {
+        listAuth = projectToken(rawProjectDir);
+      } else {
+        listAuth = cwdToken().token ? cwdToken() : projectToken(rawProjectDir);
+      }
+      if (!listAuth.token) return notLoggedIn(listAuth);
 
       const imageTools = await discoverImageTools(listAuth.token);
       const match = imageTools.find((t) => t.name === name);
@@ -656,7 +674,7 @@ export function createServer(): Server {
         return { content: jsonContent({ error: split.error, hint: split.hint }), isError: true };
       }
       proxiedLogProjectDir = split.projectDir ?? cwd;
-      if (split.projectDir === undefined) auth = cwdToken();
+      const auth = split.projectDir === undefined ? cwdToken() : projectToken(split.projectDir);
       if (!auth.token) return notLoggedIn(auth);
       const { token: authToken, ...tokenWhere } = auth;
       const token = authToken as string;

@@ -90,6 +90,49 @@ async function withTimeout<T>(ms: number, f: (signal: AbortSignal) => Promise<T>
   }
 }
 
+type ApiFailure = { ok: false; status: number; body: string };
+
+/**
+ * Run two credit reads side by side. As soon as one answers with an error,
+ * the other is cancelled and that error is returned; otherwise both results.
+ * A read that throws (cancel, time limit, network) cancels the other and
+ * throws, unless an error answer had already arrived — that answer wins.
+ */
+async function firstFailureOrBoth<A extends { ok: true }, B extends { ok: true }>(
+  outer: AbortSignal,
+  first: (signal: AbortSignal) => Promise<A | ApiFailure>,
+  second: (signal: AbortSignal) => Promise<B | ApiFailure>,
+): Promise<{ ok: true; results: [A, B] } | { ok: false; which: "first" | "second"; failure: ApiFailure }> {
+  const inner = new AbortController();
+  const onOuterAbort = (): void => inner.abort();
+  if (outer.aborted) inner.abort();
+  else outer.addEventListener("abort", onOuterAbort, { once: true });
+  let failed: { which: "first" | "second"; failure: ApiFailure } | undefined;
+  const watch = <T>(which: "first" | "second", p: Promise<T | ApiFailure>): Promise<T | ApiFailure> =>
+    p.then(
+      (r) => {
+        if (!(r as { ok: boolean }).ok && !failed) {
+          failed = { which, failure: r as ApiFailure };
+          inner.abort();
+        }
+        return r;
+      },
+      (e) => {
+        // A read that threw (network, cancel, time limit) ends the other one too.
+        inner.abort();
+        throw e;
+      },
+    );
+  try {
+    const settled = await Promise.allSettled([watch("first", first(inner.signal)), watch("second", second(inner.signal))]);
+    if (failed) return { ok: false, ...failed };
+    for (const s of settled) if (s.status === "rejected") throw s.reason;
+    return { ok: true, results: [(settled[0] as PromiseFulfilledResult<A>).value, (settled[1] as PromiseFulfilledResult<B>).value] };
+  } finally {
+    outer.removeEventListener("abort", onOuterAbort);
+  }
+}
+
 export type CreditsResult =
   | {
       ok: true;
@@ -112,27 +155,26 @@ export async function runCredits(
   const limit = input.limit ?? 20;
   const settingsUrl = creditSettingsUrl();
   try {
-    const [balance, events] = await withTimeout(
+    // The two reads run side by side. The first one that answers with an
+    // error decides the result at once: the other read is cancelled, so a
+    // 401 already received is not lost to the other read hanging until the
+    // time limit.
+    const reads = await withTimeout(
       CREDIT_HOOK_TIMEOUTS.readMs,
-      (s) => Promise.all([getUserCredit(token, s), getToolUsageEvents(token, page, limit, s)]),
+      (s) => firstFailureOrBoth(s, (sig) => getUserCredit(token, sig), (sig) => getToolUsageEvents(token, page, limit, sig)),
       signal,
     );
-    if (!balance.ok) {
+    if (!reads.ok) {
+      const route = reads.which === "first" ? "/v1/credit/user" : "/v1/credit/user/events";
+      const { status, body } = reads.failure;
       return {
         ok: false,
         error: "upstream_error",
-        status: balance.status,
-        hint: `GET /v1/credit/user failed: HTTP ${balance.status} ${balance.body.slice(0, 200)}${rejected(balance.status)}`,
+        status,
+        hint: `GET ${route} failed: HTTP ${status} ${body.slice(0, 200)}${rejected(status)}`,
       };
     }
-    if (!events.ok) {
-      return {
-        ok: false,
-        error: "upstream_error",
-        status: events.status,
-        hint: `GET /v1/credit/user/events failed: HTTP ${events.status} ${events.body.slice(0, 200)}${rejected(events.status)}`,
-      };
-    }
+    const [balance, events] = reads.results;
     const list = Array.isArray(events.data.events) ? events.data.events : [];
     return {
       ok: true,

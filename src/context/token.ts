@@ -335,13 +335,9 @@ export function loadToken(cwd: string = process.cwd()): string | null {
  * usual order applies (VERSE8_ACCESS_TOKEN, that folder's token file, the
  * config-folder token). verse8_credits and the proxied asset tools (top-up,
  * generation, shortfall balance) all pick their token here, so the balance
- * shown is the account that is charged.
+ * shown is the account that is charged. Returns the token's source as well,
+ * for a later 401 hint.
  */
-export function loadTokenForCall(projectDir: string | undefined, serverCwd: string): string | null {
-  return resolveTokenForCall(projectDir, serverCwd).token;
-}
-
-/** loadTokenForCall with the token's source, for a later 401 hint. */
 export function resolveTokenForCall(projectDir: string | undefined, serverCwd: string): TokenResolution {
   return resolveToken(path.resolve(projectDir ?? serverCwd));
 }

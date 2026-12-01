@@ -96,16 +96,43 @@ async function postRpc(
 }
 
 /**
- * Tokens (as sha256) an upstream refused with HTTP 401 during discovery, so a
- * call that then finds no tool can say the token was rejected instead of
- * "not registered". Cleared when that token discovers successfully.
+ * Per service URL, the tokens (as sha256) that service refused with HTTP 401
+ * while listing its tools, so a call that then finds no tool can say the
+ * token was rejected instead of "not registered". An entry lives only while
+ * that URL has no cached tool list: it is dropped as soon as any token fills
+ * the URL's cache (the service's tools are known again), so the hint cannot
+ * go stale, and each service is judged on its own answer — a 401 from one
+ * service and a 200 from another keep the hint regardless of which answered
+ * last.
  */
-const discoveryRejected = new Set<string>();
+const discoveryRejected = new Map<string, Set<string>>();
 const tokenKey = (token: string): string => createHash("sha256").update(token).digest("hex");
 
-/** Did an upstream refuse this token (HTTP 401) during discovery? */
+function recordDiscoveryRejection(url: string, token: string): void {
+  let keys = discoveryRejected.get(url);
+  if (!keys) discoveryRejected.set(url, (keys = new Set()));
+  keys.add(tokenKey(token));
+}
+
+/**
+ * Did a service whose tools are still unknown refuse this token (HTTP 401)
+ * while listing them?
+ */
 export function discoveryRejectedToken(token: string): boolean {
-  return discoveryRejected.has(tokenKey(token));
+  const key = tokenKey(token);
+  for (const [url, keys] of discoveryRejected) {
+    if (!serviceCache.has(url) && keys.has(key)) return true;
+  }
+  return false;
+}
+
+/**
+ * The cached listing of a proxied tool, without sending anything. Lets the
+ * caller read the tool's schema before it picks a token.
+ */
+export function cachedProxiedTool(name: string): UpstreamTool | undefined {
+  const url = toolOwner.get(name);
+  return url ? serviceCache.get(url)?.tools.find((t) => t.name === name) : undefined;
 }
 
 async function discoverServiceTools(
@@ -135,7 +162,7 @@ async function discoverServiceTools(
         null,
       );
       if (init.status < 200 || init.status >= 300) {
-        if (init.status === 401) discoveryRejected.add(tokenKey(token));
+        if (init.status === 401) recordDiscoveryRejection(service.url, token);
         console.error(
           `[verse8-proxy:${service.key}] initialize failed: HTTP ${init.status}`,
         );
@@ -155,14 +182,14 @@ async function discoverServiceTools(
         sessionId,
       );
       if (list.status < 200 || list.status >= 300) {
-        if (list.status === 401) discoveryRejected.add(tokenKey(token));
+        if (list.status === 401) recordDiscoveryRejection(service.url, token);
         console.error(
           `[verse8-proxy:${service.key}] tools/list failed: HTTP ${list.status}`,
         );
         return [];
       }
       const tools = (list.json?.result?.tools ?? []) as UpstreamTool[];
-      discoveryRejected.delete(tokenKey(token));
+      discoveryRejected.delete(service.url);
       serviceCache.set(service.url, {
         tools,
         sessionId,
