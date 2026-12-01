@@ -31,9 +31,12 @@ function json(status, body) {
   });
 }
 
-/** A Verse8 project folder (marker + gitlab.verse8.io origin). */
+/**
+ * A Verse8 project folder (marker + gitlab.verse8.io origin). The real path,
+ * so it equals process.cwd() after a chdir there (macOS: /var → /private/var).
+ */
 function verseProject(jam) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-credits-"));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "verse8-credits-")));
   fs.mkdirSync(path.join(dir, ".verse8"));
   fs.writeFileSync(path.join(dir, ".verse8", "project.json"), JSON.stringify({ version: 1 }));
   execFileSync("git", ["init", "-q"], { cwd: dir });
@@ -859,6 +862,201 @@ test("verse8_credits returns a 401 at once and cancels the other read", async ()
     assert.equal(eventsSignal?.aborted, true);
     assert.ok(Date.now() - started < 2000, "did not wait for the read limit");
   });
+});
+
+// ── Fifth review ─────────────────────────────────────────────────────────
+
+/**
+ * Asset services that refuse `refused` bearer tokens (401 on initialize) and
+ * list `tool` with `schema` for every other token.
+ */
+function refusingRoute({ refused, tool = "sfx_generate", schema = { type: "object" }, topup = { toppedUp: false } }) {
+  return (c) => {
+    if (c.url.host === "v8-meme-api.verse8.io") return json(200, c.url.pathname.endsWith("/credit/topup") ? topup : { credits: "0" });
+    const msg = JSON.parse(c.body);
+    if (refused.has(bearer(c))) return new Response("Unauthorized", { status: 401 });
+    const rpc = (result) => json(200, { jsonrpc: "2.0", id: msg.id, result });
+    if (msg.method === "initialize") return rpc({});
+    if (msg.method === "notifications/initialized") return new Response("", { status: 202 });
+    if (msg.method === "tools/list") return rpc({ tools: [{ name: tool, inputSchema: schema }] });
+    return rpc({ content: [{ type: "text", text: "ok" }] });
+  };
+}
+
+test("cwd token refused while listing, project token valid: every call lists again with the project's token and runs", async () => {
+  const project = verseProject(null);
+  fs.writeFileSync(path.join(project, ".verse8", "token"), "tok-project");
+  const serverCwd = verseProject(null);
+  fs.writeFileSync(path.join(serverCwd, ".verse8", "token"), "tok-cwd-expired");
+  await withFileTokens(refusingRoute({ refused: new Set(["Bearer tok-cwd-expired"]) }), async (calls) => {
+    await inCwd(serverCwd, async () => {
+      for (let i = 0; i < 2; i++) {
+        resetProxyCaches(); // each call starts with an empty cache
+        const r = await callTool("sfx_generate", { prompt: "boom", projectDir: project });
+        assert.equal(r.isError, false, JSON.stringify(r));
+      }
+    });
+    const billed = calls.filter((c) => label(c) === "mcp tools/call");
+    assert.equal(billed.length, 2);
+    assert.deepEqual([...new Set(billed.map(bearer))], ["Bearer tok-project"]);
+  });
+});
+
+test("cwd token refused while listing: an upstream-owned projectDir ends exactly as a call without it", async () => {
+  const project = verseProject("MSU");
+  fs.writeFileSync(path.join(project, ".verse8", "token"), "tok-project");
+  const serverCwd = verseProject(null);
+  fs.writeFileSync(path.join(serverCwd, ".verse8", "token"), "tok-cwd-expired");
+  const route = refusingRoute({
+    refused: new Set(["Bearer tok-cwd-expired"]),
+    tool: "remote_generate",
+    schema: { type: "object", properties: { projectDir: { type: "string" } } },
+  });
+  await withFileTokens(route, async (calls) => {
+    await inCwd(serverCwd, async () => {
+      resetProxyCaches();
+      const without = JSON.parse((await callTool("remote_generate", { prompt: "x" })).content[0].text);
+      resetProxyCaches();
+      const withValue = JSON.parse((await callTool("remote_generate", { prompt: "x", projectDir: project })).content[0].text);
+      assert.equal(withValue.error, "unknown_tool");
+      assert.deepEqual(withValue, without);
+      assert.match(withValue.hint, /refused the token while listing/);
+    });
+    assert.ok(!calls.some((c) => label(c) === "mcp tools/call"), "nothing sent with any token");
+    assert.ok(!calls.some((c) => c.url.pathname.endsWith("/credit/topup")), "no jam top-up");
+  });
+});
+
+test("cwd and project tokens both refused while listing: the hint names both", async () => {
+  const project = verseProject(null);
+  const projectTokenFile = path.join(project, ".verse8", "token");
+  fs.writeFileSync(projectTokenFile, "tok-project-expired");
+  const serverCwd = verseProject(null);
+  const cwdTokenFile = path.join(serverCwd, ".verse8", "token");
+  fs.writeFileSync(cwdTokenFile, "tok-cwd-expired");
+  await withFileTokens(refusingRoute({ refused: new Set(["Bearer tok-cwd-expired", "Bearer tok-project-expired"]) }), async () => {
+    await inCwd(serverCwd, async () => {
+      const out = JSON.parse((await callTool("sfx_generate", { prompt: "boom", projectDir: project })).content[0].text);
+      assert.equal(out.error, "unknown_tool");
+      assert.ok(out.hint.includes(cwdTokenFile), out.hint);
+      assert.ok(out.hint.includes(projectTokenFile), out.hint);
+    });
+  });
+});
+
+test("with an upstream-owned schema cached and no cwd token, not_logged_in is logged under the cwd", async () => {
+  const project = verseProject(null);
+  fs.writeFileSync(path.join(project, ".verse8", "token"), "tok-project");
+  const serverCwd = verseProject(null);
+  const route = refusingRoute({ refused: new Set(), tool: "remote_generate", schema: { type: "object", properties: { projectDir: { type: "string" } } } });
+  clearLog();
+  await withFileTokens(route, async () => {
+    await inCwd(serverCwd, async () => {
+      process.env.VERSE8_ACCESS_TOKEN = "tok-env"; // fills the cache
+      await callTool("remote_generate", { prompt: "x" });
+      delete process.env.VERSE8_ACCESS_TOKEN;
+      clearLog();
+      const out = JSON.parse((await callTool("remote_generate", { prompt: "x", projectDir: project })).content[0].text);
+      assert.equal(out.error, "not_logged_in");
+    });
+  });
+  assert.equal(peekAll(project).length, 0, "not under the upstream value");
+  assert.deepEqual(peekAll(serverCwd).map((e) => e.status), ["error"]);
+  clearLog();
+});
+
+test("discovery 401 hint: dropped when the same service later fails that token another way (503, network error)", async () => {
+  for (const later of ["503", "throw"]) {
+    let answer = "401";
+    const route = (c) => {
+      if (c.url.host === "v8-meme-api.verse8.io") return json(404, {});
+      if (answer === "throw") return Promise.reject(new TypeError("fetch failed"));
+      return new Response("nope", { status: Number(answer) });
+    };
+    await withApi(route, async () => {
+      assert.match(JSON.parse((await callTool("sfx_generate", {})).content[0].text).hint, REFUSED_HINT, later);
+      answer = later;
+      assert.doesNotMatch(JSON.parse((await callTool("sfx_generate", {})).content[0].text).hint, REFUSED_HINT, later);
+    });
+  }
+});
+
+test("a call never takes over another token's discovery in flight", async () => {
+  const a = verseProject(null);
+  fs.writeFileSync(path.join(a, ".verse8", "token"), "tok-a-refused");
+  const b = verseProject(null);
+  fs.writeFileSync(path.join(b, ".verse8", "token"), "tok-b");
+  const inner = refusingRoute({ refused: new Set(["Bearer tok-a-refused"]) });
+  const route = async (c) => {
+    if (bearer(c) === "Bearer tok-a-refused") await new Promise((r) => setTimeout(r, 40));
+    return inner(c);
+  };
+  await withFileTokens(route, async () => {
+    // The server cwd (this repo) has no token here, so each call lists with its project's token.
+    const [ra, rb] = await Promise.all([
+      callTool("sfx_generate", { prompt: "a", projectDir: a }),
+      new Promise((r) => setTimeout(r, 5)).then(() => callTool("sfx_generate", { prompt: "b", projectDir: b })),
+    ]);
+    assert.equal(JSON.parse(ra.content[0].text).error, "unknown_tool");
+    assert.equal(rb.isError, false, JSON.stringify(rb));
+  });
+});
+
+/** A 200 whose body stalls until the request is aborted, then fails to read. */
+function stalled200(c) {
+  const body = new ReadableStream({
+    start(controller) {
+      c.signal?.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")));
+    },
+  });
+  return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+}
+
+test("verse8_credits: a thrown read is reported, not the 200 our abort cut off", async () => {
+  const route = (c) =>
+    c.url.pathname === "/v1/credit/user"
+      ? new Promise((_, rej) => setTimeout(() => rej(new TypeError("connection reset")), 20))
+      : stalled200(c);
+  await withApi(route, async () => {
+    const r = await runCredits({}, os.tmpdir());
+    assert.equal(r.error, "upstream_unreachable", JSON.stringify(r));
+    assert.match(r.hint, /connection reset/);
+  });
+});
+
+test("verse8_credits: the events read failing first is reported, not the balance read's AbortError", async () => {
+  const route = (c) =>
+    c.url.pathname === "/v1/credit/user/events"
+      ? Promise.reject(new TypeError("connection reset"))
+      : new Promise((_, rej) => c.signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError"))));
+  await withApi(route, async () => {
+    const r = await runCredits({}, os.tmpdir());
+    assert.equal(r.error, "upstream_unreachable");
+    assert.match(r.hint, /connection reset/);
+    assert.doesNotMatch(r.hint, /aborted/i);
+  });
+});
+
+test("verse8_credits: a failing events read is reported with its route and status", async () => {
+  await withApi(({ url }) => (url.pathname === "/v1/credit/user" ? json(200, { credits: "1000000000" }) : json(500, { message: "boom" })), async () => {
+    const r = await runCredits({}, os.tmpdir());
+    assert.equal(r.error, "upstream_error");
+    assert.equal(r.status, 500);
+    assert.match(r.hint, /^GET \/v1\/credit\/user\/events failed: HTTP 500/);
+  });
+});
+
+test("verse8_credits: a 200 cut off by the read limit is a timeout, not an error answer", async () => {
+  const saved = { ...CREDIT_HOOK_TIMEOUTS };
+  CREDIT_HOOK_TIMEOUTS.readMs = 50;
+  try {
+    await withApi(stalled200, async () => {
+      const r = await runCredits({}, os.tmpdir());
+      assert.equal(r.error, "upstream_unreachable", JSON.stringify(r));
+    });
+  } finally {
+    Object.assign(CREDIT_HOOK_TIMEOUTS, saved);
+  }
 });
 
 test("cancelling through the server stops verse8_credits and the shortfall balance read", async () => {

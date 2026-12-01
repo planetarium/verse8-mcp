@@ -614,7 +614,15 @@ export function createServer(): Server {
       //    listing token is the call's token;
       //  - not cached: the tools are listed with the cwd token, and with the
       //    projectDir's token only when the cwd has none (the listing carries
-      //    no account data; the call still gets its own token below).
+      //    no account data; the call still gets its own token below);
+      //  - not cached and the cwd token refused (401) while listing: the
+      //    tools are listed once more with the projectDir's token. That second
+      //    listing only reveals the schema (the same for every account). If it
+      //    shows the value is the upstream's, its result is not used and the
+      //    call ends exactly as it would have without it — so an upstream value
+      //    still decides no token and no outcome.
+      // The call log uses the cwd until the value is known to be local.
+      proxiedLogProjectDir = cwd;
       const argsRecord = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
       const rawProjectDir =
         typeof argsRecord.projectDir === "string" && isSafeAbsPath(argsRecord.projectDir) ? argsRecord.projectDir : undefined;
@@ -646,15 +654,33 @@ export function createServer(): Server {
       if (!listAuth.token) return notLoggedIn(listAuth);
 
       const imageTools = await discoverImageTools(listAuth.token);
-      const match = imageTools.find((t) => t.name === name);
+      let match = imageTools.find((t) => t.name === name);
+      let rejected = "";
       if (!match) {
         // The name may be missing only because the asset services refused
-        // the token while listing their tools: then say which token.
+        // the token while listing their tools: then say which token. Read
+        // now — a second listing that fills the cache drops the refusal.
         const { token: listToken, ...listWhere } = listAuth;
-        const rejected =
-          listToken && discoveryRejectedToken(listToken)
-            ? ` The asset services refused the token while listing their tools (HTTP 401). ${rejectedTokenHint(listWhere)}`
-            : "";
+        const listRefused = !!listToken && discoveryRejectedToken(listToken);
+        rejected = listRefused
+          ? ` The asset services refused the token while listing their tools (HTTP 401). ${rejectedTokenHint(listWhere)}`
+          : "";
+        if (listRefused && !cached && rawProjectDir !== undefined && listAuth === cwdAuth) {
+          const local = projectToken(rawProjectDir);
+          if (local.token && local.token !== listToken) {
+            const retryMatch = (await discoverImageTools(local.token)).find((t) => t.name === name);
+            if (retryMatch && !upstreamDefinesProjectDir(retryMatch.inputSchema)) {
+              match = retryMatch; // the value is ours: its token lists and runs the call
+            } else if (!retryMatch && discoveryRejectedToken(local.token)) {
+              const { token: _localToken, ...localWhere } = local;
+              rejected += ` The projectDir's token was refused too. ${rejectedTokenHint(localWhere)}`;
+            }
+            // retryMatch owning projectDir: the value is the upstream's, so
+            // the result stays what the cwd listing gave.
+          }
+        }
+      }
+      if (!match) {
         // Tool name is attacker-controllable; redact via safeHint (US-M0-2).
         return {
           content: jsonContent({
@@ -668,7 +694,8 @@ export function createServer(): Server {
       // Jam projects: top up right before credits are spent (the web
       // container does it per prompt). Awaited so the credit is there when
       // the generation runs; it never throws and is silent when refused.
-      // projectDir is local only (jam check, account token, call log) and is not forwarded.
+      // A local projectDir (jam check, account token, call log) is not
+      // forwarded; an upstream-owned one is forwarded and used for nothing local.
       const split = splitProjectDirArg(match.inputSchema, args);
       if (!split.ok) {
         return { content: jsonContent({ error: split.error, hint: split.hint }), isError: true };

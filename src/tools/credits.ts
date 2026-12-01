@@ -93,10 +93,14 @@ async function withTimeout<T>(ms: number, f: (signal: AbortSignal) => Promise<T>
 type ApiFailure = { ok: false; status: number; body: string };
 
 /**
- * Run two credit reads side by side. As soon as one answers with an error,
- * the other is cancelled and that error is returned; otherwise both results.
- * A read that throws (cancel, time limit, network) cancels the other and
- * throws, unless an error answer had already arrived — that answer wins.
+ * Run two credit reads side by side. The first thing that goes wrong decides
+ * the result, and the other read is cancelled at that moment:
+ *  - an error answer (e.g. a 401) is returned as is;
+ *  - a read that throws (network, cancel, time limit) is rethrown.
+ * Whatever the cancelled read does afterwards is ignored — in particular a 2xx
+ * whose body our own abort cut off is not an error answer, and its AbortError
+ * does not replace the real cause. A 2xx cut off by the caller's cancel or
+ * time limit counts as that abort, not as an answer.
  */
 async function firstFailureOrBoth<A extends { ok: true }, B extends { ok: true }>(
   outer: AbortSignal,
@@ -107,26 +111,36 @@ async function firstFailureOrBoth<A extends { ok: true }, B extends { ok: true }
   const onOuterAbort = (): void => inner.abort();
   if (outer.aborted) inner.abort();
   else outer.addEventListener("abort", onOuterAbort, { once: true });
-  let failed: { which: "first" | "second"; failure: ApiFailure } | undefined;
+  type FirstProblem =
+    | { kind: "answer"; which: "first" | "second"; failure: ApiFailure }
+    | { kind: "thrown"; error: unknown };
+  let problem: FirstProblem | undefined;
+  const settle = (p: FirstProblem): void => {
+    if (problem) return; // the first one wins; later outcomes come from our abort
+    problem = p;
+    inner.abort();
+  };
   const watch = <T>(which: "first" | "second", p: Promise<T | ApiFailure>): Promise<T | ApiFailure> =>
     p.then(
       (r) => {
-        if (!(r as { ok: boolean }).ok && !failed) {
-          failed = { which, failure: r as ApiFailure };
-          inner.abort();
+        if (!(r as { ok: boolean }).ok) {
+          const failure = r as ApiFailure;
+          const cutOff = failure.status >= 200 && failure.status < 300 && inner.signal.aborted;
+          if (cutOff) settle({ kind: "thrown", error: outer.reason ?? new DOMException("aborted", "AbortError") });
+          else settle({ kind: "answer", which, failure });
         }
         return r;
       },
       (e) => {
-        // A read that threw (network, cancel, time limit) ends the other one too.
-        inner.abort();
+        settle({ kind: "thrown", error: e });
         throw e;
       },
     );
   try {
     const settled = await Promise.allSettled([watch("first", first(inner.signal)), watch("second", second(inner.signal))]);
-    if (failed) return { ok: false, ...failed };
-    for (const s of settled) if (s.status === "rejected") throw s.reason;
+    const found = problem as FirstProblem | undefined;
+    if (found?.kind === "answer") return { ok: false, which: found.which, failure: found.failure };
+    if (found?.kind === "thrown") throw found.error;
     return { ok: true, results: [(settled[0] as PromiseFulfilledResult<A>).value, (settled[1] as PromiseFulfilledResult<B>).value] };
   } finally {
     outer.removeEventListener("abort", onOuterAbort);

@@ -34,7 +34,10 @@ interface ServiceCacheEntry {
 
 // Per-service cache — keyed by resolved URL so env overrides are honored.
 const serviceCache: Map<string, ServiceCacheEntry> = new Map();
+// Discoveries in flight, per service URL and token: a call never takes over
+// another token's discovery, whose refusal (or success) is that token's.
 const discoveryInFlight: Map<string, Promise<UpstreamTool[]>> = new Map();
+const inFlightKey = (url: string, token: string): string => `${url}\n${tokenKey(token)}`;
 // Tool-name → owning service URL, populated as services discover.
 const toolOwner: Map<string, string> = new Map();
 
@@ -108,10 +111,22 @@ async function postRpc(
 const discoveryRejected = new Map<string, Set<string>>();
 const tokenKey = (token: string): string => createHash("sha256").update(token).digest("hex");
 
-function recordDiscoveryRejection(url: string, token: string): void {
+/**
+ * Keep the outcome of this token's latest listing at `url`: a 401 records a
+ * refusal, any other failure (another status, a network error) drops an
+ * earlier one, since the service's latest answer to this token is no longer
+ * "refused".
+ */
+function noteDiscoveryFailure(url: string, token: string, status: number | null): void {
+  const key = tokenKey(token);
   let keys = discoveryRejected.get(url);
-  if (!keys) discoveryRejected.set(url, (keys = new Set()));
-  keys.add(tokenKey(token));
+  if (status === 401) {
+    if (!keys) discoveryRejected.set(url, (keys = new Set()));
+    keys.add(key);
+    return;
+  }
+  keys?.delete(key);
+  if (keys && keys.size === 0) discoveryRejected.delete(url);
 }
 
 /**
@@ -141,7 +156,8 @@ async function discoverServiceTools(
 ): Promise<UpstreamTool[]> {
   const cached = serviceCache.get(service.url);
   if (cached) return cached.tools;
-  const inFlight = discoveryInFlight.get(service.url);
+  const flightKey = inFlightKey(service.url, token);
+  const inFlight = discoveryInFlight.get(flightKey);
   if (inFlight) return inFlight;
 
   const task = (async (): Promise<UpstreamTool[]> => {
@@ -162,7 +178,7 @@ async function discoverServiceTools(
         null,
       );
       if (init.status < 200 || init.status >= 300) {
-        if (init.status === 401) recordDiscoveryRejection(service.url, token);
+        noteDiscoveryFailure(service.url, token, init.status);
         console.error(
           `[verse8-proxy:${service.key}] initialize failed: HTTP ${init.status}`,
         );
@@ -182,7 +198,7 @@ async function discoverServiceTools(
         sessionId,
       );
       if (list.status < 200 || list.status >= 300) {
-        if (list.status === 401) recordDiscoveryRejection(service.url, token);
+        noteDiscoveryFailure(service.url, token, list.status);
         console.error(
           `[verse8-proxy:${service.key}] tools/list failed: HTTP ${list.status}`,
         );
@@ -204,16 +220,17 @@ async function discoverServiceTools(
       }
       return tools;
     } catch (e) {
+      noteDiscoveryFailure(service.url, token, null);
       console.error(
         `[verse8-proxy:${service.key}] discovery error: ${(e as Error).message}`,
       );
       return [];
     } finally {
-      discoveryInFlight.delete(service.url);
+      discoveryInFlight.delete(flightKey);
     }
   })();
 
-  discoveryInFlight.set(service.url, task);
+  discoveryInFlight.set(flightKey, task);
   return task;
 }
 
@@ -442,7 +459,9 @@ export async function callImageTool(
  */
 function evictServiceCache(url: string): void {
   serviceCache.delete(url);
-  discoveryInFlight.delete(url);
+  for (const key of discoveryInFlight.keys()) {
+    if (key.startsWith(`${url}\n`)) discoveryInFlight.delete(key);
+  }
   for (const [toolName, owner] of toolOwner) {
     if (owner === url) toolOwner.delete(toolName);
   }
