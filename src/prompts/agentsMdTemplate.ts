@@ -137,13 +137,15 @@ verify (new feature, asset swap, UI tweak, gameplay logic, bug fix), run
    If this is a GameServer project (\`server.ts\`, \`server.js\`, or a
    \`server/\` directory present), additionally runs
    \`npx -y @agent8/gameserver-node build\` and
-   \`npx -y @agent8/deploy --preview\` (with the verse and account
-   \`.env\` holds, the ones the client connects with) so the local client has a
+   \`npx -y @agent8/deploy --preview\` (with the verse and account the
+   client connects with: \`.env\`, unless \`.env.local\` / \`.env.development\` /
+   \`.env.development.local\` sets them) so the local client has a
    freshly deployed server to call. If \`.agent8.lock\` disagrees with
-   \`.env\`, \`preflight.verseMismatch\` says which file each value came from —
-   relay that to the user. Each step is blocking; failure aborts before
-   the dev server starts and returns \`preflight_failed\` with the
-   failing step + stderr tail.
+   those files, \`verseMismatch\` says which file each value came from —
+   relay that to the user, and ask before running \`verse8_attach\` (it
+   makes a new verse rather than copying the lock's). Each step is blocking;
+   failure aborts before the dev server starts and returns
+   \`preflight_failed\` with the failing step + stderr tail.
 3. Launches \`bun run dev\` detached on port 5173
 4. Returns the preview URL (\`http://localhost:5173\`) for you to relay
 

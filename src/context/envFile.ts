@@ -239,38 +239,84 @@ export function readEnvVerse(projectDir: string): string | null {
 /** `@agent8/deploy`'s own record of the verse / account, at the project root. */
 export const AGENT8_LOCK_FILE = ".agent8.lock";
 
-/** A `.env` value that may be handed to `@agent8/deploy` as a flag value. */
+/**
+ * A `.env` value that may be handed to `@agent8/deploy` as a flag value:
+ * inert under a Windows shell, and not starting with `-` (the CLI would read
+ * `--verse --prod` as a missing value followed by another flag).
+ */
 export function isSafeCliValue(value: string): boolean {
   return /^[A-Za-z0-9_.-]+$/.test(value) && !value.startsWith("-");
 }
 
+/**
+ * The env files Vite loads for the dev server (mode `development`), highest
+ * priority first. A key set in an earlier file wins over the later ones, so
+ * a `.env.local` verse is the one the game client connects to even when
+ * `.env` names another.
+ */
+export const CLIENT_ENV_FILES = [".env.development.local", ".env.development", ".env.local", ".env"] as const;
+
+export interface EnvValue {
+  /** The value; null when no file sets it or the winning file sets it empty. */
+  value: string | null;
+  /** The file the value came from; null when no file sets the key. */
+  file: string | null;
+}
+
+/**
+ * `key` as resolved from `files` (highest priority first): the first file
+ * that sets the key wins, even with an empty value, as in Vite's loader.
+ */
+export function readEnvValue(projectDir: string, key: string, files: readonly string[] = CLIENT_ENV_FILES): EnvValue {
+  for (const file of files) {
+    const map = parseDotenv(loadRaw(path.join(projectDir, file)));
+    if (map.has(key)) return { value: map.get(key) || null, file };
+  }
+  return { value: null, file: null };
+}
+
+/** The raw `.agent8.lock` body, or null when there is none. */
+export function readAgent8Lock(projectDir: string): string | null {
+  try {
+    return fs.readFileSync(path.join(projectDir, AGENT8_LOCK_FILE), "utf8");
+  } catch {
+    return null;
+  }
+}
+
 export interface VerseSourceDifference {
   key: typeof VERSE_KEY | typeof ACCOUNT_KEY;
-  /** `.env` value; null when the key is absent or empty there. */
+  /** The env-file value; null when the key is absent or empty there. */
   env: string | null;
+  /** The env file `env` came from; null when no file sets the key. */
+  envFile: string | null;
   /** `.agent8.lock` value (always set — an absent lock value is no difference). */
   lock: string;
 }
 
 /**
- * Where `.agent8.lock` names another verse / account than `.env`.
+ * Where `.agent8.lock` names another verse / account than the env files.
  *
- * `.env` is the one place verse8-mcp keeps the verse: attach writes it, the
- * game client reads it (the SDK connects to `<verse>-preview` during
- * development) and verse8_deploy publishes it. `@agent8/deploy` however
- * resolves each value as CLI flag > `.agent8.lock` > `.env`, so a lock left
- * behind by other tooling wins unless the value is passed as a flag. An
- * empty value counts as absent on both sides, as it does in the CLI.
+ * The env files are where verse8-mcp keeps the verse: attach writes `.env`,
+ * the game client reads it through Vite (`files`, default the dev-server
+ * order; the SDK connects to `<verse>-preview` during development) and
+ * verse8_deploy publishes the `.env` value (it passes `[".env"]`).
+ * `@agent8/deploy` however resolves each value as CLI flag > `.agent8.lock`
+ * > `.env`, so a lock left behind by other tooling wins unless the value is
+ * passed as a flag. An empty value counts as absent on both sides, as it
+ * does in the CLI.
  */
-export function verseSourceDifferences(projectDir: string): VerseSourceDifference[] {
-  const lock = parseDotenv(loadRaw(path.join(projectDir, AGENT8_LOCK_FILE)));
-  const env = parseDotenv(loadRaw(path.join(projectDir, ".env")));
+export function verseSourceDifferences(
+  projectDir: string,
+  files: readonly string[] = CLIENT_ENV_FILES,
+): VerseSourceDifference[] {
+  const lock = parseDotenv(readAgent8Lock(projectDir) ?? "");
   const out: VerseSourceDifference[] = [];
   for (const key of [VERSE_KEY, ACCOUNT_KEY] as const) {
     const lockValue = lock.get(key);
     if (!lockValue) continue;
-    const envValue = env.get(key) || null;
-    if (envValue !== lockValue) out.push({ key, env: envValue, lock: lockValue });
+    const env = readEnvValue(projectDir, key, files);
+    if (env.value !== lockValue) out.push({ key, env: env.value, envFile: env.file, lock: lockValue });
   }
   return out;
 }

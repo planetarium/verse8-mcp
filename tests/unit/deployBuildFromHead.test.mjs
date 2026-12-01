@@ -283,6 +283,16 @@ for (const buildFrom of ["head", "workingTree"]) {
   });
 }
 
+test("runDeploy (update, no dryRun): a stale .agent8.lock is reported after the publish, not as a question asked too late", async () => {
+  const { dir } = makeDeployableRepo();
+  fs.writeFileSync(path.join(dir, ".agent8.lock"), "VITE_AGENT8_ACCOUNT=0xold\nVITE_AGENT8_VERSE=0xold-1600000000000\n");
+  const { res } = await deployWithFakes(dir, {});
+  const warning = res.warnings.find((w) => w.includes(".agent8.lock"));
+  assert.ok(warning, JSON.stringify(res.warnings));
+  assert.ok(warning.includes(`This deploy published to the .env verse (${VERSE}); the .agent8.lock values were not used.`), warning);
+  assert.doesNotMatch(warning, /confirm with the user|will publish/);
+});
+
 /**
  * A pre-push hook: while the checkpoint pushes (its commit made, its result
  * not yet returned), another session commits game.js in the same folder.
