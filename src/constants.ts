@@ -1,5 +1,3 @@
-export const CREDIT_RECHARGE_URL = "https://verse8.io/settings";
-
 /**
  * Where a creator asks for VX seller access. Approval is given by a Verse8
  * admin, not through an API: the settings page's "Creator Partners Program"

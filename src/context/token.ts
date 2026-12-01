@@ -329,6 +329,19 @@ export function loadToken(cwd: string = process.cwd()): string | null {
   return resolveToken(cwd).token;
 }
 
+/**
+ * The token for a call that may name a project folder: the folder is
+ * `projectDir` when the call gives one, else the server's cwd, and the
+ * usual order applies (VERSE8_ACCESS_TOKEN, that folder's token file, the
+ * config-folder token). verse8_credits and the proxied asset tools (top-up,
+ * generation, shortfall balance) all pick their token here, so the balance
+ * shown is the account that is charged. Returns the token's source as well,
+ * for a later 401 hint.
+ */
+export function resolveTokenForCall(projectDir: string | undefined, serverCwd: string): TokenResolution {
+  return resolveToken(path.resolve(projectDir ?? serverCwd));
+}
+
 const REFUSAL_TEXT: Record<ProjectTokenRefusal, string> = {
   symlink: "it is (or sits behind) a link, and token files are not read through links",
   not_a_file: "it is not a regular file",

@@ -14,7 +14,14 @@ import { recordToolCall } from "./util/v8CallLog.js";
 import { redactHead, safeErrorHint, safeHint } from "./util/redact.js";
 import { dispatchTool } from "./util/toolDispatch.js";
 import { LOGIN_HINT } from "./util/hints.js";
-import { loadToken } from "./context/token.js";
+import {
+  loadToken,
+  refusedProjectTokenHint,
+  rejectedTokenHint,
+  resolveTokenForCall,
+  type TokenResolution,
+} from "./context/token.js";
+import { isSafeAbsPath } from "./util/safePath.js";
 import { ipAssetsInputSchema, runIpAssets } from "./tools/ipAssets.js";
 import { attachInputSchema, runAttach } from "./tools/attach.js";
 import { bootstrapInputSchema, runBootstrap } from "./tools/bootstrap.js";
@@ -56,10 +63,21 @@ import {
 import { openProjectInputSchema, runOpenProject } from "./tools/openProject.js";
 import { runStatus, statusInputSchema } from "./tools/status.js";
 import {
+  creditShortfallNote,
+  creditsInputSchema,
+  isAssetGenerationTool,
+  runCredits,
+  topupJamCreditBeforeGeneration,
+} from "./tools/credits.js";
+import {
   callImageTool,
   discoverImageTools,
+  cachedProxiedTool,
+  discoveryRejectedToken,
+  probeProxiedTools,
   type UpstreamTool,
 } from "./proxy/forward.js";
+import { splitProjectDirArg, upstreamDefinesProjectDir, withProjectDirParam } from "./proxy/projectDirArg.js";
 import {
   listSkillResources,
   readSkillResource,
@@ -246,15 +264,39 @@ const UPLOAD_THUMBNAIL_TOOL: Tool = {
   inputSchema: zodToJsonSchema(uploadThumbnailInputSchema),
 };
 
+export const CREDITS_TOOL: Tool = {
+  name: "verse8_credits",
+  description:
+    "Read-only: the Verse8 account's credit balance (USD) and recent tool-usage charges — which asset tool ran, how many times, and the amount actually billed — from the same data as the web settings page. Use it when the user asks how many credits are left or what generation cost, or before a large batch of asset generation. Returns {balanceUsd, toolUsage:{total, page, limit, events:[{tool, usageCount, amountUsd, at}]}, settingsUrl}; page through older charges with `page` / `limit`. It cannot buy credits: buying is a browser checkout at `settingsUrl` — give the user that link. In a MapleStory Universe or Nine Chronicles jam project, eligible accounts get jam credits topped up automatically right before each *_generate call.",
+  inputSchema: zodToJsonSchema(creditsInputSchema),
+};
+
+/**
+ * Tools whose result is about the account rather than the project (balance,
+ * charges across every project): the call log keeps only name and status.
+ */
+const ACCOUNT_PRIVATE_TOOLS = new Set(["verse8_credits"]);
+
+/** Lines appended to proxied results that quote the account balance; never logged. */
+const ACCOUNT_NOTES = new WeakSet<object>();
+
+/** Plain text of a proxied tool's failure, for the credit-shortfall check. */
+function proxiedFailureText(content: unknown, fallback: unknown): string {
+  const parts: string[] = [];
+  if (Array.isArray(content)) {
+    for (const c of content) {
+      if (c && typeof (c as { text?: unknown }).text === "string") parts.push((c as { text: string }).text);
+    }
+  }
+  if (parts.length === 0) parts.push(JSON.stringify(fallback ?? null));
+  return parts.join("\n");
+}
+
 function imageToolToMcpTool(t: UpstreamTool): Tool {
   return {
     name: t.name,
     description: t.description || `Verse8 image MCP: ${t.name}`,
-    inputSchema:
-      (t.inputSchema as Tool["inputSchema"]) ?? {
-        type: "object",
-        additionalProperties: true,
-      },
+    inputSchema: withProjectDirParam(t.inputSchema) as Tool["inputSchema"],
   };
 }
 
@@ -347,6 +389,7 @@ export function createServer(): Server {
       tools.push(DEPLOY_STATUS_TOOL);
       tools.push(VERSE_OPS_TOOL);
       tools.push(VXSHOP_TOOL);
+      tools.push(CREDITS_TOOL);
       tools.push(GIT_TOKENS_TOOL);
       const imageTools = await discoverImageTools(token);
       for (const t of imageTools) {
@@ -364,6 +407,8 @@ export function createServer(): Server {
     const cwd = process.cwd();
     // verse8_checkpoint is the consumer of the log; don't record itself.
     const shouldLog = name !== "verse8_checkpoint";
+    /** Set by the proxy branch: the call-log bucket of a proxied call. */
+    let proxiedLogProjectDir: string | undefined;
 
     const result = await (async () => {
     try {
@@ -540,6 +585,13 @@ export function createServer(): Server {
         return { content: jsonContent(result), isError: !result.ok };
       }
 
+      if (name === "verse8_credits") {
+        const parsed = creditsInputSchema.parse(args ?? {});
+        const pd = parsed.projectDir ?? cwd;
+        const result = await dispatchTool(name, () => runCredits(parsed, cwd, extra.signal), { projectDir: pd });
+        return { content: jsonContent(result), isError: !result.ok };
+      }
+
       if (name === "verse8_git_tokens") {
         const parsed = gitTokensInputSchema.parse(args ?? {});
         const pd = parsed.projectDir ?? cwd;
@@ -553,48 +605,167 @@ export function createServer(): Server {
         return { content: jsonContent(result), isError: !result.ok };
       }
 
-      // Image proxy fallthrough — gated on token only.
-      const token = loadToken(cwd);
-      if (!token) {
-        return {
-          content: jsonContent({
-            error: "not_logged_in",
-            hint: LOGIN_HINT,
-          }),
-          isError: true,
-        };
+      // Image proxy fallthrough — gated on token only. The call's token
+      // follows the rule verse8_credits uses (resolveTokenForCall on the
+      // call's local projectDir, else the cwd) and is picked once. Whether a
+      // `projectDir` argument is ours or the upstream tool's own is read from
+      // the tool's schema; an upstream-owned value never picks a token, not
+      // even the one that lists the tools:
+      //  - listing cached: the schema is known before anything is sent, so the
+      //    listing token is the call's token;
+      //  - not cached: the tools are listed with the cwd token, and with the
+      //    projectDir's token only when the cwd has none (the listing carries
+      //    no account data; the call still gets its own token below);
+      //  - not cached and the cwd token refused (401) while listing: the
+      //    tools are listed once more with the projectDir's token as a probe
+      //    (probeProxiedTools), which changes no shared state. Only when the
+      //    probe shows the value is ours is it committed to the cache; if the
+      //    value is the upstream's the probe is dropped: it changes neither
+      //    this call's token and result nor the shared tool cache and
+      //    refusals. (Resolving that folder's token still registers the
+      //    folder for verse8_logout, as any token lookup does.)
+      // Where the call is logged follows one decision, `ownedBy`: the local
+      // projectDir once the schema shows the value is ours, else the cwd.
+      const ownedBy = (s: { projectDir: string | undefined }): void => {
+        proxiedLogProjectDir = s.projectDir ?? cwd;
+      };
+      proxiedLogProjectDir = cwd; // not known yet
+      const argsRecord = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+      const rawProjectDir =
+        typeof argsRecord.projectDir === "string" && isSafeAbsPath(argsRecord.projectDir) ? argsRecord.projectDir : undefined;
+      let cwdAuth: TokenResolution | undefined;
+      const cwdToken = (): TokenResolution => (cwdAuth ??= resolveTokenForCall(undefined, cwd));
+      let pdAuth: TokenResolution | undefined;
+      const projectToken = (pd: string): TokenResolution => (pdAuth ??= resolveTokenForCall(pd, cwd));
+      const notLoggedIn = (where: TokenResolution) => ({
+        content: jsonContent({
+          error: "not_logged_in",
+          hint: where.refusedProjectToken ? `${refusedProjectTokenHint(where.refusedProjectToken)} ${LOGIN_HINT}` : LOGIN_HINT,
+        }),
+        isError: true,
+      });
+      const cached = cachedProxiedTool(name);
+      if (cached) {
+        // Schema known: a local projectDir is checked before anything is sent.
+        const early = splitProjectDirArg(cached.inputSchema, args);
+        if (!early.ok) return { content: jsonContent({ error: early.error, hint: early.hint }), isError: true };
+        ownedBy(early);
       }
+      let listAuth: TokenResolution;
+      if (rawProjectDir === undefined || (cached && upstreamDefinesProjectDir(cached.inputSchema))) {
+        listAuth = cwdToken();
+      } else if (cached) {
+        listAuth = projectToken(rawProjectDir);
+      } else {
+        listAuth = cwdToken().token ? cwdToken() : projectToken(rawProjectDir);
+      }
+      if (!listAuth.token) return notLoggedIn(listAuth);
 
-      const imageTools = await discoverImageTools(token);
-      const match = imageTools.find((t) => t.name === name);
+      const imageTools = await discoverImageTools(listAuth.token);
+      let match = imageTools.find((t) => t.name === name);
+      let rejected = "";
+      if (!match) {
+        // The name may be missing only because the asset services refused
+        // the token while listing their tools: then say which token. Read
+        // now — a second listing that fills the cache drops the refusal.
+        const { token: listToken, ...listWhere } = listAuth;
+        const listRefused = !!listToken && discoveryRejectedToken(listToken);
+        rejected = listRefused
+          ? ` The asset services refused the token while listing their tools (HTTP 401). ${rejectedTokenHint(listWhere)}`
+          : "";
+        if (listRefused && !cached && rawProjectDir !== undefined && listAuth === cwdAuth) {
+          const local = projectToken(rawProjectDir);
+          // Same token as the cwd's (e.g. VERSE8_ACCESS_TOKEN): a second listing could only repeat the refusal.
+          if (local.token && local.token !== listToken) {
+            const probe = await probeProxiedTools(local.token);
+            const retryMatch = probe.tools.find((t) => t.name === name);
+            if (retryMatch && !upstreamDefinesProjectDir(retryMatch.inputSchema)) {
+              probe.commit(); // the value is ours: its listing joins the shared cache
+              match = retryMatch;
+            } else if (!retryMatch && probe.refused) {
+              const { token: _localToken, ...localWhere } = local;
+              rejected += ` The projectDir's token was refused too. ${rejectedTokenHint(localWhere)}`;
+            }
+            // Otherwise the probe is dropped: an upstream-owned value changes
+            // nothing — not this call's result, not the shared cache.
+          }
+        }
+      }
       if (!match) {
         // Tool name is attacker-controllable; redact via safeHint (US-M0-2).
         return {
           content: jsonContent({
             error: "unknown_tool",
-            hint: safeHint(`tool '${name}' is not registered`),
+            hint: safeHint(`tool '${name}' is not registered.`) + rejected,
           }),
           isError: true,
         };
       }
 
+      // Jam projects: top up right before credits are spent (the web
+      // container does it per prompt). Awaited so the credit is there when
+      // the generation runs; it never throws and is silent when refused.
+      // A local projectDir (jam check, account token, call log) is not
+      // forwarded; an upstream-owned one is forwarded and used for nothing local.
+      const split = splitProjectDirArg(match.inputSchema, args);
+      if (!split.ok) {
+        return { content: jsonContent({ error: split.error, hint: split.hint }), isError: true };
+      }
+      ownedBy(split);
+      const auth = split.projectDir === undefined ? cwdToken() : projectToken(split.projectDir);
+      if (!auth.token) return notLoggedIn(auth);
+      const { token: authToken, ...tokenWhere } = auth;
+      const token = authToken as string;
+      const topupLine = isAssetGenerationTool(name)
+        ? await topupJamCreditBeforeGeneration(split.projectDir ?? cwd, token, extra.signal)
+        : null;
+      // Cancelled while the top-up was pending: the paid generation is not sent.
+      if (extra.signal?.aborted) {
+        return {
+          content: jsonContent({ error: "generation_cancelled", hint: "The call was cancelled before the generation was sent; nothing was generated." }),
+          isError: true,
+        };
+      }
+      const withNotes = async (
+        result: { content: any[]; isError?: boolean },
+        failure: { status: number; text: string } | null,
+      ) => {
+        const notes: string[] = [];
+        if (topupLine) notes.push(topupLine);
+        if (failure) {
+          const shortfall = await creditShortfallNote(failure.status, failure.text, token, extra.signal);
+          if (shortfall) notes.push(shortfall);
+        }
+        if (notes.length === 0) return result;
+        const noteItems = notes.map((text) => ({ type: "text", text }));
+        for (const item of noteItems) ACCOUNT_NOTES.add(item);
+        return { ...result, content: [...result.content, ...noteItems] };
+      };
+
       const resp = await dispatchTool(name, () =>
-        callImageTool(name, args ?? {}, token),
+        callImageTool(name, split.forwardArgs, token),
       );
       if (!resp.ok) {
-        return { content: jsonContent(resp), isError: true };
+        const status = Number(/^upstream_http_(\d+)$/.exec(resp.error)?.[1] ?? 0);
+        // A rejected token: say which one (env, project file, login file).
+        const shown = status === 401 ? { ...resp, hint: `${resp.hint ?? "HTTP 401"} — ${rejectedTokenHint(tokenWhere)}` } : resp;
+        return withNotes(
+          { content: jsonContent(shown), isError: true },
+          { status, text: `${resp.error} ${resp.hint ?? ""} ${JSON.stringify(resp.upstream ?? null)}` },
+        );
       }
       const upstream = resp.result as
         | { content?: Array<{ type: string; text?: string; [k: string]: unknown }>; isError?: boolean }
         | null
         | undefined;
       if (upstream && Array.isArray(upstream.content)) {
-        return {
-          content: upstream.content as any,
-          isError: upstream.isError === true,
-        };
+        const isError = upstream.isError === true;
+        return withNotes(
+          { content: upstream.content as any, isError },
+          isError ? { status: 0, text: proxiedFailureText(upstream.content, upstream) } : null,
+        );
       }
-      return { content: jsonContent(resp.result) };
+      return withNotes({ content: jsonContent(resp.result) }, null);
     } catch (e) {
       // Redact thrown errors before they reach the LLM host (US-M0-2).
       return {
@@ -610,8 +781,10 @@ export function createServer(): Server {
     if (shouldLog) {
       try {
         let compactOutput: unknown;
-        if (result && Array.isArray((result as any).content)) {
-          const first = (result as any).content[0];
+        // Account details (balance, charges across all projects) stay out of
+        // the call log, which ends up in pushed checkpoint commit messages.
+        if (result && Array.isArray((result as any).content) && !ACCOUNT_PRIVATE_TOOLS.has(name)) {
+          const first = (result as any).content.find((c: unknown) => !ACCOUNT_NOTES.has(c as object));
           if (first && typeof first.text === "string") {
             const text = first.text;
             // Attempt structured output first; fall back to trimmed text.
@@ -633,17 +806,18 @@ export function createServer(): Server {
         if (typeof outErr === "string" && skipTypes.has(outErr)) {
           return result;
         }
-        // Bucket by args.projectDir (else cwd) to match checkpoint drain key.
+        // Bucket by args.projectDir (else cwd) to match checkpoint drain key;
+        // a proxied call uses its local projectDir (an upstream-owned one is
+        // not ours).
         const argProjectDir =
           args && typeof (args as Record<string, unknown>).projectDir === "string"
             ? ((args as Record<string, unknown>).projectDir as string)
             : undefined;
         recordToolCall({
-          projectDir: argProjectDir ?? cwd,
+          projectDir: proxiedLogProjectDir ?? argProjectDir ?? cwd,
           name,
           status: (result as any)?.isError ? "error" : "completed",
-          input: args,
-          output: compactOutput,
+          ...(ACCOUNT_PRIVATE_TOOLS.has(name) ? {} : { input: args, output: compactOutput }),
           timestampMs: Date.now(),
         });
       } catch {

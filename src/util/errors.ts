@@ -109,6 +109,7 @@ export const ERROR_CODES = [
   "upload_status_unknown",
   // Credits / billing
   "insufficient_credits",
+  "generation_cancelled",
   // Game server / creator operations
   "not_found",
   "logs_unavailable",
