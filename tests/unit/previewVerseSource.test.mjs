@@ -115,7 +115,11 @@ async function reservePort() {
   });
 }
 
-/** A port held open for the test, so runPreview reports `already_running` and spawns nothing. */
+/**
+ * A port held open for the test, so runPreview reports `already_running` and
+ * spawns nothing. Held only as long as one runPreview call: another test
+ * file that picked the same free port would see it in use.
+ */
 async function occupiedPort() {
   const srv = createServer((c) => c.end());
   await new Promise((resolve, reject) => {
@@ -297,31 +301,26 @@ test("runPreview (full preflight): the deploy step gets the .env verse and the r
   assert.equal(result.preflight.verseMismatch?.clientVerse, `${ENV_VERSE}-preview`);
 });
 
+// The next two return before the port check, so they hold no port: other
+// test files reserve a free port and bind it again later, and a port held
+// here in between would read as `already_running` there.
 test("runPreview (full preflight): a failed deploy carries the notice", async () => {
   const dir = project({ lock: STALE_LOCK });
-  const held = await occupiedPort();
-  try {
-    const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir, held.port), { deploy: "process.exit(1);" });
-    assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
-    assert.equal(result.verseMismatch?.deployedWith?.verse.value, ENV_VERSE);
-    assert.match(result.hint, /see verseMismatch/);
-  } finally {
-    await held.close();
-  }
+  const port = await reservePort();
+  const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir, port), { deploy: "process.exit(1);" });
+  assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
+  assert.equal(result.verseMismatch?.deployedWith?.verse.value, ENV_VERSE);
+  assert.match(result.hint, /see verseMismatch/);
 });
 
 test("runPreview (full preflight): a .env verse that could be read as a flag stops before any step", async () => {
   const dir = project({ env: "VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=--prod\n" });
-  const held = await occupiedPort();
-  try {
-    const { result, lines } = await withFakeNpx(dir, () => startOnlyPreview(dir, held.port));
-    assert.equal(result.ok, false, JSON.stringify(result));
-    assert.equal(result.stage, "preflight_failed");
-    assert.match(result.hint, /unexpected characters/);
-    assert.deepEqual(lines, [], "no npx step may run");
-  } finally {
-    await held.close();
-  }
+  const port = await reservePort();
+  const { result, lines } = await withFakeNpx(dir, () => startOnlyPreview(dir, port));
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.stage, "preflight_failed");
+  assert.match(result.hint, /unexpected characters/);
+  assert.deepEqual(lines, [], "no npx step may run");
 });
 
 test("runPreview skipPreflight: the notice says no deploy ran (deployedWith null)", async () => {
