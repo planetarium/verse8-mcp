@@ -7,9 +7,10 @@ import { zodToJsonSchema } from "../util/jsonSchema.js";
  * agents to pass it on every image-proxy call (the server's cwd may be a
  * parent folder, or not a project at all on Claude Desktop / Cursor). It is a
  * local argument: it picks the project for the jam credit top-up, the account
- * token (resolveTokenForCall) and the call log, and is never sent upstream — a
- * local path means nothing to the asset services. A tool whose upstream schema
- * defines its own `projectDir` keeps it untouched.
+ * token (resolveTokenForCall) and the call log, and is not sent upstream — a
+ * local path means nothing to the asset services. The exception: a tool whose
+ * upstream schema defines its own `projectDir` gets the value forwarded
+ * untouched, and nothing local uses it.
  */
 
 const PROJECT_DIR_JSON_SCHEMA = (
