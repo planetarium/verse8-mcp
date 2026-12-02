@@ -3,7 +3,8 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { DuplicateMessageError, invokeA2A } from "../a2a/client.js";
-import { IpAssetError } from "../util/ipAssetHttp.js";
+import { allowedDownloadUrl, configuredDownloadOrigins, IpAssetError } from "../util/ipAssetHttp.js";
+import { DOWNLOAD_BUDGET_MS, downloadToTemp, placeDownloaded, sweepStaleDownloads, type DownloadedFile } from "../util/ipAssetDownload.js";
 import { loadToken } from "../context/token.js";
 import { atomicWriteFileSync } from "../util/atomicWrite.js";
 import { isSafeAbsPath } from "../util/safePath.js";
@@ -64,7 +65,10 @@ async function privateOutputDirectory(projectDir: string, namespace: string): Pr
   return current;
 }
 
-/** Only inline bytes are supported. Provider URLs are never fetched or exposed. */
+/**
+ * Saves the file parts of complete artifacts: inline bytes, and file URLs on
+ * an operator-listed download origin. A file URL is never returned or logged.
+ */
 async function saveResults(results: Record<string, unknown>[], projectDir: string, namespace: string) {
   type ArtifactParts = { parts: unknown[]; complete: boolean; hasBase: boolean };
   const artifacts = new Map<string, ArtifactParts>();
@@ -97,7 +101,8 @@ async function saveResults(results: Record<string, unknown>[], projectDir: strin
         hasBase: result.append !== true || previous?.hasBase === true });
     }
   }
-  const pending: Array<{ artifactId: string; name: string; bytes: Buffer; mimeType?: string }> = [];
+  const pending: Array<{ artifactId: string; name: string; source: Buffer | URL; mimeType?: string }> = [];
+  const origins = configuredDownloadOrigins();
   for (const [artifactId, artifact] of [...artifacts, ...messageParts]) {
     for (const part of artifact.parts) {
       if (!object(part)) throw new IpAssetError("artifact_invalid", true);
@@ -107,37 +112,70 @@ async function saveResults(results: Record<string, unknown>[], projectDir: strin
       }
       if (part.kind !== "file") continue;
       const file = part.file;
-      if (!object(file) || file.uri !== undefined || typeof file.bytes !== "string" ||
-          !isBase64(file.bytes)) throw new IpAssetError("artifact_invalid", true);
+      if (!object(file)) throw new IpAssetError("artifact_invalid", true);
+      let url: URL | undefined;
+      if (file.uri !== undefined) {
+        // With no origin configured, a file URL is rejected as before URL delivery existed.
+        if (file.bytes !== undefined || typeof file.uri !== "string" || origins?.size === 0) throw new IpAssetError("artifact_invalid", true);
+        // INV-18: File URLs are fetched only from operator-listed origins.
+        url = (origins && allowedDownloadUrl(file.uri, origins)) ?? undefined;
+        if (!url) throw new IpAssetError("artifact_download_not_allowed", true);
+      } else if (typeof file.bytes !== "string" || !isBase64(file.bytes)) throw new IpAssetError("artifact_invalid", true);
       if (!artifact.complete) continue;
-      const bytes = Buffer.from(file.bytes, "base64");
+      const source = url ?? Buffer.from(file.bytes as string, "base64");
       const name = typeof file.name === "string" ? path.basename(file.name).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) : "asset.bin";
       if (pending.length >= 128) throw new IpAssetError("artifact_invalid", true);
-      pending.push({ artifactId, name: name || "asset.bin", bytes, ...(typeof file.mimeType === "string" ? { mimeType: file.mimeType } : {}) });
+      pending.push({ artifactId, name: name || "asset.bin", source, ...(typeof file.mimeType === "string" ? { mimeType: file.mimeType } : {}) });
     }
   }
   const files: Array<{ artifactId: string; path: string; name: string; sizeBytes: number; mimeType?: string }> = [];
   if (pending.length) {
     const directory = await privateOutputDirectory(projectDir, namespace);
     const written: string[] = [];
+    // Keyed by URL: a part repeated across history and status messages is fetched once.
+    const downloads = new Map<string, DownloadedFile>();
+    const linked = new Set<DownloadedFile>();
     try {
-      for (const file of pending) {
-        const digest = createHash("sha256").update(file.bytes).digest("hex");
-        const target = path.join(directory, `${digest}-${file.name}`);
-        try {
-          await fs.writeFile(target, file.bytes, { flag: "wx", mode: 0o600 });
-          written.push(target);
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-          const stat = await fs.lstat(target);
-          if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== file.bytes.length) throw new IpAssetError("artifact_invalid", true);
-          const existing = await fs.readFile(target);
-          if (!existing.equals(file.bytes)) throw new IpAssetError("artifact_invalid", true);
+      // Every download finishes in a temp file before any file gets its final
+      // name, so a failed link never removes a file another call may already use.
+      let deadline: AbortSignal | undefined;
+      for (const { source } of pending) {
+        if (!(source instanceof URL) || downloads.has(source.href)) continue;
+        if (!deadline) {
+          deadline = AbortSignal.timeout(DOWNLOAD_BUDGET_MS);
+          await sweepStaleDownloads(directory);
         }
-        files.push({ artifactId: file.artifactId, path: target, name: file.name, sizeBytes: file.bytes.length,
+        downloads.set(source.href, await downloadToTemp(source, directory, deadline));
+      }
+      for (const file of pending) {
+        let target: string;
+        let sizeBytes: number;
+        if (file.source instanceof URL) {
+          const downloaded = downloads.get(file.source.href)!;
+          target = path.join(directory, `${downloaded.digest}-${file.name}`);
+          sizeBytes = downloaded.size;
+          if (await placeDownloaded(downloaded, target, linked.has(downloaded))) { written.push(target); linked.add(downloaded); }
+        } else {
+          const bytes = file.source;
+          const digest = createHash("sha256").update(bytes).digest("hex");
+          target = path.join(directory, `${digest}-${file.name}`);
+          sizeBytes = bytes.length;
+          try {
+            await fs.writeFile(target, bytes, { flag: "wx", mode: 0o600 });
+            written.push(target);
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+            const stat = await fs.lstat(target);
+            if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== bytes.length) throw new IpAssetError("artifact_invalid", true);
+            const existing = await fs.readFile(target);
+            if (!existing.equals(bytes)) throw new IpAssetError("artifact_invalid", true);
+          }
+        }
+        files.push({ artifactId: file.artifactId, path: target, name: file.name, sizeBytes,
           ...(file.mimeType ? { mimeType: file.mimeType } : {}) });
       }
-    } catch (e) { await Promise.all(written.map(target => fs.unlink(target).catch(() => undefined))); throw e; }
+    } catch (e) { await Promise.all(written.map(target => fs.unlink(target).catch(() => undefined))); throw e;
+    } finally { await Promise.all([...downloads.values()].map(file => fs.unlink(file.temp).catch(() => undefined))); }
   }
   return { files, messages, incompleteArtifacts: [...artifacts].filter(([, value]) => !value.complete).map(([id]) => id) };
 }
@@ -182,6 +220,15 @@ export async function runIpAssets(input: Input, cwd = process.cwd()) {
       : "Keep the messageId and pool for operator dispatch lookup. The message may have executed. Do not automatically resend it.";
     if (error === "artifact_write_failed" || error === "artifact_invalid") {
       hint = "Check the artifact data and local output directory before retrieving the task again.";
+    } else if (error === "artifact_download_failed") {
+      // Signed file links are short-lived; a task read issues new ones.
+      hint = taskId
+        ? "A file could not be downloaded from storage; its download link may have expired. Call tasks/get with the returned taskId to obtain a fresh link. Do not resend the message."
+        : "A file could not be downloaded from storage and no task ID was returned to fetch it again. Keep the messageId and pool for operator lookup. Do not automatically resend the message.";
+    } else if (error === "artifact_too_large") {
+      hint = "A file delivered by URL exceeds the 64 MiB per-file limit and was not saved. Retrieving the task again will not help.";
+    } else if (error === "artifact_download_not_allowed") {
+      hint = "A file was delivered as a URL that is not HTTPS on an origin listed in VERSE8_IP_ASSET_DOWNLOAD_ORIGINS, or that setting is malformed. Nothing was fetched. Ask the operator to check the setting; an expired attachment can also appear this way.";
     } else if (e instanceof IpAssetError && !e.dispatched) {
       hint = "Check the token exchange and A2A endpoints, login and pool eligibility.";
     }

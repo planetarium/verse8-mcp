@@ -26,6 +26,38 @@ export function configuredEndpoint(setting: "VERSE8_TOKEN_EXCHANGE_URL" | "VERSE
   }
 }
 
+export const DOWNLOAD_ORIGINS_SETTING = "VERSE8_IP_ASSET_DOWNLOAD_ORIGINS";
+
+/**
+ * INV-18: File URLs are fetched only from operator-listed origins.
+ * Returns the exact HTTPS origins files may be downloaded from: an empty set
+ * when the setting is unset or blank (URL delivery stays off), `null` when
+ * any entry is malformed (nothing is allowed). Storage needs no credential,
+ * so unlike the two endpoints the host is not limited to Verse8 domains.
+ */
+export function configuredDownloadOrigins(): Set<string> | null {
+  const origins = new Set<string>();
+  for (const entry of (process.env[DOWNLOAD_ORIGINS_SETTING] ?? "").split(",")) {
+    const raw = entry.trim();
+    if (!raw) continue;
+    let url: URL;
+    try { url = new URL(raw); } catch { return null; }
+    // An entry is an origin and nothing else; one trailing slash is tolerated.
+    if (url.protocol !== "https:" || url.username || url.password ||
+        (raw.toLowerCase() !== url.origin && raw.toLowerCase() !== `${url.origin}/`)) return null;
+    origins.add(url.origin);
+  }
+  return origins;
+}
+
+/** The parsed URL when it is credential-free HTTPS on a listed origin, else `null`. */
+export function allowedDownloadUrl(raw: string, origins: Set<string>): URL | null {
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  if (url.protocol !== "https:" || url.username || url.password || !origins.has(url.origin)) return null;
+  return url;
+}
+
 export async function readBody(response: Response, limit: number, phase: "a2a" | "token_exchange"): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) throw new IpAssetError(`${phase}_invalid_response`);

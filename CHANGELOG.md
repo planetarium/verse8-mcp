@@ -5,6 +5,21 @@ loosely based on [Keep a Changelog](https://keepachangelog.com/), versioning
 follows [SemVer](https://semver.org/) — pre-1.0 minor bumps may include
 breaking changes when clearly documented.
 
+## [Unreleased]
+
+### Added — IP asset files delivered by URL
+
+`verse8_ip_assets` now also saves files that an A2A pool delivers as a URL
+(A2A v0.3 `file.uri`), downloading them straight from object storage. This is
+off until `VERSE8_IP_ASSET_DOWNLOAD_ORIGINS` lists the allowed HTTPS origins
+(comma-separated, exact origins); without it a file URL is rejected with
+`artifact_invalid` as before. The download sends no credentials, follows no
+redirect, requires a matching `Content-Length`, and is limited to 64 MiB per
+file. The URL is never returned or logged. New error codes:
+`artifact_download_failed` (call `tasks/get` again for a fresh link),
+`artifact_too_large` and `artifact_download_not_allowed`. Inline files work
+as before.
+
 ## [0.10.0] — 2026-11-23
 
 ### Added — open an existing Verse8 game (#32, #51)
