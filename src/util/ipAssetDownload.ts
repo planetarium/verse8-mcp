@@ -93,25 +93,37 @@ async function hashFile(file: string): Promise<string> {
  * Give a finished download its content-addressed name without ever
  * replacing a file. Returns true when this call created `target`, false when
  * an identical file was already there. The temp file stays; the caller
- * removes it.
+ * removes it. Pass `copy` once the temp file has been linked to another name,
+ * so that two saved files never share their content on disk.
  */
-export async function placeDownloaded(file: DownloadedFile, target: string): Promise<boolean> {
-  try {
-    // A hard link appears whole or not at all and fails if the name is taken.
-    await fs.link(file.temp, target);
-    return true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
-      // Hard links are unavailable (the error code varies by platform and
-      // filesystem): exclusive copy, removed again if it fails midway.
-      try {
-        await fs.copyFile(file.temp, target, constants.COPYFILE_EXCL);
-        return true;
-      } catch (copyError) {
-        if ((copyError as NodeJS.ErrnoException).code !== "EEXIST") {
-          await fs.unlink(target).catch(() => undefined);
-          throw copyError;
-        }
+export async function placeDownloaded(file: DownloadedFile, target: string, copy = false): Promise<boolean> {
+  let exists = false;
+  if (!copy) {
+    try {
+      // A hard link appears whole or not at all and fails if the name is taken.
+      await fs.link(file.temp, target);
+      return true;
+    } catch (e) {
+      // Any other code: hard links are unavailable here (the code varies by
+      // platform and filesystem), so fall through to the exclusive copy.
+      exists = (e as NodeJS.ErrnoException).code === "EEXIST";
+    }
+  }
+  if (!exists) {
+    exists = await fs.lstat(target).then(() => true, (e: NodeJS.ErrnoException) => {
+      if (e.code !== "ENOENT") throw e;
+      return false;
+    });
+  }
+  if (!exists) {
+    try {
+      await fs.copyFile(file.temp, target, constants.COPYFILE_EXCL);
+      return true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
+        // The name was free a moment ago, so what is there is this copy's own partial file.
+        await fs.unlink(target).catch(() => undefined);
+        throw e;
       }
     }
   }

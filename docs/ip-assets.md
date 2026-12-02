@@ -117,8 +117,12 @@ Attach also excludes the directory in `.verse8/.gitignore`.
 - All downloads of one call share a 5-minute budget and run one after another.
   A URL that occurs more than once in a result is downloaded once.
 - Every download of a call finishes before any file gets its final name. If
-  one fails, the call fails and leaves no file, partial or complete. Files
-  saved by an earlier or overlapping call stay.
+  one fails, the call fails and leaves no file, partial or complete, and
+  removes none that another call saved.
+- A call that fails while naming its files (an existing file differs, or a
+  local write error) removes the files it created itself, as for inline
+  files. An overlapping call on the same task that was given one of those
+  files in that instant has to read the task again.
 - For streaming methods the downloads start when the stream has ended. A link
   issued early in a long stream can have expired by then; `tasks/get` returns
   a fresh one.

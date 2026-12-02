@@ -134,6 +134,7 @@ async function saveResults(results: Record<string, unknown>[], projectDir: strin
     const written: string[] = [];
     // Keyed by URL: a part repeated across history and status messages is fetched once.
     const downloads = new Map<string, DownloadedFile>();
+    const linked = new Set<DownloadedFile>();
     try {
       // Every download finishes in a temp file before any file gets its final
       // name, so a failed link never removes a file another call may already use.
@@ -153,7 +154,7 @@ async function saveResults(results: Record<string, unknown>[], projectDir: strin
           const downloaded = downloads.get(file.source.href)!;
           target = path.join(directory, `${downloaded.digest}-${file.name}`);
           sizeBytes = downloaded.size;
-          if (await placeDownloaded(downloaded, target)) written.push(target);
+          if (await placeDownloaded(downloaded, target, linked.has(downloaded))) { written.push(target); linked.add(downloaded); }
         } else {
           const bytes = file.source;
           const digest = createHash("sha256").update(bytes).digest("hex");

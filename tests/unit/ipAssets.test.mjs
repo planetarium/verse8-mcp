@@ -1,12 +1,14 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { invokeA2A } from '../../dist/a2a/client.js';
 import { clearExchangeTokenCache } from '../../dist/auth/tokenExchange.js';
 import { runIpAssets } from '../../dist/tools/ipAssets.js';
+import { placeDownloaded } from '../../dist/util/ipAssetDownload.js';
 const originalFetch = globalThis.fetch;
 const exchangeUrl = 'https://vicoop-router.fly.dev/oauth/token';
 const poolBase = 'https://assets.verse8.io/services/pools';
@@ -519,6 +521,9 @@ test('a failed link removes no file that an overlapping call already saved, and 
  const result = await get();
  assert.equal(result.ok, true); assert.equal(calls.length, 1); assert.deepEqual(result.files.map(file => file.name), ['one.bin', 'one.bin', 'copy.bin']);
  assert.equal(result.files[0].path, result.files[1].path); assert.equal(await fs.readFile(result.files[2].path, 'utf8'), 'one');
+ // Two names for one URL are two independent files, as two inline parts with equal bytes are.
+ const [one, copy] = [await fs.stat(result.files[0].path), await fs.stat(result.files[2].path)];
+ assert.notEqual(one.ino, copy.ino); assert.equal(one.nlink, 1); assert.equal(copy.nlink, 1); assert.equal(copy.mode & 0o777, 0o600);
  assert.deepEqual((await savedFiles()).filter(name => name.startsWith('.download-')), []);
 });
 
@@ -590,4 +595,23 @@ test('the file URL reaches neither the MCP result nor the audit log, on success 
   assert.equal(JSON.parse(refused.content[0].text).error, 'artifact_download_not_allowed');
   for (const text of [JSON.stringify([saved, failed, refused]), await fs.readFile(log, 'utf8'), errors.join('\n')]) { assertNoUrl(text); assert.ok(!text.includes('other.example')); }
  } finally { console.error = consoleError; if (before === undefined) delete process.env.VERSE8_AUDIT_LOG_PATH; else process.env.VERSE8_AUDIT_LOG_PATH = before; }
+});
+
+test('placing a download never removes or replaces a file it did not create', async () => {
+ const digest = text => createHash('sha256').update(text).digest('hex');
+ const target = path.join(dir, 'target.bin'); const temp = path.join(dir, '.download-x.tmp');
+ for (const copy of [false, true]) {
+  // The temp file vanished: the identical file already saved stays.
+  await fs.writeFile(target, 'saved');
+  await assert.rejects(placeDownloaded({temp, digest: digest('other'), size: 5}, target, copy), /artifact_invalid/);
+  assert.equal(await fs.readFile(target, 'utf8'), 'saved');
+  assert.equal(await placeDownloaded({temp, digest: digest('saved'), size: 5}, target, copy), false);
+  await fs.rm(target);
+  await assert.rejects(placeDownloaded({temp, digest: digest('saved'), size: 5}, target, copy), {code: 'ENOENT'});
+  await assert.rejects(fs.lstat(target), {code: 'ENOENT'});
+  await fs.writeFile(temp, 'saved');
+  assert.equal(await placeDownloaded({temp, digest: digest('saved'), size: 5}, target, copy), true);
+  assert.equal(await fs.readFile(target, 'utf8'), 'saved'); assert.equal((await fs.stat(target)).nlink, copy ? 1 : 2);
+  await fs.rm(target); await fs.rm(temp);
+ }
 });
