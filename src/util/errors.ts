@@ -31,6 +31,9 @@ export const ERROR_CODES = [
   "a2a_interrupted",
   "artifact_invalid",
   "artifact_write_failed",
+  "artifact_download_failed",
+  "artifact_download_not_allowed",
+  "artifact_too_large",
   // Project lifecycle / new-project
   "rate_limited",
   "startcall_failed",

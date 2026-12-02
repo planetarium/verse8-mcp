@@ -8,6 +8,7 @@
 | `VERSE8_CREATE_URL` | `https://create.verse8.io` | preview 응답 `webEditor.url`의 웹 에디터 base. `verse8_open_project` also accepts editor URLs only on this host (another host → `environment_mismatch`). |
 | `VERSE8_TOKEN_EXCHANGE_URL` | — | Full HTTPS endpoint that receives the Verse8 token for IP asset access. |
 | `VERSE8_A2A_BASE_URL` | — | HTTPS base for IP asset pools. Receives the exchanged bearer token. |
+| `VERSE8_IP_ASSET_DOWNLOAD_ORIGINS` | _(미설정)_ | Comma-separated exact HTTPS origins that IP asset files delivered by URL may be downloaded from. Receives no credential. Unset or empty: file URLs are rejected and only inline files are saved. See [ip-assets.md](./ip-assets.md#download-origins-for-files-delivered-by-url). |
 | `VERSE8_ACCESS_TOKEN` | _(미설정)_ | 설정 시 토큰 파일 대신 사용. It wins over both token files, so `verse8_login_complete` and `verse8_logout` cannot replace or clear it — remove it from the MCP server's env settings and restart the server. |
 | `VERSE8_WEB_URL` | `https://verse8.io` | `verse8_upload_thumbnail` / `verse8_deploy`가 커버 이미지·영상을 올리는 verse8.io 웹 앱 base (`/api/upload`). Credit links (`/settings`) in `insufficient_credits` hints, `verse8_status` `creditRechargeUrl` and `verse8_credits` use the same base. `.verse8.io`·loopback만 허용. |
 | `VERSE8_GAMESERVER_URL` | `https://gs-gateway.verse8.io` | `verse8_gameserver`가 읽는 게임 서버 게이트웨이 base (`/v1/verses/:verse/*`). 토큰이 가므로 https `*.verse8.io`·loopback만 허용. |
@@ -18,7 +19,7 @@
 | `XDG_CONFIG_HOME` | `~/.config` | 토큰 파일 부모 디렉터리 (`verse8/token`, 모드 `0600`). |
 | `XDG_STATE_HOME` | `~/.local/state` | 감사 로그 부모 디렉터리 (`VERSE8_AUDIT_LOG_PATH` 참조). |
 
-Each URL override is checked against its service’s host allowlist. The IP asset endpoints accept HTTPS on `verse8.io`, its subdomains, loopback, or exactly `vicoop-router.fly.dev`. Both must be configured. An invalid or missing value stops the request before token exchange.
+Each URL override is checked against its service’s host allowlist. The IP asset endpoints accept HTTPS on `verse8.io`, its subdomains, loopback, or exactly `vicoop-router.fly.dev`. Both must be configured. An invalid or missing value stops the request before token exchange. `VERSE8_IP_ASSET_DOWNLOAD_ORIGINS` is optional and is not limited to those hosts, since object storage belongs to the A2A server's operator; each entry must be a bare HTTPS origin, and a malformed entry disables the whole list.
 
 ## 토큰 우선순위
 
