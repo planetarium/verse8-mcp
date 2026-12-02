@@ -90,35 +90,33 @@ async function hashFile(file: string): Promise<string> {
 }
 
 /**
- * Move a finished download to its content-addressed name without ever
+ * Give a finished download its content-addressed name without ever
  * replacing a file. Returns true when this call created `target`, false when
- * an identical file was already there. The temp file is always removed.
+ * an identical file was already there. The temp file stays; the caller
+ * removes it.
  */
 export async function placeDownloaded(file: DownloadedFile, target: string): Promise<boolean> {
   try {
-    try {
-      // A hard link appears whole or not at all and fails if the name is taken.
-      await fs.link(file.temp, target);
-      return true;
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") {
-        if (code !== "EPERM" && code !== "ENOTSUP" && code !== "ENOSYS") throw e;
-        // No hard links on this filesystem: exclusive copy, removed again if it fails midway.
-        try {
-          await fs.copyFile(file.temp, target, constants.COPYFILE_EXCL);
-          return true;
-        } catch (copyError) {
-          if ((copyError as NodeJS.ErrnoException).code !== "EEXIST") {
-            await fs.unlink(target).catch(() => undefined);
-            throw copyError;
-          }
+    // A hard link appears whole or not at all and fails if the name is taken.
+    await fs.link(file.temp, target);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
+      // Hard links are unavailable (the error code varies by platform and
+      // filesystem): exclusive copy, removed again if it fails midway.
+      try {
+        await fs.copyFile(file.temp, target, constants.COPYFILE_EXCL);
+        return true;
+      } catch (copyError) {
+        if ((copyError as NodeJS.ErrnoException).code !== "EEXIST") {
+          await fs.unlink(target).catch(() => undefined);
+          throw copyError;
         }
       }
     }
-    const stat = await fs.lstat(target);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== file.size ||
-        await hashFile(target) !== file.digest) throw new IpAssetError("artifact_invalid", true);
-    return false;
-  } finally { await fs.unlink(file.temp).catch(() => undefined); }
+  }
+  const stat = await fs.lstat(target);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== file.size ||
+      await hashFile(target) !== file.digest) throw new IpAssetError("artifact_invalid", true);
+  return false;
 }

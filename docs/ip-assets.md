@@ -33,7 +33,8 @@ VERSE8_IP_ASSET_DOWNLOAD_ORIGINS=https://storage.example,https://storage-2.examp
 ```
 
 - Comma-separated, exact origins (`https://host` or `https://host:port`),
-  written as the URL origin itself, without a default port. HTTPS only, for
+  written as the URL origin itself, without a default port (an
+  internationalised host name in its `xn--` form). HTTPS only, for
   loopback too. An entry with credentials, a path, a query or a fragment
   is malformed, and one malformed entry disables the whole list.
 - The match is on the origin, not on a bucket or path prefix. The check is
@@ -114,8 +115,13 @@ Attach also excludes the directory in `.verse8/.gitignore`.
   on the way, then moved to its content-addressed name without replacing an
   existing file. It is never held in memory whole.
 - All downloads of one call share a 5-minute budget and run one after another.
-- If any file fails, the call fails and no file from that call is kept,
-  partial or complete. Files saved by an earlier call stay.
+  A URL that occurs more than once in a result is downloaded once.
+- Every download of a call finishes before any file gets its final name. If
+  one fails, the call fails and leaves no file, partial or complete. Files
+  saved by an earlier or overlapping call stay.
+- For streaming methods the downloads start when the stream has ended. A link
+  issued early in a long stream can have expired by then; `tasks/get` returns
+  a fresh one.
 - Parts of incomplete streamed artifacts are not downloaded.
 - The URL never leaves the client: results carry the local path, name, size
   and MIME type, and errors carry a fixed code and hint, without the URL, the

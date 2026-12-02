@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { DuplicateMessageError, invokeA2A } from "../a2a/client.js";
 import { allowedDownloadUrl, configuredDownloadOrigins, IpAssetError } from "../util/ipAssetHttp.js";
-import { DOWNLOAD_BUDGET_MS, downloadToTemp, placeDownloaded, sweepStaleDownloads } from "../util/ipAssetDownload.js";
+import { DOWNLOAD_BUDGET_MS, downloadToTemp, placeDownloaded, sweepStaleDownloads, type DownloadedFile } from "../util/ipAssetDownload.js";
 import { loadToken } from "../context/token.js";
 import { atomicWriteFileSync } from "../util/atomicWrite.js";
 import { isSafeAbsPath } from "../util/safePath.js";
@@ -132,17 +132,25 @@ async function saveResults(results: Record<string, unknown>[], projectDir: strin
   if (pending.length) {
     const directory = await privateOutputDirectory(projectDir, namespace);
     const written: string[] = [];
-    let deadline: AbortSignal | undefined;
+    // Keyed by URL: a part repeated across history and status messages is fetched once.
+    const downloads = new Map<string, DownloadedFile>();
     try {
+      // Every download finishes in a temp file before any file gets its final
+      // name, so a failed link never removes a file another call may already use.
+      let deadline: AbortSignal | undefined;
+      for (const { source } of pending) {
+        if (!(source instanceof URL) || downloads.has(source.href)) continue;
+        if (!deadline) {
+          deadline = AbortSignal.timeout(DOWNLOAD_BUDGET_MS);
+          await sweepStaleDownloads(directory);
+        }
+        downloads.set(source.href, await downloadToTemp(source, directory, deadline));
+      }
       for (const file of pending) {
         let target: string;
         let sizeBytes: number;
         if (file.source instanceof URL) {
-          if (!deadline) {
-            deadline = AbortSignal.timeout(DOWNLOAD_BUDGET_MS);
-            await sweepStaleDownloads(directory);
-          }
-          const downloaded = await downloadToTemp(file.source, directory, deadline);
+          const downloaded = downloads.get(file.source.href)!;
           target = path.join(directory, `${downloaded.digest}-${file.name}`);
           sizeBytes = downloaded.size;
           if (await placeDownloaded(downloaded, target)) written.push(target);
@@ -165,7 +173,8 @@ async function saveResults(results: Record<string, unknown>[], projectDir: strin
         files.push({ artifactId: file.artifactId, path: target, name: file.name, sizeBytes,
           ...(file.mimeType ? { mimeType: file.mimeType } : {}) });
       }
-    } catch (e) { await Promise.all(written.map(target => fs.unlink(target).catch(() => undefined))); throw e; }
+    } catch (e) { await Promise.all(written.map(target => fs.unlink(target).catch(() => undefined))); throw e;
+    } finally { await Promise.all([...downloads.values()].map(file => fs.unlink(file.temp).catch(() => undefined))); }
   }
   return { files, messages, incompleteArtifacts: [...artifacts].filter(([, value]) => !value.complete).map(([id]) => id) };
 }

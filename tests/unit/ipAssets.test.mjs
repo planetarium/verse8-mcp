@@ -495,6 +495,33 @@ test('a download that breaks mid-stream leaves no partial file and rolls back ea
  assert.equal((await savedFiles()).length, 3);
 });
 
+test('a failed link removes no file that an overlapping call already saved, and a repeated URL is fetched once', async () => {
+ process.env.VERSE8_IP_ASSET_DOWNLOAD_ORIGINS = storageOrigin;
+ const second = storageOrigin + '/bucket/task/second.bin?X-Amz-Signature=sig-secret';
+ const part = (name, uri) => ({kind: 'file', file: {name, uri}});
+ const both = {...task, artifacts: [{artifactId: 'one', parts: [part('one.bin', fileUrl)]}, {artifactId: 'two', parts: [part('two.bin', second)]}]};
+ // Call A reaches its second (expired) link only after call B has saved both files.
+ let release; const gate = new Promise(resolve => { release = resolve; });
+ let slow = true;
+ mockStorage(both, async url => { if (url !== second) return stored('one'); if (slow) { slow = false; await gate; return new Response('expired', {status: 403}); } return stored('two'); });
+ const a = get();
+ await new Promise(resolve => setTimeout(resolve, 20));
+ const b = await get();
+ release();
+ assert.equal((await a).error, 'artifact_download_failed');
+ assert.equal(b.ok, true); assert.equal(b.files.length, 2);
+ assert.equal(await fs.readFile(b.files[0].path, 'utf8'), 'one'); assert.equal(await fs.readFile(b.files[1].path, 'utf8'), 'two');
+ assert.equal((await savedFiles()).length, 2);
+ // The same URL in an artifact and in the status message is one request and one file per name.
+ const repeated = {...task, artifacts: [{artifactId: 'one', parts: [part('one.bin', fileUrl)]}],
+  status: {state: 'completed', message: {kind: 'message', role: 'agent', parts: [part('one.bin', fileUrl), part('copy.bin', fileUrl)]}}};
+ const calls = mockStorage(repeated, () => stored('one'));
+ const result = await get();
+ assert.equal(result.ok, true); assert.equal(calls.length, 1); assert.deepEqual(result.files.map(file => file.name), ['one.bin', 'one.bin', 'copy.bin']);
+ assert.equal(result.files[0].path, result.files[1].path); assert.equal(await fs.readFile(result.files[2].path, 'utf8'), 'one');
+ assert.deepEqual((await savedFiles()).filter(name => name.startsWith('.download-')), []);
+});
+
 test('the download time budget stops a stalled transfer without leaving a file', async () => {
  process.env.VERSE8_IP_ASSET_DOWNLOAD_ORIGINS = storageOrigin;
  const timeout = AbortSignal.timeout; const budgets = []; const controller = new AbortController();
