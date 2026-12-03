@@ -263,6 +263,21 @@ test("deployedFileProblem: only an absent .deployed or a regular file with one n
   assert.match(guard.deployedFileProblem(dir), /not a regular file/);
 });
 
+// INV-18: .deployed is a regular file before a deploy rewrites it
+linkTest('deployedFileProblem (clean checkout): the hint says to delete the tracked file itself and commit, and to list it in .gitignore', () => {
+  const project_ = project();
+  const checkout = tmp("verse8-deploy-guard-checkout-");
+  fs.symlinkSync(outsideFile(), path.join(checkout, ".deployed"));
+  const hint = guard.deployedFileProblem(checkout, { cleanCheckoutOf: project_ });
+  assert.ok(hint.includes(path.join(project_, ".deployed")), hint);
+  // `git rm .deployed` deletes the link; untracking alone would leave it in
+  // the folder for the next checkpoint to commit again.
+  assert.match(hint, /delete the file itself and commit/);
+  assert.match(hint, /`git rm \.deployed`, not `git rm --cached`/);
+  assert.match(hint, /\.gitignore/);
+  assert.doesNotMatch(hint, /remove it from the repository/);
+});
+
 // INV-3: URL overrides are host-validated
 linkTest("deployInputProblem names both problems at once, so one re-run can fix them", () => {
   const dir = project(BASE_ENV + EVIL_LINE);

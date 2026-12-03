@@ -202,7 +202,9 @@ export function deployedFileProblem(dir: string, shown: CheckedFolder = {}): str
   if (project) {
     return (
       `.deployed in the clean checkout of the deployed commit (buildFrom: "head") ${kind}, ${why} ` +
-      `Tell the user; when git tracks ${file}, remove it from the repository and commit (it is local state); otherwise the install or build step made it. Then re-run.`
+      // The file itself has to go: untracking alone (`git rm --cached`)
+      // leaves it in the folder, and the next checkpoint commits it again.
+      `Tell the user; when git tracks ${file}, delete the file itself and commit that (\`git rm .deployed\`, not \`git rm --cached\`, which leaves it in the folder for the next checkpoint to commit again), and list .deployed in .gitignore if it is not there; otherwise the install or build step made it. Then re-run.`
     );
   }
   return `${file} ${kind}, ${why} Tell the user; delete it (the next deploy creates a regular .deployed), then re-run.`;
