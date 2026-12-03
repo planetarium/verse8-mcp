@@ -137,7 +137,7 @@ export const previewInputSchema = z
       .boolean()
       .default(false)
       .describe(
-        "Deploy only the game server to preview: `@agent8/gameserver-node build` + `@agent8/deploy --preview`. No checkpoint, no install, no dev server start or restart. server.js is always re-uploaded (its hash is dropped from .deployed first). Use after changing only server code while the preview is already running.",
+        "Deploy only the game server to preview: `@agent8/gameserver-node build` + `@agent8/deploy --preview`. No checkpoint, no install, no dev server start or restart. server.js is always re-uploaded (its hash is dropped from .deployed right before the deploy step, after the build). Use after changing only server code while the preview is already running.",
       ),
     skipPreflight: z
       .boolean()

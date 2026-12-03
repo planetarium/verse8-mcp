@@ -81,8 +81,13 @@ test("parseDotenv: a quoted value counts as quoted only when the closing quote e
       'C="live" ',
       'D="live"#note',
       'E="live"  # note',
+      "F=`live` # note",
+      "G=`live`-x",
     ].join("\n"),
   );
+  // Backticks quote like dotenv's other two quote characters.
+  assert.equal(m.get("F"), "live");
+  assert.equal(m.get("G"), "`live`-x");
   assert.equal(m.get("A"), '"live"-staging');
   assert.equal(m.get("B"), "'live'x");
   assert.equal(m.get("C"), "live");

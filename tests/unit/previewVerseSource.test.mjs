@@ -559,8 +559,10 @@ test("runPreview (full preflight): a .deployed that cannot be rewritten ends as 
   assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
   assert.match(result.hint, /Could not update .*\.deployed/);
   assert.equal(result.failedStep.command, preview.PREPARE_DEPLOYED_STEP);
-  assert.equal(result.commit?.envCreatedVerse, envFile.readEnvVerse(dir), JSON.stringify(result));
+  const created = envFile.readEnvVerse(dir);
+  assert.equal(result.commit?.envCreatedVerse, created, JSON.stringify(result));
   assert.equal(result.verseMismatch?.deployedWith, null, "no deploy ran");
+  assert.ok(result.verseMismatch.hint.includes(`verse8_checkpoint created VITE_AGENT8_VERSE=${created}`), result.verseMismatch.hint);
   // Install and build ran; the deploy did not.
   assert.equal(out.lines.some((l) => l.includes("@agent8/deploy")), false, out.lines.join("\n"));
 });
@@ -601,13 +603,26 @@ test("runPreview (full preflight): an .agent8.lock verse that changes during the
 test("runPreview (full preflight): the upload endpoint (VITE_AGENT8_REMOTE_URL in .env) is part of the record", async () => {
   const dir = gitProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\nVITE_AGENT8_REMOTE_URL=https://a.example\n` });
   await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  // The CLI reads the endpoint from .env only: a .env.local value is not it.
+  fs.writeFileSync(path.join(dir, ".env.local"), "VITE_AGENT8_REMOTE_URL=https://local.example\n");
   await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
-  assert.deepEqual(uploads(dir), ["upload", "skip"], "same endpoint: reused");
+  assert.deepEqual(uploads(dir), ["upload", "skip"], "same .env endpoint: reused");
   assert.equal(uploadRecord(dir)["."].remoteUrl, "https://a.example");
   fs.writeFileSync(path.join(dir, ".env"), `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\nVITE_AGENT8_REMOTE_URL=https://b.example\n`);
   const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
   assert.equal(result.preflight.serverUpload, "always");
   assert.deepEqual(uploads(dir), ["upload", "skip", "upload"]);
+});
+
+test("runPreview (full preflight): a record written before the endpoint field existed counts as the default endpoint", async () => {
+  const dir = gitProject();
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  // Rewrite the entry the way the previous version wrote it: no remoteUrl.
+  const gitDir = path.resolve(dir, execFileSync("git", ["rev-parse", "--git-dir"], { cwd: dir, encoding: "utf8" }).trim());
+  fs.writeFileSync(path.join(gitDir, preview.PREVIEW_UPLOAD_RECORD), JSON.stringify({ ".": { verse: ENV_VERSE, serverHash: "v1" } }));
+  const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  assert.equal(result.preflight.serverUpload, "if_changed", JSON.stringify(result.preflight));
+  assert.deepEqual(uploads(dir), ["upload", "skip"]);
 });
 
 test("verse8_preview: blank install / preview commands are refused by the schema", () => {
@@ -673,9 +688,16 @@ test("runPreview serverOnly: .env without a verse → no --verse flag, and the n
   assert.match(result.preflight.verseMismatch.hint, new RegExp(`${LOCK_VERSE}-preview \\(from \\.agent8\\.lock\\)`));
 });
 
-test("runPreview serverOnly: a .env verse that could be read as a flag stops before any step", async () => {
-  for (const verse of ["--prod", "-x", "a b", "x;y"]) {
-    const dir = project({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${verse}\n` });
+test("runPreview serverOnly: an env-file verse or account that could be read as a flag stops before any step", async () => {
+  const cases = [
+    ...["--prod", "-x", "a b", "x;y"].map((verse) => ({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${verse}\n` })),
+    // The account is checked too, in .env and in a higher file.
+    ...["-x", "--prod"].map((account) => ({ env: `VITE_AGENT8_ACCOUNT=${account}\nVITE_AGENT8_VERSE=${ENV_VERSE}\n` })),
+    { env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n`, files: { ".env.local": "VITE_AGENT8_ACCOUNT=-x\n" } },
+  ];
+  for (const c of cases) {
+    const verse = JSON.stringify(c);
+    const dir = project(c);
     fs.writeFileSync(path.join(dir, ".deployed"), JSON.stringify({ "server.js": "h" }));
     const { result, deployLine } = await withFakeNpx(dir, () => serverOnly(dir));
     assert.equal(result.ok, false, verse);
@@ -861,6 +883,35 @@ function checkpointProject({ env, lock }) {
   return dir;
 }
 
+/** The login check answers with this wallet; every other API call fails. */
+const loggedInAs = (wallet) => (u) =>
+  u.pathname === "/v1/auth/verify" ? json(200, { walletAddress: wallet }) : json(500, {});
+
+test("runCheckpoint: a self-heal that only adds the account reports no created verse", async () => {
+  const dir = checkpointProject({ env: `VITE_AGENT8_VERSE=${ENV_VERSE}\n`, lock: `VITE_AGENT8_VERSE=${LOCK_VERSE}\n` });
+  fs.writeFileSync(path.join(dir, "game.js"), "1\n");
+  const input = { projectDir: dir, skipAttachCheck: true, useAutoToolLog: false, message: "[verse8] test" };
+  const { result } = await withFetch(loggedInAs("0xabc"), () => runCheckpoint(input, dir));
+  // The account was added (added-missing), the verse is the one .env had.
+  assert.equal(envFile.readEnvAccount(dir), "0xabc", "the self-heal ran");
+  assert.equal(envFile.readEnvVerse(dir), ENV_VERSE);
+  assert.equal("envCreatedVerse" in result, false, JSON.stringify(result));
+  assert.equal("envCreatedVerseHint" in result, false);
+});
+
+test("runCheckpoint: a self-heal that creates .env from nothing reports the created verse", async () => {
+  const dir = checkpointProject({ env: "", lock: null });
+  fs.rmSync(path.join(dir, ".env"));
+  fs.writeFileSync(path.join(dir, "game.js"), "1\n");
+  const input = { projectDir: dir, skipAttachCheck: true, useAutoToolLog: false, message: "[verse8] test" };
+  const { result } = await withFetch(loggedInAs("0xabc"), () => runCheckpoint(input, dir));
+  const created = envFile.readEnvVerse(dir);
+  assert.match(created ?? "", /^0xabc-\d+$/);
+  assert.equal(result.envCreatedVerse, created, JSON.stringify(result));
+  // No lock, so nothing it failed to copy.
+  assert.equal("envCreatedVerseHint" in result, false);
+});
+
 test("runCheckpoint: when the .env self-heal creates a verse while .agent8.lock has one, the result says so", async () => {
   const dir = checkpointProject({ env: "VITE_AGENT8_ACCOUNT=0xabc\n", lock: `VITE_AGENT8_VERSE=${LOCK_VERSE}\n` });
   fs.writeFileSync(path.join(dir, "game.js"), "1\n");
@@ -993,7 +1044,31 @@ test("runPreview: a preflight that fails after the checkpoint still returns the 
   const out = await fullPreview(dir, { installCommand: "node --no-such-flag-for-this-test" });
   const result = out.result.result;
   assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
-  assert.equal(result.commit?.envCreatedVerse, envFile.readEnvVerse(dir), JSON.stringify(result));
+  const created = envFile.readEnvVerse(dir);
+  assert.equal(result.commit?.envCreatedVerse, created, JSON.stringify(result));
+  assert.ok(result.verseMismatch?.hint.includes(`verse8_checkpoint created VITE_AGENT8_VERSE=${created}`), JSON.stringify(result.verseMismatch));
+});
+
+test("runPreview: an unsafe env value stops the preflight after the checkpoint, and the notice still names the verse it created", async () => {
+  const dir = lockOnlyCheckpointProject();
+  fs.writeFileSync(path.join(dir, ".env.local"), "VITE_AGENT8_ACCOUNT=-x\n");
+  const out = await fullPreview(dir, {});
+  const result = out.result.result;
+  assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
+  assert.match(result.hint, /unexpected characters/);
+  const created = envFile.readEnvVerse(dir);
+  assert.equal(result.commit?.envCreatedVerse, created);
+  assert.ok(result.verseMismatch?.hint.includes(`verse8_checkpoint created VITE_AGENT8_VERSE=${created}`), JSON.stringify(result.verseMismatch));
+  assert.deepEqual(out.lines, [], "no step ran");
+});
+
+test("runPreview skipPreflight: a verse the checkpoint created in this call is named in the notice", port1, async () => {
+  const dir = lockOnlyCheckpointProject();
+  const out = await fullPreview(dir, { skipPreflight: true, previewPort: FREE_LOW_PORT ?? 1, previewCommand: "node -e 0", readinessTimeoutMs: 1000 });
+  const result = out.result.result;
+  const created = envFile.readEnvVerse(dir);
+  assert.ok(result.preflight?.verseMismatch?.hint.includes(`verse8_checkpoint created VITE_AGENT8_VERSE=${created}`), JSON.stringify(result));
+  assert.deepEqual(out.lines, [], "no preflight step ran");
 });
 
 // ── lookup tools ─────────────────────────────────────────────────────────
@@ -1050,6 +1125,56 @@ test("verse8_deploy_status with no .env verse: a gateway that refuses the login 
     assert.equal(st.result.status, status);
     if (status === 401) assert.match(st.result.hint, /VERSE8_ACCESS_TOKEN|login|token/i);
   }
+});
+
+test("verse8_deploy_status with a .env verse but an unusable preview verse: the preview entry says why, and the .env verse's preview is not queried", async () => {
+  const dir = checkpointProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n` });
+  fs.writeFileSync(path.join(dir, ".env.local"), "VITE_AGENT8_VERSE=-x\n");
+  const st = await withFetch((u) => (u.pathname.startsWith("/v1/verses/") ? json(200, { version: "1" }) : json(404, { message: "Verse not found" })), () =>
+    runDeployStatus(deployStatusInputSchema.parse({ projectDir: dir }), dir),
+  );
+  assert.equal(st.result.ok, true, JSON.stringify(st.result));
+  assert.equal(st.result.gameServer.preview.verse, null);
+  assert.match(st.result.gameServer.preview.error, /in \.env\.local contains unexpected characters/);
+  assert.ok(st.asked.every((p) => !p.includes(`${ENV_VERSE}-preview`)), st.asked.join("\n"));
+});
+
+test("verse8_deploy_status with no verse in any file: the .env missing_verse_env answer, unchanged", async () => {
+  const dir = checkpointProject({ env: "VITE_AGENT8_ACCOUNT=0xabc\n" });
+  const st = await withFetch(() => json(200, { version: "1" }), () =>
+    runDeployStatus(deployStatusInputSchema.parse({ projectDir: dir }), dir),
+  );
+  assert.equal(st.result.error, "missing_verse_env", JSON.stringify(st.result));
+  assert.match(st.result.hint, /absent from .*\.env/);
+  assert.deepEqual(st.asked, []);
+});
+
+test("verse8_deploy_status with no .env verse: another gateway error stays a preview entry error, not a failed call", async () => {
+  const dir = checkpointProject({ env: "VITE_AGENT8_ACCOUNT=0xabc\n" });
+  fs.writeFileSync(path.join(dir, ".env.local"), `VITE_AGENT8_VERSE=${LOCAL_VERSE}\n`);
+  const st = await withFetch(() => json(500, { message: "boom" }), () =>
+    runDeployStatus(deployStatusInputSchema.parse({ projectDir: dir }), dir),
+  );
+  assert.equal(st.result.ok, true, JSON.stringify(st.result));
+  assert.equal(st.result.published, null);
+  assert.match(st.result.gameServer.preview.error, /HTTP 500/);
+});
+
+test("an .agent8.lock that sets the verse empty falls back to .env, as the deploy CLI does", async () => {
+  const dir = checkpointProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n`, lock: "VITE_AGENT8_VERSE=\nVITE_AGENT8_ACCOUNT=0xold\n" });
+  fs.writeFileSync(path.join(dir, ".env.local"), "VITE_AGENT8_VERSE=\n");
+  const gw = await withFetch(() => json(200, { version: "1" }), () =>
+    runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "preview" }), dir),
+  );
+  assert.equal(gw.result.verse, `${ENV_VERSE}-preview`, JSON.stringify(gw.result));
+  const st = await withFetch((u) => (u.pathname.startsWith("/v1/verses/") ? json(200, { version: "1" }) : json(404, { message: "Verse not found" })), () =>
+    runDeployStatus(deployStatusInputSchema.parse({ projectDir: dir }), dir),
+  );
+  assert.equal(st.result.gameServer.preview.verse, `${ENV_VERSE}-preview`);
+  // The account differs, so there is a notice; its verse came from .env.
+  const notice = preview.verseMismatchNotice(preview.readVerseSources(dir), preview.readPreviewDeployTarget(dir).target);
+  assert.equal(notice.deployedWith.verse.source, ".env");
+  assert.equal(notice.deployedWith.verse.value, ENV_VERSE);
 });
 
 test("verse8_gameserver preview and verse8_deploy_status: an empty verse in a higher env file → the lookup follows the deploy (no --verse flag, so .agent8.lock, then .env)", async () => {

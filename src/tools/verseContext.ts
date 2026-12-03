@@ -8,7 +8,10 @@ import { LOGIN_HINT } from "../util/hints.js";
 /**
  * Shared inputs + resolution for tools that act on "this project's verse":
  * the verse id comes from `<projectDir>/.env` VITE_AGENT8_VERSE unless the
- * caller names one, and the Verse8 login token from the usual lookup.
+ * caller names one, and the Verse8 login token from the usual lookup. A
+ * preview lookup (`{ preview: true }`) instead takes the verse the preview
+ * deploy uses: the client's env files in Vite's dev order, else
+ * `.agent8.lock`, else `.env`.
  */
 
 /** A verse id as the platform mints it (`<wallet>-<n>`) — one safe path segment. */
