@@ -10,6 +10,7 @@ import {
   VERSE_KEY,
   isSafeCliValue,
   readEnvValue,
+  readPreviewVerse,
   verseSourceDifferences,
   type EnvValue,
   type VerseSourceDifference,
@@ -248,6 +249,8 @@ export type PreviewResult =
       gameserver: boolean;
       /** As on a successful preflight; the mismatch may be why it failed. */
       verseMismatch?: VerseMismatchNotice;
+      /** The checkpoint this call made before the preflight (absent for serverOnly, null for startOnly). */
+      commit?: CheckpointResult | null;
     }
   | {
       ok: false;
@@ -255,6 +258,9 @@ export type PreviewResult =
       error: string;
       hint: string;
       command: string;
+      /** The checkpoint and preflight ran before the spawn; as on success. */
+      commit: CheckpointResult | null;
+      preflight: PreflightSummary;
     }
   | {
       ok: false;
@@ -266,6 +272,9 @@ export type PreviewResult =
       logPath: string;
       logTail: string;
       exitCode: number | null;
+      /** The checkpoint and preflight ran before the spawn; as on success. */
+      commit: CheckpointResult | null;
+      preflight: PreflightSummary;
     };
 
 const DEFAULT_CREATE_URL = "https://create.verse8.io";
@@ -508,6 +517,88 @@ export function forgetDeployedServerHash(cwd: string): boolean {
   return true;
 }
 
+/**
+ * Where the full preview records its last server.js upload: inside the git
+ * dir, so `verse8_checkpoint`'s `git add -A` never commits it (a file under
+ * `.verse8/` would be committed in projects attached before its `.gitignore`
+ * listed it).
+ */
+export const PREVIEW_UPLOAD_RECORD = "verse8-preview-upload.json";
+
+interface PreviewUploadRecord {
+  verse: string;
+  /** `.deployed`'s server.js entry right after that upload. */
+  serverHash: string;
+}
+
+function gitDirOf(cwd: string): string | null {
+  try {
+    const out = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+function readDeployedServerHash(cwd: string): string | null {
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(cwd, ".deployed"), "utf8"));
+    const hash = data && typeof data === "object" ? data["server.js"] : undefined;
+    return typeof hash === "string" && hash ? hash : null;
+  } catch {
+    return null;
+  }
+}
+
+function readUploadRecord(gitDir: string): PreviewUploadRecord | null {
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(gitDir, PREVIEW_UPLOAD_RECORD), "utf8"));
+    return typeof data?.verse === "string" && typeof data?.serverHash === "string" ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Before a full preview deploy: keep `.deployed`'s server.js hash only when
+ * the last preview upload went to this same `verse` and `.deployed` still
+ * holds the hash that upload recorded. The CLI then uploads only if the code
+ * changed, so re-running the preview with the same server code does not make
+ * the game server reload the verse (dropping connections and room state).
+ * Any other case — another verse, a hash a prod deploy rewrote, no record,
+ * no git dir — drops the hash so the upload happens. Returns true when it
+ * dropped one.
+ */
+export function prepareServerUpload(cwd: string, verse: string | null): boolean {
+  const gitDir = gitDirOf(cwd);
+  const record = gitDir ? readUploadRecord(gitDir) : null;
+  const hash = readDeployedServerHash(cwd);
+  if (verse && record && hash && record.verse === verse && record.serverHash === hash) return false;
+  return forgetDeployedServerHash(cwd);
+}
+
+/**
+ * After a preview deploy step: record the verse it went to with the hash the
+ * CLI left in `.deployed`, or clear the record when the step failed or there
+ * is nothing to pair (the next preview then uploads).
+ */
+export function recordServerUpload(cwd: string, verse: string | null, ok: boolean): void {
+  const gitDir = gitDirOf(cwd);
+  if (!gitDir) return;
+  const file = path.join(gitDir, PREVIEW_UPLOAD_RECORD);
+  const hash = ok ? readDeployedServerHash(cwd) : null;
+  try {
+    if (verse && hash) fs.writeFileSync(file, JSON.stringify({ verse, serverHash: hash } satisfies PreviewUploadRecord));
+    else fs.rmSync(file, { force: true });
+  } catch {
+    /* best effort: a missing record only costs one more upload */
+  }
+}
+
 function previewTargetArgs(target: PreviewDeployTarget | undefined): string[] {
   const args: string[] = [];
   if (target?.verse) args.push("--verse", target.verse);
@@ -635,8 +726,13 @@ export function verseMismatchNotice(
   };
 }
 
-function preflightTargetFailure(hint: string, gameserver: boolean): PreviewResult {
+function preflightTargetFailure(
+  hint: string,
+  gameserver: boolean,
+  extra: { commit?: CheckpointResult | null } = {},
+): PreviewResult {
   return {
+    ...extra,
     ok: false,
     stage: "preflight_failed",
     hint,
@@ -788,9 +884,13 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
   }
   const resolved = readPreviewDeployTarget(cwd);
   if (!resolved.ok) return preflightTargetFailure(resolved.hint, true);
+  // serverOnly is the explicit "deploy my server" call: it always uploads.
+  // It still records the upload, so the next full preview knows it is there.
   const forcedServerUpload = forgetDeployedServerHash(cwd);
+  const deployVerse = readPreviewVerse(cwd).value;
   const steps = buildPreflightSteps(input.installCommand, true, { token, skipInstall: true, target: resolved.target });
   const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
+  recordServerUpload(cwd, deployVerse, result.ok);
   if (!result.ok) {
     const { notice: verseMismatch, hintSuffix } = failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep);
     return {
@@ -907,19 +1007,23 @@ export async function runPreview(
         },
         stepsCompleted: [],
         gameserver,
+        commit: checkpoint,
       };
     }
     // Read after the checkpoint: its self-heal may have just written .env.
     const resolved = gameserver ? readPreviewDeployTarget(cwd) : null;
-    if (resolved && !resolved.ok) return preflightTargetFailure(resolved.hint, gameserver);
+    if (resolved && !resolved.ok) return preflightTargetFailure(resolved.hint, gameserver, { commit: checkpoint });
     // `.deployed` keeps one server.js hash for every verse, and the deploy
     // CLI skips the upload when it matches — so after the target verse
-    // changed (an `.env` edit, or this PR's flags replacing the lock's verse)
-    // the new verse would get no server while the result says it was
-    // deployed. Drop the hash so the upload always happens, as serverOnly does.
-    if (gameserver) forgetDeployedServerHash(cwd);
+    // changed (an `.env` edit, or the flags replacing the lock's verse) the
+    // new verse would get no server while the result says it was deployed.
+    // The hash is dropped unless the last preview upload went to this verse
+    // with this hash (then the CLI's own check skips unchanged code).
+    const deployVerse = gameserver ? readPreviewVerse(cwd).value : null;
+    if (gameserver) prepareServerUpload(cwd, deployVerse);
     const steps = buildPreflightSteps(input.installCommand, gameserver, { token, target: resolved?.target });
     const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
+    if (gameserver) recordServerUpload(cwd, deployVerse, result.ok);
     if (!result.ok) {
       const failed = resolved?.ok
         ? failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep, { createdVerse })
@@ -939,6 +1043,7 @@ export async function runPreview(
         stepsCompleted: result.completed,
         gameserver,
         ...(verseMismatch ? { verseMismatch } : {}),
+        commit: checkpoint,
       };
     }
     const verseMismatch = resolved?.ok
@@ -978,6 +1083,8 @@ export async function runPreview(
       error: "empty_command",
       hint: "previewCommand resolved to an empty string",
       command: input.previewCommand,
+      commit: checkpoint,
+      preflight: preflightSummary,
     };
   }
   const logAbs = path.resolve(cwd, input.logPath);
@@ -1024,6 +1131,8 @@ export async function runPreview(
       error: (e as Error).name || "spawn_failed",
       hint: (e as Error).message,
       command: input.previewCommand,
+      commit: checkpoint,
+      preflight: preflightSummary,
     };
   }
 
@@ -1061,6 +1170,8 @@ export async function runPreview(
       logPath: logAbs,
       logTail: tail,
       exitCode,
+      commit: checkpoint,
+      preflight: preflightSummary,
     };
   }
 

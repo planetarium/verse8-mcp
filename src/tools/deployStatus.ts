@@ -1,10 +1,17 @@
 import { execFileSync } from "node:child_process";
+import * as path from "node:path";
 import { z } from "zod";
 import { gatewayGet } from "../api/gameserverGateway.js";
 import { getVerse } from "../api/v8MemeApi.js";
 import { rejectedTokenHint } from "../context/token.js";
 import { redactHead, safeErrorHint } from "../util/redact.js";
-import { projectDirField, resolvePreviewVerse, resolveVerseContext, verseIdField } from "./verseContext.js";
+import {
+  PREVIEW_VERSE_ID_DESCRIPTION,
+  projectDirField,
+  resolvePreviewVerse,
+  resolveVerseContext,
+  verseIdField,
+} from "./verseContext.js";
 
 /**
  * `verse8_deploy_status` — what is live: the published commit (playUrl
@@ -16,7 +23,7 @@ import { projectDirField, resolvePreviewVerse, resolveVerseContext, verseIdField
 export const deployStatusInputSchema = z
   .object({
     projectDir: projectDirField,
-    verseId: verseIdField,
+    verseId: verseIdField.describe(PREVIEW_VERSE_ID_DESCRIPTION),
   })
   .strict();
 
@@ -105,7 +112,8 @@ async function serverState(verse: string, token: string): Promise<Record<string,
 }
 
 export type DeployStatusResult =
-  | { ok: true; verseId: string; published: boolean; [k: string]: unknown }
+  /** `verseId` is null when `.env` has no verse and only the preview was looked up. */
+  | { ok: true; verseId: string | null; published: boolean; [k: string]: unknown }
   | { ok: false; error: string; hint: string; status?: number };
 
 export async function runDeployStatus(
@@ -113,16 +121,36 @@ export async function runDeployStatus(
   serverCwd: string = process.cwd(),
 ): Promise<DeployStatusResult> {
   const ctx = resolveVerseContext(input, serverCwd);
-  if (!ctx.ok) return ctx;
+  // The preview server is where verse8_preview deployed it: the verse the
+  // client reads (a `.env.local` can override `.env`, or be the only file
+  // that sets it), else the one the deploy CLI fell back to.
+  const pv = resolvePreviewVerse(input, path.resolve(input.projectDir ?? serverCwd));
+  if (!ctx.ok) {
+    // No `.env` verse, so nothing is published from here (verse8_deploy
+    // publishes the `.env` verse), but a preview may still be deployed.
+    if (ctx.error !== "missing_verse_env" || !pv.ok) return ctx;
+    const pctx = resolveVerseContext(input, serverCwd, undefined, { preview: true });
+    if (!pctx.ok) return pctx;
+    return {
+      ok: true,
+      verseId: null,
+      published: false,
+      hint: `${ctx.hint} Only the preview server (${pv.verseId}-preview, from ${pv.file}) is looked up; verse8_deploy publishes the .env verse.`,
+      local: relateLocalToPublished(pctx.projectDir, null),
+      gameServer: {
+        prod: { verse: null, error: "no VITE_AGENT8_VERSE in .env" },
+        preview: await serverState(`${pv.verseId}-preview`, pctx.token),
+        serverCodeUploadedAt: null,
+        serverCodeUploadedAtNote: SERVER_UPLOAD_TIME_NOTE,
+      },
+    };
+  }
   let verse;
   try {
     verse = await getVerse(ctx.verseId, ctx.token);
   } catch (e) {
     return { ok: false, error: "upstream_unreachable", hint: safeErrorHint(e) };
   }
-  // The preview server is where verse8_preview deployed it: the verse the
-  // client reads (a `.env.local` can override `.env`).
-  const pv = resolvePreviewVerse(input, ctx);
   const [prodServer, previewServer] = await Promise.all([
     serverState(ctx.verseId, ctx.token),
     pv.ok ? serverState(`${pv.verseId}-preview`, ctx.token) : Promise.resolve({ verse: null, error: pv.hint }),

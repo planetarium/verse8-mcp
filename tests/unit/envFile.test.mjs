@@ -73,6 +73,23 @@ test("parseDotenv: reads `export ` lines and trailing comments as dotenv (Vite, 
   assert.equal(m.has("export A"), false);
 });
 
+test("parseDotenv: a quoted value counts as quoted only when the closing quote ends the value (space or `#` after it); otherwise the whole text is the value, as dotenv reads it", () => {
+  const m = parseDotenv(
+    [
+      'A="live"-staging',
+      "B='live'x # note",
+      'C="live" ',
+      'D="live"#note',
+      'E="live"  # note',
+    ].join("\n"),
+  );
+  assert.equal(m.get("A"), '"live"-staging');
+  assert.equal(m.get("B"), "'live'x");
+  assert.equal(m.get("C"), "live");
+  assert.equal(m.get("D"), "live");
+  assert.equal(m.get("E"), "live");
+});
+
 test("readEnvVerse / readEnvAccount: a trailing comment and `export ` are not part of the value", () => {
   const dir = tmpProject();
   try {
@@ -103,6 +120,60 @@ test("upsertEnvLines: replaces only the matching line", () => {
 test("upsertEnvLines: an `export KEY=` line is replaced in place, keeping the prefix, not duplicated", () => {
   const out = upsertEnvLines("export A=old\nB=keep\n", [["A", "new"]]);
   assert.equal(out, "export A=new\nB=keep\n");
+});
+
+test("upsertEnvLines: with `export KEY=a` then `KEY=b`, the line that is read (the last) is the one replaced", () => {
+  const out = upsertEnvLines("export A=a\nA=b\nB=keep\n", [["A", "new"]]);
+  assert.equal(out, "export A=a\nA=new\nB=keep\n");
+  assert.equal(parseDotenv(out).get("A"), "new");
+});
+
+test("upsertEnvLines: a CRLF file keeps its lines apart — a replaced key does not swallow the line break before it", () => {
+  const raw = "A=old\r\nFOO=1\r\nB=old\r\n";
+  const out = upsertEnvLines(raw, [["A", "x"], ["B", "y"]]);
+  assert.equal(out, "A=x\r\nFOO=1\r\nB=y\r\n");
+  const m = parseDotenv(out);
+  assert.equal(m.get("FOO"), "1");
+  assert.equal(m.get("B"), "y");
+});
+
+test("ensureVerse8EnvFile: an empty verse (`export KEY=` or `KEY= # note`) counts as missing — a verse is minted, never reported as \"\"", () => {
+  for (const line of [`export ${VERSE_KEY}=`, `${VERSE_KEY}= # note`]) {
+    const dir = tmpProject();
+    try {
+      fs.writeFileSync(path.join(dir, ".env"), `${ACCOUNT_KEY}=${WALLET_A}\n${line}\n`);
+      const r = ensureVerse8EnvFile(dir, WALLET_A);
+      assert.equal(r.status, "added-missing", line);
+      assert.match(r.verse, new RegExp(`^${WALLET_A}-\\d+$`), line);
+      assert.equal(readEnvVerse(dir), r.verse, line);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  // An empty account is missing too: the login fills it, not "".
+  const dir = tmpProject();
+  try {
+    fs.writeFileSync(path.join(dir, ".env"), `export ${ACCOUNT_KEY}=\n${VERSE_KEY}=${WALLET_A}-1\n`);
+    const r = ensureVerse8EnvFile(dir, WALLET_A);
+    assert.equal(r.status, "added-missing");
+    assert.equal(r.account, WALLET_A);
+    assert.equal(readEnvAccount(dir), WALLET_A);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ensureVerse8EnvFile overwrite: a CRLF .env stays readable — every key keeps its own line", () => {
+  const dir = tmpProject();
+  try {
+    fs.writeFileSync(path.join(dir, ".env"), `${ACCOUNT_KEY}=${WALLET_A}\r\nFOO=1\r\n${VERSE_KEY}=${WALLET_A}-1\r\n`);
+    const o = ensureVerse8EnvFile(dir, WALLET_B, { overwrite: true });
+    assert.equal(readEnvVerse(dir), o.verse);
+    assert.equal(readEnvAccount(dir), WALLET_B);
+    assert.equal(parseDotenv(readEnv(dir)).get("FOO"), "1");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("ensureVerse8EnvFile: `export ` lines and trailing comments count as set — nothing is minted or rewritten (attach / checkpoint)", () => {

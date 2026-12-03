@@ -25,6 +25,8 @@ import { deployInputSchema, runDeploy } from "../../dist/tools/deploy.js";
 import { runCheckpoint } from "../../dist/tools/checkpoint.js";
 import { gameserverInputSchema, runGameserver } from "../../dist/tools/gameserver.js";
 import { deployStatusInputSchema, runDeployStatus } from "../../dist/tools/deployStatus.js";
+import { verseOpsInputSchema as verseOpsSchema } from "../../dist/tools/verseOps.js";
+import { vxShopInputSchema as vxShopSchema } from "../../dist/tools/vxShop.js";
 import { AGENTS_MD_TEMPLATE } from "../../dist/prompts/agentsMdTemplate.js";
 import * as envFile from "../../dist/context/envFile.js";
 import { unsafeShellTokens } from "../../dist/util/shellArgv.js";
@@ -341,6 +343,74 @@ test("runPreview (full preflight): with a server.js hash in .deployed, a change 
   assert.match(runs[1], new RegExp(`^upload .*--verse ${LOCAL_VERSE}`), runs.join("\n"));
 });
 
+// A fake deploy that behaves like the CLI: it uploads server.js only when
+// `.deployed` does not hold the hash of the current code (`server/code`
+// stands in for the built server.js), then records that hash.
+const CLI_LIKE_DEPLOY = [
+  'const d = fs.existsSync(".deployed") ? JSON.parse(fs.readFileSync(".deployed", "utf8")) : {};',
+  'const h = fs.readFileSync("server/code", "utf8");',
+  'fs.appendFileSync("_hash.log", (d["server.js"] === h ? "skip" : "upload") + " " + process.argv.slice(2).join(" ") + "\\n");',
+  'fs.writeFileSync(".deployed", JSON.stringify({ ...d, "server.js": h }));',
+].join("\n");
+
+/** A gameserver project in a git repo, as attached projects are. */
+function gitProject(opts) {
+  const dir = project(opts);
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  fs.writeFileSync(path.join(dir, "server", "code"), "v1");
+  return dir;
+}
+
+const uploads = (dir) => fs.readFileSync(path.join(dir, "_hash.log"), "utf8").trim().split(/\r?\n/).map((l) => l.split(" ")[0]);
+
+test("runPreview (full preflight): the same verse and the same server code → no second upload (the preview server is not reloaded)", async () => {
+  const dir = gitProject();
+  for (let i = 0; i < 2; i++) {
+    const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+    assert.equal(result.ok, true, JSON.stringify(result));
+  }
+  assert.deepEqual(uploads(dir), ["upload", "skip"]);
+  // Changed server code is uploaded by the CLI's own hash check.
+  fs.writeFileSync(path.join(dir, "server", "code"), "v2");
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  assert.deepEqual(uploads(dir), ["upload", "skip", "upload"]);
+});
+
+test("runPreview (full preflight): the same code to another verse → uploaded; a prod deploy that rewrote .deployed → uploaded", async () => {
+  const dir = gitProject();
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  fs.writeFileSync(path.join(dir, ".env"), `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${LOCAL_VERSE}\n`);
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  assert.deepEqual(uploads(dir), ["upload", "upload"]);
+  const log = fs.readFileSync(path.join(dir, "_hash.log"), "utf8");
+  assert.match(log.trim().split(/\r?\n/)[1], new RegExp(`--verse ${LOCAL_VERSE}`));
+  // `verse8_deploy` (prod always uploads) recorded the hash of newer code the
+  // preview server never got.
+  fs.writeFileSync(path.join(dir, "server", "code"), "v2");
+  fs.writeFileSync(path.join(dir, ".deployed"), JSON.stringify({ "server.js": "v2" }));
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  assert.deepEqual(uploads(dir), ["upload", "upload", "upload"]);
+});
+
+test("runPreview: the record of the last preview upload stays out of the commit (`git add -A` does not pick it up)", async () => {
+  const dir = gitProject();
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  const gitDir = path.resolve(dir, execFileSync("git", ["rev-parse", "--git-dir"], { cwd: dir, encoding: "utf8" }).trim());
+  const record = path.join(gitDir, preview.PREVIEW_UPLOAD_RECORD);
+  assert.deepEqual(JSON.parse(fs.readFileSync(record, "utf8")), { verse: ENV_VERSE, serverHash: "v1" });
+  execFileSync("git", ["add", "-A"], { cwd: dir });
+  const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: dir, encoding: "utf8" });
+  assert.ok(!staged.includes(preview.PREVIEW_UPLOAD_RECORD), staged);
+  assert.ok(staged.includes("server/code"), staged);
+});
+
+test("runPreview (full preflight): outside a git repo there is nowhere to keep the record, so server.js is always uploaded", async () => {
+  const dir = project();
+  fs.writeFileSync(path.join(dir, "server", "code"), "v1");
+  for (let i = 0; i < 2; i++) await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  assert.deepEqual(uploads(dir), ["upload", "upload"]);
+});
+
 test("runPreview (full preflight): a failed deploy carries the notice", async () => {
   const dir = project({ lock: STALE_LOCK });
   const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: "process.exit(1);" });
@@ -549,7 +619,127 @@ test("runCheckpoint: when the .env self-heal creates a verse while .agent8.lock 
   assert.equal("envCreatedVerse" in again.result, false);
 });
 
+/** A checkpoint project with a game server and a lock verse its .env lacks. */
+function lockOnlyCheckpointProject() {
+  const dir = checkpointProject({ env: "VITE_AGENT8_ACCOUNT=0xabc\n", lock: `VITE_AGENT8_VERSE=${LOCK_VERSE}\n` });
+  fs.mkdirSync(path.join(dir, "server"));
+  fs.writeFileSync(path.join(dir, "server", "index.ts"), "export {};\n");
+  return dir;
+}
+
+/** runPreview with its checkpoint, the fake npx and a stubbed API. */
+function fullPreview(dir, extra) {
+  const input = previewInputSchema.parse({
+    projectDir: dir,
+    skipAttachCheck: true,
+    useAutoToolLog: false,
+    message: "[verse8] test",
+    installCommand: "node -e 0",
+    ...extra,
+  });
+  return withFakeNpx(dir, () => withFetch(() => json(500, {}), () => runPreview(input, dir)));
+}
+
+test("runPreview: a verse the checkpoint created in this call reaches the preview's verseMismatch", async () => {
+  const dir = lockOnlyCheckpointProject();
+  const held = await occupiedPort();
+  let out;
+  try {
+    out = await fullPreview(dir, { previewPort: held.port });
+  } finally {
+    await held.close();
+  }
+  const result = out.result.result;
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const created = envFile.readEnvVerse(dir);
+  assert.equal(result.commit.envCreatedVerse, created);
+  assert.match(out.deployLine, new RegExp(`--verse ${created}`));
+  const notice = result.preflight.verseMismatch;
+  assert.ok(notice, JSON.stringify(result.preflight));
+  assert.ok(notice.hint.includes(`verse8_checkpoint created VITE_AGENT8_VERSE=${created} in .env during this call`), notice.hint);
+  assert.ok(notice.hint.includes(`.agent8.lock names ${LOCK_VERSE}`), notice.hint);
+});
+
+test("runPreview: a dev server that does not come up still returns the checkpoint (envCreatedVerse) and the preflight (verseMismatch)", async () => {
+  const dir = lockOnlyCheckpointProject();
+  const held = await occupiedPort();
+  const port = held.port;
+  await held.close();
+  const out = await fullPreview(dir, { previewPort: port, previewCommand: "node -e 0", readinessTimeoutMs: 5000 });
+  const result = out.result.result;
+  assert.equal(result.stage, "dev_server_not_ready", JSON.stringify(result));
+  assert.equal(result.commit?.envCreatedVerse, envFile.readEnvVerse(dir), JSON.stringify(result));
+  assert.ok(result.preflight?.verseMismatch?.hint.includes("verse8_checkpoint created"), JSON.stringify(result.preflight));
+});
+
+test("runPreview: a preflight that fails after the checkpoint still returns the checkpoint (envCreatedVerse)", async () => {
+  const dir = lockOnlyCheckpointProject();
+  // An unknown node flag exits non-zero, and passes the Windows shell check.
+  const out = await fullPreview(dir, { installCommand: "node --no-such-flag-for-this-test" });
+  const result = out.result.result;
+  assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
+  assert.equal(result.commit?.envCreatedVerse, envFile.readEnvVerse(dir), JSON.stringify(result));
+});
+
 // ── lookup tools ─────────────────────────────────────────────────────────
+
+test("verse8_gameserver preview and verse8_deploy_status find a verse set only in .env.local", async () => {
+  const dir = checkpointProject({ env: "VITE_AGENT8_ACCOUNT=0xabc\n" });
+  fs.writeFileSync(path.join(dir, ".env.local"), `VITE_AGENT8_VERSE=${LOCAL_VERSE}\n`);
+  const gw = await withFetch(() => json(200, { version: "1" }), () =>
+    runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "preview" }), dir),
+  );
+  assert.equal(gw.result.ok, true, JSON.stringify(gw.result));
+  assert.equal(gw.result.verse, `${LOCAL_VERSE}-preview`);
+  // prod has no verse to look at: still missing_verse_env.
+  const prod = await withFetch(() => json(200, { version: "1" }), () =>
+    runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "prod" }), dir),
+  );
+  assert.equal(prod.result.error, "missing_verse_env");
+  const st = await withFetch(() => json(200, { version: "1" }), () =>
+    runDeployStatus(deployStatusInputSchema.parse({ projectDir: dir }), dir),
+  );
+  assert.equal(st.result.ok, true, JSON.stringify(st.result));
+  assert.equal(st.result.published, false);
+  assert.equal(st.result.verseId, null);
+  assert.equal(st.result.gameServer.preview.verse, `${LOCAL_VERSE}-preview`);
+  assert.equal(st.result.gameServer.prod.verse, null);
+  assert.ok(st.asked.every((p) => !p.startsWith("/v1/verse/")), st.asked.join("\n"));
+});
+
+test("verse8_gameserver preview and verse8_deploy_status: an empty verse in a higher env file → the lookup follows the deploy (no --verse flag, so .agent8.lock, then .env)", async () => {
+  const dir = checkpointProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n`, lock: STALE_LOCK });
+  fs.writeFileSync(path.join(dir, ".env.local"), "VITE_AGENT8_VERSE=\n");
+  // The deploy gets no --verse, so the CLI takes the lock's verse.
+  const target = preview.readPreviewDeployTarget(dir);
+  assert.equal(target.target.verse, null);
+  const gw = await withFetch(() => json(200, { version: "1" }), () =>
+    runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "preview" }), dir),
+  );
+  assert.equal(gw.result.verse, `${LOCK_VERSE}-preview`, JSON.stringify(gw.result));
+  const st = await withFetch((u) => (u.pathname.startsWith("/v1/verses/") ? json(200, { version: "1" }) : json(404, { message: "Verse not found" })), () =>
+    runDeployStatus(deployStatusInputSchema.parse({ projectDir: dir }), dir),
+  );
+  assert.equal(st.result.gameServer.preview.verse, `${LOCK_VERSE}-preview`);
+  assert.equal(st.result.gameServer.prod.verse, ENV_VERSE);
+  // Without a lock the CLI falls back to .env.
+  fs.rmSync(path.join(dir, ".agent8.lock"));
+  const gw2 = await withFetch(() => json(200, { version: "1" }), () =>
+    runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "preview" }), dir),
+  );
+  assert.equal(gw2.result.verse, `${ENV_VERSE}-preview`);
+});
+
+test("verseId description: the preview wording is on the two lookup tools only", () => {
+  const preview = /verse the client reads/;
+  for (const schema of [gameserverInputSchema, deployStatusInputSchema]) {
+    assert.match(schema.shape.verseId.description, preview);
+  }
+  for (const schema of [verseOpsSchema, vxShopSchema]) {
+    assert.ok(schema.shape.verseId.description, "has a description");
+    assert.doesNotMatch(schema.shape.verseId.description, preview);
+  }
+});
 
 test("verse8_gameserver preview and verse8_deploy_status read the preview verse the way the preview deploy does (.env.local wins)", async () => {
   const dir = checkpointProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n` });

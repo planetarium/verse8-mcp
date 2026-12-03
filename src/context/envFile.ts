@@ -54,10 +54,11 @@ export interface EnsureVerse8EnvOptions {
  * Parse a .env-style string into a key→value map, reading single-line
  * entries the way dotenv does (Vite and `@agent8/deploy` both parse with
  * it): blank / `#` lines are skipped, an `export ` prefix is dropped, a
- * quoted value ends at its closing quote (anything after it, such as a
- * comment, is ignored) and an unquoted value ends at the first `#`. Only the
- * LAST assignment for a given key is kept (matches how Vite / dotenv handle
- * duplicates).
+ * quoted value ends at its closing quote when only blanks or a `#` comment
+ * follow it, and any other value ends at the first `#` — so
+ * `"live"-staging` is read whole, quotes included, as dotenv reads it. Only
+ * the LAST assignment for a given key is kept (matches how Vite / dotenv
+ * handle duplicates).
  */
 export function parseDotenv(raw: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -71,7 +72,8 @@ export function parseDotenv(raw: string): Map<string, string> {
     const rest = trimmed.slice(eq + 1).trim();
     const quote = rest[0];
     let value: string;
-    const close = quote === '"' || quote === "'" || quote === "`" ? rest.indexOf(quote, 1) : -1;
+    let close = quote === '"' || quote === "'" || quote === "`" ? rest.indexOf(quote, 1) : -1;
+    if (close > 0 && !/^\s*(#.*)?$/.test(rest.slice(close + 1))) close = -1;
     if (close > 0) {
       value = rest.slice(1, close);
     } else {
@@ -99,10 +101,14 @@ export function upsertEnvLines(
   const endsWithNewline = body.length === 0 || /\n$/.test(body);
   for (const [key, value] of updates) {
     // `export KEY=…` is the same entry to dotenv; replace it in place (keeping
-    // the prefix) rather than appending a second line for the key.
-    const lineRe = new RegExp(`^\\s*(export\\s+)?${escapeRegex(key)}\\s*=.*$`, "m");
-    if (lineRe.test(body)) {
-      body = body.replace(lineRe, (_line, exp: string | undefined) => `${exp ?? ""}${key}=${value}`);
+    // the prefix) rather than appending a second line for the key. Only the
+    // last line for the key is read, so that is the one replaced. `[ \t]`, not
+    // `\s`: in a CRLF file `\s` would match the `\n` after a `\r` (which `^`
+    // treats as a line end) and join the line to the one before.
+    const lineRe = new RegExp(`^[ \\t]*(export[ \\t]+)?${escapeRegex(key)}[ \\t]*=.*$`, "gm");
+    const last = [...body.matchAll(lineRe)].pop();
+    if (last && last.index !== undefined) {
+      body = body.slice(0, last.index) + `${last[1] ?? ""}${key}=${value}` + body.slice(last.index + last[0].length);
     } else {
       if (body.length > 0 && !/\n$/.test(body)) body += "\n";
       body += `${key}=${value}\n`;
@@ -152,8 +158,10 @@ export function ensureVerse8EnvFile(
 
   const raw = loadRaw(envPath);
   const existing = parseDotenv(raw);
-  const existingAccount = existing.get(ACCOUNT_KEY);
-  const existingVerse = existing.get(VERSE_KEY);
+  // An empty value (`KEY=`, `export KEY=`, `KEY= # note`) is no value: the
+  // CLI and the client treat it as unset, so it is filled like a missing key.
+  const existingAccount = existing.get(ACCOUNT_KEY) || undefined;
+  const existingVerse = existing.get(VERSE_KEY) || undefined;
 
   // Explicit override — write both keys from the currently logged-in wallet.
   if (opts.overwrite === true) {
@@ -226,7 +234,7 @@ export function readEnvAccount(projectDir: string): string | null {
   const raw = loadRaw(envPath);
   if (!raw) return null;
   const map = parseDotenv(raw);
-  return map.get(ACCOUNT_KEY) ?? null;
+  return map.get(ACCOUNT_KEY) || null;
 }
 
 /**
@@ -239,7 +247,7 @@ export function readEnvVerse(projectDir: string): string | null {
   const raw = loadRaw(envPath);
   if (!raw) return null;
   const map = parseDotenv(raw);
-  return map.get(VERSE_KEY) ?? null;
+  return map.get(VERSE_KEY) || null;
 }
 
 
@@ -289,6 +297,23 @@ export function readAgent8Lock(projectDir: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The verse verse8_preview deploys the game server to (`<verse>-preview`):
+ * the client's VITE_AGENT8_VERSE (Vite's dev order) when set, since the
+ * preview deploy passes it as `--verse`. Without it the deploy passes no
+ * flag and `@agent8/deploy` resolves `.agent8.lock` > `.env`, so this does
+ * too — also when a higher file sets the key empty, which hides `.env` from
+ * the client but not from the CLI. `file` is where the value came from.
+ */
+export function readPreviewVerse(projectDir: string): EnvValue {
+  const client = readEnvValue(projectDir, VERSE_KEY);
+  if (client.value) return client;
+  const lockVerse = parseDotenv(readAgent8Lock(projectDir) ?? "").get(VERSE_KEY);
+  if (lockVerse) return { value: lockVerse, file: AGENT8_LOCK_FILE };
+  const env = readEnvValue(projectDir, VERSE_KEY, [".env"]);
+  return env.value ? env : { value: null, file: null };
 }
 
 export interface VerseSourceDifference {
