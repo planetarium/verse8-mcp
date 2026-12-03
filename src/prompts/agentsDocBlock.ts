@@ -19,8 +19,9 @@
  *     to use `verse8_preview` / `verse8_checkpoint` / `verse8_deploy`
  *     instead. They lead the section, so within the section a host that
  *     reads only the first 32 KiB (Codex `project_doc_max_bytes`) cuts the
- *     plugin instructions before them. The section as a whole sits after
- *     the doc's own text, so a doc already near 32 KiB pushes it out.
+ *     plugin instructions before them. Attach appends the section after
+ *     the doc's own text (and refreshes it wherever it is later), so a doc
+ *     already near 32 KiB pushes it out.
  *
  * The section also carries the `verse8-mcp` signature `detectAttachment`
  * looks for, so a project whose only agents doc is a template's counts as
@@ -62,6 +63,9 @@ available, these rules win over anything else in this file:
  * unit test.
  */
 export const TEMPLATE_ANCHOR_HEADING = "## If you are not sure this project is attached";
+
+/** The skills catalog's heading (`renderSkillsCatalog`). */
+const CATALOG_HEADING = "## Available Verse8 skills";
 
 /**
  * True when `text` is the full verse8 template (which carries its own
@@ -110,8 +114,10 @@ export function renderManagedBlock(parts: {
  *   attach writes today, so it stayed where it was.
  * - `malformed`: one marker without the other, more than one of either, or
  *   the end before the start — left as is.
- * - `legacy-unrecognized`: an unmarked catalog that does not have the shape
- *   attach wrote — left as is rather than cut.
+ * - `legacy-unrecognized`: a skills list outside any section that attach
+ *   cannot safely replace (an old catalog without the shape attach wrote, or
+ *   a section whose marker lines were deleted) — left as is rather than cut
+ *   or listed twice.
  * - `unclosed-fence`: the doc ends inside a fenced code block, where an
  *   appended section would not be seen as markdown — left as is.
  */
@@ -202,7 +208,7 @@ function findLegacyCatalog(
   eol: string,
 ): { start: number; tableEnd: number | null; end: number } | null {
   if (!isVerse8Template(text)) return null;
-  const heading = `## Available Verse8 skills${eol}`;
+  const heading = `${CATALOG_HEADING}${eol}`;
   let start = 0;
   if (!text.startsWith(heading)) {
     const at = text.indexOf(`${eol}${heading}`);
@@ -294,7 +300,16 @@ export function upsertManagedBlock(
     };
   }
 
-  if (scanLines(existing).endsInFence) return { content: existing, action: "unclosed-fence" };
+  // A skills list outside any section — a section whose marker lines were
+  // deleted, or an old catalog without the template's shape — would be
+  // listed twice if a new section were appended, and the old copy would
+  // never be refreshed. Leave the doc for the user to fix.
+  const scanned = scanLines(existing);
+  if (scanned.lines.some((l) => !l.inFence && l.text.trim() === CATALOG_HEADING)) {
+    return { content: existing, action: "legacy-unrecognized" };
+  }
+
+  if (scanned.endsInFence) return { content: existing, action: "unclosed-fence" };
 
   const block = render(existing);
   return { content: `${existing}${separatorBefore(existing, eol)}${block}`, action: "added" };

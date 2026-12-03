@@ -11,10 +11,12 @@ import { NEW_PROJECT_CONFIRM_STEPS } from "./newProjectSteps.js";
 // replace `{{SKILLS_CATALOG}}` grow with the project's stack (well past
 // 12 KiB on 3D stacks), so the placeholder is the LAST thing in the
 // template (#74): a cut falls on the end of the plugin rules, never on a
-// template section. The sections nearest the end are the ones that matter
-// least often — the VX Shop flow (#66 review; also in the verse8_vxshop
-// tool description) and the preview `verseMismatch` note — so no new rule
-// goes after them, and none goes into the rules before them.
+// template section. The sections just before the placeholder are the ones
+// that matter least often — the VX Shop flow (#66 review; also in the
+// verse8_vxshop tool description) and the preview `verseMismatch` note. A
+// new rare-case note goes with them, just before `{{SKILLS_CATALOG}}`, not
+// into the rules earlier in the template; nothing goes after the
+// placeholder.
 
 export const AGENTS_MD_TEMPLATE = `# Verse8 Project — Agent Instructions
 

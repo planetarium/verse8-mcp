@@ -73,6 +73,21 @@ const write = (root, name, body) => fs.writeFileSync(path.join(root, name), body
 const count = (text, needle) => text.split(needle).length - 1;
 const crlf = (s) => s.replace(/\n/g, "\r\n");
 
+/**
+ * Make a file symlink; false only where Windows refuses it for lack of
+ * privilege (as `tryLinkFile` in attachSymlinkGuard.test.mjs). Any other
+ * error is a real failure.
+ */
+function tryLink(target, link) {
+  try {
+    fs.symlinkSync(target, link, "file");
+    return true;
+  } catch (e) {
+    if (process.platform === "win32" && (e.code === "EPERM" || e.code === "EACCES")) return false;
+    throw e;
+  }
+}
+
 function withProject(files, deps, fn) {
   const root = project(files, deps);
   try {
@@ -149,6 +164,57 @@ test("attach on the basic-3d template: AGENTS.md gets the section, its own text 
     assert.equal(state.checks.agentsDoc, true);
     assert.equal(state.attached, true);
   });
+});
+
+test("attach on every web 3D template (with its own dependencies): section added after the untouched text, CLAUDE.md copied, attached", () => {
+  for (const t of TEMPLATES) {
+    const deps = templateDeps(t);
+    withProject({ "AGENTS.md": templateDoc(t) }, deps, (root) => {
+      const r = applyAttachmentArtifacts(root, OPTS);
+      assert.equal(r.agentsDoc, "updated", t);
+      assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "copied" }, t);
+      assert.equal(r.agentsDocWarning, undefined, t);
+      const agents = read(root, "AGENTS.md");
+      assert.equal(agents, `${templateDoc(t)}\n${blockFor(deps)}`, t);
+      assert.equal(read(root, "CLAUDE.md"), agents, t);
+      assert.equal(detectAttachment(root).attached, true, t);
+    });
+  }
+});
+
+test("a section whose marker lines were deleted is not listed twice: the doc is left alone with a warning", () => {
+  for (const [label, start] of [["web template", BASIC_3D_AGENTS], ["verse8 template", null]]) {
+    withProject(start === null ? {} : { "AGENTS.md": start }, {}, (root) => {
+      applyAttachmentArtifacts(root, OPTS);
+      const stripped = read(root, "AGENTS.md")
+        .split("\n")
+        .filter((l) => !l.startsWith("<!-- verse8-mcp:"))
+        .join("\n");
+      write(root, "AGENTS.md", stripped);
+      const r = applyAttachmentArtifacts(root, OPTS);
+      assert.equal(r.agentsDocFiles["AGENTS.md"], "legacy-catalog", label);
+      assert.equal(read(root, "AGENTS.md"), stripped, label);
+      assert.equal(count(read(root, "AGENTS.md"), "## Available Verse8 skills"), 1, label);
+      assert.match(r.agentsDocWarning, /put the section's two marker lines back/, label);
+    });
+  }
+});
+
+test("the malformed-section warning says to delete the whole section, not only the markers", () => {
+  withProject({ "AGENTS.md": `# Mine\n${AGENTS_BLOCK_END}\n${AGENTS_BLOCK_START}\n` }, {}, (root) => {
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.match(r.agentsDocWarning, /delete the whole section \(both marker lines and everything between them\)/);
+  });
+});
+
+test("a section write keeps the doc's file mode", () => {
+  for (const mode of [0o600, 0o755]) {
+    withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
+      fs.chmodSync(path.join(root, "AGENTS.md"), mode);
+      assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "section-added");
+      assert.equal(fs.statSync(path.join(root, "AGENTS.md")).mode & 0o777, mode);
+    });
+  }
 });
 
 // Codex reads only the first 32 KiB of AGENTS.md (`project_doc_max_bytes`).
@@ -412,11 +478,12 @@ test("a doc written before #74 whose catalog was edited inside the intro or tabl
     const r = applyAttachmentArtifacts(root, OPTS);
     assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "legacy-catalog", "CLAUDE.md": "not-created" });
     assert.equal(read(root, "AGENTS.md"), legacy);
-    assert.match(r.agentsDocWarning, /AGENTS\.md: it has a skills list from an older verse8-mcp/);
+    assert.match(r.agentsDocWarning, /AGENTS\.md: it has a verse8 skills list .* outside any verse8-mcp section/);
+    assert.match(r.agentsDocWarning, /up to, not including, `## If you are not sure this project is attached`/);
   });
 });
 
-test("legacy migration guards: the anchor heading after the catalog and verse8's rules are both required", () => {
+test("legacy migration guards: without the anchor heading after the catalog, or verse8's rules, nothing is cut and no second list is added", () => {
   const parts = partsFor({});
   const heading = PRE_74_DOC.indexOf("## Available Verse8 skills\n");
   // The template's anchor heading moved before the catalog: it is still the
@@ -424,14 +491,22 @@ test("legacy migration guards: the anchor heading after the catalog and verse8's
   const anchorLine = `${TEMPLATE_ANCHOR_HEADING}\n`;
   const moved = `${anchorLine}${PRE_74_DOC.replace(anchorLine, "## Something else\n")}`;
   assert.ok(isVerse8Template(moved));
-  const r1 = upsertManagedBlock(moved, parts);
-  assert.equal(r1.action, "added");
-  assert.ok(r1.content.startsWith(moved), "nothing replaced");
-  // A user doc without verse8's rules is not the template.
+  assert.deepEqual(upsertManagedBlock(moved, parts), { content: moved, action: "legacy-unrecognized" });
+  // A user doc without verse8's rules is not the template either.
   const userDoc = "## Available Verse8 skills\n\nmy own list\n\n## If you are not sure this project is attached\n";
-  const r2 = upsertManagedBlock(userDoc, parts);
-  assert.equal(r2.action, "added");
-  assert.ok(r2.content.startsWith(userDoc));
+  assert.deepEqual(upsertManagedBlock(userDoc, parts), { content: userDoc, action: "legacy-unrecognized" });
+  // Inside a code block the heading is an example, not a list.
+  const example = "# Mine\n\n```md\n## Available Verse8 skills\n```\n";
+  assert.equal(upsertManagedBlock(example, parts).action, "added");
+  // A pre-#74 catalog that was the "no skills bundled" line.
+  const noSkills = PRE_74_DOC.replace(
+    PRE_74_DOC.slice(heading, PRE_74_DOC.indexOf("\n\n", PRE_74_DOC.lastIndexOf("| `")) + 1),
+    "## Available Verse8 skills\n\n_(no skills bundled)_\n",
+  );
+  const r0 = upsertManagedBlock(noSkills, parts);
+  assert.match(r0.action, /^migrated/);
+  assert.equal(count(r0.content, "## Available Verse8 skills"), 1);
+  assert.equal(count(r0.content, "_(no skills bundled)_"), 0);
   // The catalog heading as the doc's first line.
   const atTop = PRE_74_DOC.slice(heading) + PRE_74_DOC.slice(0, heading);
   const r3 = upsertManagedBlock(atTop, parts);
@@ -534,6 +609,7 @@ test("a CLAUDE.md that only imports @AGENTS.md is left alone; the section goes i
   withProject({ "CLAUDE.md": "@AGENTS.md\n" }, {}, (root) => {
     const r = applyAttachmentArtifacts(root, OPTS);
     assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "created", "CLAUDE.md": "imports-agents" });
+    assert.equal(r.agentsDoc, "updated", "an existing CLAUDE.md was kept; only AGENTS.md is new");
     assert.equal(read(root, "AGENTS.md"), renderTemplateDoc(AGENTS_MD_TEMPLATE, partsFor({})));
   });
 });
@@ -644,10 +720,8 @@ test("a CLAUDE.md that is a broken link is left alone: the link survives and att
     withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
       // docs/ not committed (or present but without the file).
       if (makeDir) fs.mkdirSync(path.join(root, "docs"));
-      try {
-        fs.symlinkSync(path.join("docs", "CLAUDE.md"), path.join(root, "CLAUDE.md"));
-      } catch {
-        return t.skip("file symlinks need privilege on this host");
+      if (!tryLink(path.join("docs", "CLAUDE.md"), path.join(root, "CLAUDE.md"))) {
+        return t.skip("file symlinks need privilege on this Windows host");
       }
       const r = applyAttachmentArtifacts(root, OPTS);
       assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "dangling-link" });
@@ -657,6 +731,34 @@ test("a CLAUDE.md that is a broken link is left alone: the link survives and att
       assert.ok(fs.existsSync(path.join(root, ".git", "hooks", "pre-commit")));
     });
   }
+});
+
+test("the only doc is a broken CLAUDE.md link: AGENTS.md gets the template, the link is left in place", (t) => {
+  withProject({}, {}, (root) => {
+    if (!tryLink(path.join("docs", "CLAUDE.md"), path.join(root, "CLAUDE.md"))) {
+      return t.skip("file symlinks need privilege on this Windows host");
+    }
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "created", "CLAUDE.md": "dangling-link" });
+    assert.equal(r.agentsDoc, "created");
+    assert.equal(read(root, "AGENTS.md"), renderTemplateDoc(AGENTS_MD_TEMPLATE, partsFor({})));
+    assert.equal(fs.lstatSync(path.join(root, "CLAUDE.md")).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(path.join(root, "docs", "CLAUDE.md")), false);
+  });
+});
+
+test("a read-only pre-#74 doc with the user's note is left as is, and no migration warning is given", (t) => {
+  if (process.getuid?.() === 0) return t.skip("root ignores file permissions");
+  const anchor = PRE_74_DOC.indexOf(`${TEMPLATE_ANCHOR_HEADING}\n`);
+  const legacy = `${PRE_74_DOC.slice(0, anchor)}My note.\n\n${PRE_74_DOC.slice(anchor)}`;
+  withProject({ "AGENTS.md": legacy }, {}, (root) => {
+    fs.chmodSync(path.join(root, "AGENTS.md"), 0o444);
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "unwritable", "CLAUDE.md": "not-created" });
+    assert.equal(read(root, "AGENTS.md"), legacy);
+    assert.doesNotMatch(r.agentsDocWarning, /was removed and the section added/);
+    assert.match(r.agentsDocWarning, /AGENTS\.md: it is read-only, so attach did not change it/);
+  });
 });
 
 test("an AGENTS.md that is a folder is left alone and not used as a copy source", () => {
@@ -678,10 +780,8 @@ test("rollback: when the second doc's write fails, the first doc gets its bytes 
     // was already written.
     fs.mkdirSync(path.join(root, "docs"));
     fs.writeFileSync(path.join(root, "docs", "CLAUDE.md"), "# Claude\n");
-    try {
-      fs.symlinkSync(path.join("docs", "CLAUDE.md"), path.join(root, "CLAUDE.md"));
-    } catch {
-      return t.skip("file symlinks need privilege on this host");
+    if (!tryLink(path.join("docs", "CLAUDE.md"), path.join(root, "CLAUDE.md"))) {
+      return t.skip("file symlinks need privilege on this Windows host");
     }
     fs.chmodSync(path.join(root, "docs"), 0o555);
     try {

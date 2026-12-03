@@ -92,3 +92,23 @@ test("installed docs: no references to files inside the verse8-mcp repo", () => 
   }
   assert.deepEqual(bad, []);
 });
+
+// #74: the attach / new project / open project descriptions grew with the
+// agents-doc result. Hosts cut a description past 2,048 characters, and the
+// cut would drop the "relay the warning" instruction at its end.
+test("verse8_attach / verse8_open_project / verse8_new_project_confirm: within 2,048 characters, and each asks to relay the agents-doc warning", async () => {
+  const tools = await listTools();
+  const relay = {
+    verse8_attach: "relay `installed.agentsDocWarning`",
+    verse8_open_project: "relay `agentsDoc.warning` if present",
+    verse8_new_project_confirm: "relay `agentsDoc.warning` if present",
+  };
+  for (const [name, text] of Object.entries(relay)) {
+    const t = tools.find((x) => x.name === name);
+    assert.ok(t, `${name} listed`);
+    assert.ok(t.description.length <= 2048, `${name}: ${t.description.length}`);
+    assert.ok(t.description.includes(text), `${name} relays the warning`);
+  }
+  const overwrite = tools.find((x) => x.name === "verse8_attach").inputSchema.properties.overwriteAgentsDoc.description;
+  assert.ok(overwrite.length <= 2048, `overwriteAgentsDoc: ${overwrite.length}`);
+});

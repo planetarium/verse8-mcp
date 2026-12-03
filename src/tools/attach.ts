@@ -90,7 +90,7 @@ export const attachInputSchema = z
       .boolean()
       .default(false)
       .describe(
-        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost (a doc attach cannot safely write, e.g. read-only, is left alone and reported). Default false keeps their own text: it appends (after a blank line) or refreshes the verse8-mcp section with the skills catalog between its marker comments, replaces an older verse8-mcp's unmarked skills list with that section (text after it that attach did not write is kept), and creates a missing one as a copy of the other (a CLAUDE.md that only imports @AGENTS.md is left as is; a missing AGENTS.md then gets the template).",
+        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost (a doc attach cannot safely write, e.g. read-only, is left alone and reported). Default false keeps their own text: it appends (after a blank line) or refreshes the verse8-mcp section with the skills catalog between its marker comments, replaces an older verse8-mcp's unmarked skills list with that section (text after it that attach did not write is kept), and creates a missing one as a copy of the other when that one could be updated (a CLAUDE.md that only imports @AGENTS.md is left as is; a missing AGENTS.md then gets the template).",
       ),
     overwriteAllSkills: z
       .boolean()
@@ -232,7 +232,10 @@ export interface ApplyAttachmentArtifactsResult {
   commitMsgHook: "created" | "already-present";
   agentsDoc: AgentsDocStatus;
   agentsDocFiles: AgentsDocFiles;
-  /** Set when a doc was left as is because of a problem the user can fix. */
+  /**
+   * Set when attach left a doc as is, did not create it, or migrated it but
+   * kept text the user should review.
+   */
   agentsDocWarning?: string;
   projectMarker: "created" | "already-present";
   skills: SkillWriteResult;
@@ -245,8 +248,8 @@ export interface ApplyAttachmentArtifactsResult {
 /**
  * `created`: no doc existed; the missing ones are now the verse8 template.
  * `overwritten`: `overwriteAgentsDoc: true` and at least one doc was
- * rewritten as the template — a doc left alone keeps its own per-file
- * status (`unreadable`, `unwritable`, `refused-link`, …).
+ * written (rewritten or created) as the template — a doc left alone keeps
+ * its own per-file status (`unreadable`, `unwritable`, `refused-link`, …).
  * `updated`: an existing doc kept its own text and got the verse8-mcp
  * section added, refreshed or migrated, or a missing counterpart was
  * created (#74).
@@ -266,23 +269,29 @@ export type AgentsDocName = "AGENTS.md" | "CLAUDE.md";
  * - `unchanged` — already current;
  * - `malformed-section` — one marker without the other, more than one of
  *   either, or the end before the start: left as is;
- * - `legacy-catalog` — an unmarked catalog from before #74 that does not
- *   have the shape attach wrote: left as is;
+ * - `legacy-catalog` — a skills list outside any section that attach cannot
+ *   safely replace (a pre-#74 catalog without the shape attach wrote, or a
+ *   section whose marker lines were deleted): left as is;
  * - `unclosed-code-block` — the doc ends inside a fenced code block, so an
  *   appended section would be code: left as is;
  * - `imports-agents` — a CLAUDE.md that only imports `@AGENTS.md`: left
  *   as is, the agent reads the section through AGENTS.md;
  * - `unreadable` — exists but is not a readable regular file: left as is;
- * - `refused-link` — a link that leads out of the project (or into its `.git` folder): not read, left
- *   as is (INV-14);
+ * - `refused-link` — a link that leads out of the project (or into its
+ *   `.git` folder), or to a file inside it that is not an `AGENTS.md` /
+ *   `CLAUDE.md` (e.g. `.verse8/token`, `.env`, `package.json`): not read,
+ *   written or copied, left as is (INV-14);
  * - `dangling-link` — a link to a file that does not exist (other than the
  *   other agents doc): left as is;
  * - `not-utf8` — not valid UTF-8 text (UTF-16, a legacy code page such as
  *   CP949): left as is, since rewriting it would garble its text (a UTF-8
  *   byte-order mark is fine and is kept);
- * - `unwritable` — not writable (read-only): left as is;
+ * - `unwritable` — read-only and out of date: left as is (a read-only doc
+ *   that is already current is `unchanged`);
  * - `not-created` — missing, and the other doc could not be used as its
- *   source (any of the left-as-is states above).
+ *   source (any of the left-as-is states above). Only a doc that is
+ *   `section-added`, `section-updated`, `section-migrated` or `unchanged`
+ *   is copied.
  */
 export type AgentsDocFileStatus =
   | "created"
@@ -699,13 +708,20 @@ function readAgentsDoc(writer: ProjectWriter, p: string, otherPath: string): Age
   }
   try {
     if (!stat.isFile()) return { kind: "unreadable" };
-    const bytes = fs.readFileSync(p);
-    const text = decodeUtf8(bytes);
     // The file the path ends at, spelled under the project folder the writer
     // checks against (assertInside above proved it is inside).
-    const real = fs.lstatSync(p).isSymbolicLink()
+    const real = lst.isSymbolicLink()
       ? path.join(writer.root, path.relative(fs.realpathSync(writer.root), fs.realpathSync(p)))
       : p;
+    // A link is followed only to an agents doc. One to any other file in
+    // the project (`.verse8/token`, `.env`, `package.json`, …) is neither
+    // read — it would be copied into the other doc and committed — nor
+    // written, which would put markdown into that file.
+    if (real !== p && !AGENTS_DOC_NAMES.includes(path.basename(real) as AgentsDocName)) {
+      return { kind: "refused-link" };
+    }
+    const bytes = fs.readFileSync(p);
+    const text = decodeUtf8(bytes);
     let writable = true;
     try {
       fs.accessSync(real, fs.constants.W_OK);
@@ -742,15 +758,16 @@ const COPY_SOURCE: AgentsDocFileStatus[] = ["section-added", "section-updated", 
 
 const WARNING_TEXT: Partial<Record<AgentsDocFileStatus, string>> = {
   "malformed-section":
-    "its verse8-mcp section markers are broken, so the skills list was not refreshed — keep exactly one `<!-- verse8-mcp:start` line and one `<!-- verse8-mcp:end -->` line after it (or delete both), then re-run verse8_attach",
+    "its verse8-mcp section markers are broken, so the skills list was not refreshed — keep exactly one `<!-- verse8-mcp:start` line and one `<!-- verse8-mcp:end -->` line after it, or delete the whole section (both marker lines and everything between them), then re-run verse8_attach",
   "legacy-catalog":
-    "it has a skills list from an older verse8-mcp that attach could not tell apart from your own text, so it was left as is — delete that list (from `## Available Verse8 skills` up to the next verse8 heading) and re-run verse8_attach",
+    "it has a verse8 skills list (`## Available Verse8 skills`) outside any verse8-mcp section that attach could not safely replace, so it was left as is — put the section's two marker lines back around it, or delete it together with the verse8 rules and plugin rules that came with it (in an older verse8 template: from `## Available Verse8 skills` up to, not including, `## If you are not sure this project is attached`), then re-run verse8_attach",
   "unclosed-code-block":
     "it ends inside a code block (a ``` or ~~~ fence that is never closed), so the skills list was not added — close the code block and re-run verse8_attach",
-  "refused-link": "it is a link that leads outside the project (or into its .git folder), so it was not read or changed",
+  "refused-link":
+    "it is a link that leads outside the project, into its .git folder, or to a file that is not an AGENTS.md / CLAUDE.md, so it was not read or changed",
   "dangling-link": "it is a link to a file that does not exist, so it was left as is",
   unreadable: "it exists but is not a readable file, so it was left as is",
-  unwritable: "it is read-only, so the skills list in it was not refreshed — make it writable and re-run verse8_attach",
+  unwritable: "it is read-only, so attach did not change it — make it writable and re-run verse8_attach",
   "not-utf8":
     "it is not UTF-8 text (for example UTF-16 or a legacy code page such as CP949), so it was left as is and its skills list was not refreshed — save it as UTF-8 and re-run verse8_attach",
   "not-created": "it is missing and was not created, because the other doc could not be used as its source",
@@ -834,7 +851,8 @@ function writeAgentsDoc(
         const r = upsertManagedBlock(s.text, parts);
         if (r.content === s.text && r.action !== "unchanged") files[name] = BLOCK_STATUS[r.action];
         else settle(name, s, r.content, BLOCK_STATUS[r.action]);
-        if (r.action === "migrated-kept-text") keptText.push(name);
+        // Only when the migration was written (not a read-only doc).
+        if (r.action === "migrated-kept-text" && files[name] === "section-migrated") keptText.push(name);
       }
     }
     for (const name of AGENTS_DOC_NAMES) {

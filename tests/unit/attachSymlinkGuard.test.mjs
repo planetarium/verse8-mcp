@@ -313,6 +313,31 @@ test("attach: CLAUDE.md linked to an outside file is not read, its content is no
 });
 
 // INV-14: Attach writes never leave the project folder
+test("attach: AGENTS.md linked to a non-doc file inside the project (token, package.json) is not read, written or copied", (t) => {
+  for (const [rel, body] of [
+    [".verse8/token", "glpat-not-a-real-token\n"],
+    ["package.json", '{"name":"game"}\n'],
+  ]) {
+    const { base, project } = setup();
+    try {
+      fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
+      fs.writeFileSync(path.join(project, rel), body);
+      if (!tryLinkFile(rel, path.join(project, "AGENTS.md"))) {
+        t.skip("file symlinks need privilege on this Windows host");
+        return;
+      }
+      const r = attach(project);
+      assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "refused-link", "CLAUDE.md": "not-created" }, rel);
+      assert.match(r.agentsDocWarning, /AGENTS\.md: it is a link .* to a file that is not an AGENTS\.md \/ CLAUDE\.md/, rel);
+      assert.equal(fs.readFileSync(path.join(project, rel), "utf8"), body, `${rel} untouched`);
+      assert.equal(fs.existsSync(path.join(project, "CLAUDE.md")), false, `${rel}: its content is not copied`);
+    } finally {
+      cleanup(base);
+    }
+  }
+});
+
+// INV-14: Attach writes never leave the project folder
 test("attach: .env linked outside that already holds both keys is left alone (already-present)", (t) => {
   const { base, project, outside } = setup();
   try {
