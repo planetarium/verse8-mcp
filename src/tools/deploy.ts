@@ -11,7 +11,7 @@ import {
   type VerseInfo,
 } from "../api/v8MemeApi.js";
 import { detectAttachment } from "../context/attachment.js";
-import { readEnvAccount, readEnvVerse } from "../context/envFile.js";
+import { isSafeCliValue, readEnvAccount, readEnvVerse, verseSourceDifferences } from "../context/envFile.js";
 import { resolveJamProject, type JamProject } from "../context/msuProject.js";
 import { rejectedTokenHint, resolveToken, type TokenWhere } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
@@ -120,8 +120,6 @@ export const WEB_PUBLISH_FORM = {
   RELEASE_NOTE_DESCRIPTION_MAX: 1000,
   RELEASE_NOTE_TYPES_MAX: 3,
 } as const;
-/** Values interpolated into argv under a Windows shell — keep them inert. */
-const SAFE_ARG = /^[A-Za-z0-9_.-]+$/;
 /**
  * Tokens of `installCommand` that could be interpreted by a shell. The
  * command is split on whitespace and runs through the shell on Windows
@@ -894,7 +892,7 @@ function runStep(cwd: string, step: StepSpec, timeoutMs: number): DeployStepResu
       maxBuffer: 50 * 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"],
       // npx is a .cmd shim on Windows; installCommand was checked with
-      // unsafeInstallCommandTokens and verseId / account with SAFE_ARG.
+      // unsafeInstallCommandTokens and verseId / account with isSafeCliValue.
       shell: stepsUseShell(),
     });
     return { command: step.command, durationMs: Date.now() - start, exitCode: 0, stdoutTail: safeHint(tail(String(out))) };
@@ -1069,8 +1067,33 @@ export async function runDeploy(
   if (!account) {
     return fail("preflight", "missing_account_env", "VITE_AGENT8_ACCOUNT is absent from <projectDir>/.env. Call verse8_attach to materialize it.");
   }
-  if (!SAFE_ARG.test(verseId) || !SAFE_ARG.test(account)) {
-    return fail("preflight", "invalid_input", "VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters.");
+  // Both go into the upload step as flag values: a value starting with "-"
+  // would be read by the CLI as another flag.
+  if (!isSafeCliValue(verseId) || !isSafeCliValue(account)) {
+    return fail(
+      "preflight",
+      "invalid_input",
+      'VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters (only letters, digits, "_", "." and "-", not leading "-").',
+    );
+  }
+  // `@agent8/deploy` reads `.agent8.lock` before `.env`; the upload step
+  // passes the `.env` values as flags, which win over both, so the lock
+  // cannot redirect a publish. Report it when the two files disagree. If the
+  // caller skipped the dryRun, this warning is read after the publish, so
+  // outside dryRun it reports what happened rather than asking first.
+  const lockDiffers = verseSourceDifferences(cwd, [".env"]);
+  if (lockDiffers.length > 0) {
+    const listed = lockDiffers.map((d) => `${d.key}: .agent8.lock ${d.lock}, .env ${d.env ?? "(not set)"}`).join("; ");
+    warnings.push(
+      `.agent8.lock disagrees with .env (${listed}). ` +
+        (input.dryRun
+          ? `This deploy will publish to the .env verse (${verseId}) with the .env account, not the .agent8.lock values.`
+          : `This deploy published to the .env verse (${verseId}) with the .env account; the .agent8.lock values were not used.`) +
+        // Only another verse makes another game; an account difference alone does not.
+        (lockDiffers.some((d) => d.key === "VITE_AGENT8_VERSE")
+          ? " If the game was published before under the .agent8.lock verse, that is a separate game from this one — tell the user."
+          : ""),
+    );
   }
 
   // ── 2. Input validation (cheap, before any network) ───────────────────

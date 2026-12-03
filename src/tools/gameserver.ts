@@ -8,7 +8,7 @@ import {
 } from "../api/gameserverGateway.js";
 import { safeErrorHint } from "../util/redact.js";
 import { rejectedTokenHint, type TokenWhere } from "../context/token.js";
-import { projectDirField, resolveVerseContext, verseIdField } from "./verseContext.js";
+import { PREVIEW_VERSE_ID_DESCRIPTION, previewVerseIdField, projectDirField, resolveVerseContext } from "./verseContext.js";
 
 /**
  * `verse8_gameserver` — read the game server of this project's verse:
@@ -32,7 +32,7 @@ export const gameserverInputSchema = z
       .enum(["prod", "preview"])
       .describe("prod: the published game's server (`<verseId>`). preview: the test server verse8_preview deploys (`<verseId>-preview`)."),
     projectDir: projectDirField,
-    verseId: verseIdField,
+    verseId: previewVerseIdField.describe(PREVIEW_VERSE_ID_DESCRIPTION),
     collectionId: gatewayIdField.optional().describe("items: the collection to read."),
     field: z.string().min(1).max(200).optional().describe("items: document field to match by equality with `value`. Omit to treat `value` as a document-id prefix."),
     value: z.string().max(500).optional().describe("items: search value (field equality, or id prefix when `field` is omitted)."),
@@ -74,7 +74,10 @@ export async function runGameserver(
   input: GameserverInput,
   serverCwd: string = process.cwd(),
 ): Promise<GameserverResult> {
-  const ctx = resolveVerseContext(input, serverCwd);
+  // The preview server lives where verse8_preview deployed it: the verse the
+  // client reads (a `.env.local` can override `.env`, or be the only file
+  // that sets it), else the one the deploy CLI fell back to.
+  const ctx = resolveVerseContext(input, serverCwd, undefined, { preview: input.target === "preview" });
   if (!ctx.ok) return ctx;
   const verse = input.target === "preview" ? `${ctx.verseId}-preview` : ctx.verseId;
   const base = { ok: true as const, action: input.action, target: input.target, verse };

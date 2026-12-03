@@ -1,10 +1,17 @@
 import { execFileSync } from "node:child_process";
+import * as path from "node:path";
 import { z } from "zod";
 import { gatewayGet } from "../api/gameserverGateway.js";
 import { getVerse } from "../api/v8MemeApi.js";
 import { rejectedTokenHint } from "../context/token.js";
 import { redactHead, safeErrorHint } from "../util/redact.js";
-import { projectDirField, resolveVerseContext, verseIdField } from "./verseContext.js";
+import {
+  PREVIEW_VERSE_ID_DESCRIPTION,
+  projectDirField,
+  resolvePreviewVerse,
+  resolveVerseContext,
+  verseIdField,
+} from "./verseContext.js";
 
 /**
  * `verse8_deploy_status` — what is live: the published commit (playUrl
@@ -16,7 +23,7 @@ import { projectDirField, resolveVerseContext, verseIdField } from "./verseConte
 export const deployStatusInputSchema = z
   .object({
     projectDir: projectDirField,
-    verseId: verseIdField,
+    verseId: verseIdField.describe(PREVIEW_VERSE_ID_DESCRIPTION),
   })
   .strict();
 
@@ -24,7 +31,7 @@ export type DeployStatusInput = z.infer<typeof deployStatusInputSchema>;
 
 /** Not served by any API today — said in every answer so nobody guesses. */
 export const SERVER_UPLOAD_TIME_NOTE =
-  "Not available: the game-server gateway exposes no upload time for server.js (that needs a backend endpoint). verse8_deploy and the web editor upload server.js to prod on every publish, so publishedAt is the last prod server upload as long as publishes only go through them. Preview uploads are not recorded anywhere.";
+  "Not available: the game-server gateway exposes no upload time for server.js (that needs a backend endpoint). verse8_deploy and the web editor upload server.js to prod on every publish, so publishedAt is the last prod server upload as long as publishes only go through them. Preview uploads keep no upload time.";
 
 export interface PlayUrlInfo {
   sha: string | null;
@@ -89,23 +96,34 @@ export function relateLocalToPublished(cwd: string, sha: string | null): LocalRe
   };
 }
 
-async function serverState(verse: string, token: string): Promise<Record<string, unknown>> {
+/** A game server's state, plus the gateway's HTTP status when it refused. */
+async function serverStateWithStatus(
+  verse: string,
+  token: string,
+): Promise<{ state: Record<string, unknown>; status?: number }> {
   try {
     const view = await gatewayGet<{ version?: string | null }>(verse, "/server-view", token);
-    if (!view.ok) return { verse, error: `HTTP ${view.status}: ${view.error}` };
+    if (!view.ok) return { state: { verse, error: `HTTP ${view.status}: ${view.error}` }, status: view.status };
     const overview = await gatewayGet<{ state?: string }>(verse, "/overview", token);
     return {
-      verse,
-      version: view.data.version ?? null,
-      state: overview.ok ? overview.data.state ?? null : null,
+      state: {
+        verse,
+        version: view.data.version ?? null,
+        state: overview.ok ? overview.data.state ?? null : null,
+      },
     };
   } catch (e) {
-    return { verse, error: safeErrorHint(e) };
+    return { state: { verse, error: safeErrorHint(e) } };
   }
 }
 
+async function serverState(verse: string, token: string): Promise<Record<string, unknown>> {
+  return (await serverStateWithStatus(verse, token)).state;
+}
+
 export type DeployStatusResult =
-  | { ok: true; verseId: string; published: boolean; [k: string]: unknown }
+  /** `verseId` and `published` are null when `.env` has no verse and only the preview was looked up. */
+  | { ok: true; verseId: string | null; published: boolean | null; [k: string]: unknown }
   | { ok: false; error: string; hint: string; status?: number };
 
 export async function runDeployStatus(
@@ -113,7 +131,45 @@ export async function runDeployStatus(
   serverCwd: string = process.cwd(),
 ): Promise<DeployStatusResult> {
   const ctx = resolveVerseContext(input, serverCwd);
-  if (!ctx.ok) return ctx;
+  // The preview server is where verse8_preview deployed it: the verse the
+  // client reads (a `.env.local` can override `.env`, or be the only file
+  // that sets it), else the one the deploy CLI fell back to.
+  const pv = resolvePreviewVerse(input, path.resolve(input.projectDir ?? serverCwd));
+  if (!ctx.ok) {
+    // No `.env` verse, so nothing is published from here (verse8_deploy
+    // publishes the `.env` verse), but a preview may still be deployed.
+    if (ctx.error !== "missing_verse_env") return ctx;
+    // The preview verse is the one to fix (e.g. an unusable `.env.local`
+    // value), so its hint goes back, as verse8_gameserver's preview does.
+    if (!pv.ok) return pv.error === "invalid_input" ? pv : ctx;
+    const pctx = resolveVerseContext(input, serverCwd, undefined, { preview: true });
+    if (!pctx.ok) return pctx;
+    // The only upstream call here is the gateway: a refused login has to end
+    // as it does on the getVerse path, not as an odd preview error.
+    const preview = await serverStateWithStatus(`${pv.verseId}-preview`, pctx.token);
+    if (preview.status === 401 || preview.status === 403) {
+      return {
+        ok: false,
+        error: preview.status === 401 ? "unauthorized" : "forbidden",
+        status: preview.status,
+        hint: `The game server gateway refused the preview lookup (${String(preview.state.error)})${preview.status === 401 ? `. ${rejectedTokenHint(pctx.tokenWhere)}.` : ""}`,
+      };
+    }
+    return {
+      ok: true,
+      verseId: null,
+      // Not looked up: there is no .env verse to ask about.
+      published: null,
+      hint: `${ctx.hint} Only the preview server (${pv.verseId}-preview, from ${pv.file}) is looked up; whether any verse is published was not checked (verse8_deploy publishes the .env verse).`,
+      local: relateLocalToPublished(pctx.projectDir, null),
+      gameServer: {
+        prod: { verse: null, error: ctx.hint },
+        preview: preview.state,
+        serverCodeUploadedAt: null,
+        serverCodeUploadedAtNote: SERVER_UPLOAD_TIME_NOTE,
+      },
+    };
+  }
   let verse;
   try {
     verse = await getVerse(ctx.verseId, ctx.token);
@@ -122,7 +178,7 @@ export async function runDeployStatus(
   }
   const [prodServer, previewServer] = await Promise.all([
     serverState(ctx.verseId, ctx.token),
-    serverState(`${ctx.verseId}-preview`, ctx.token),
+    pv.ok ? serverState(`${pv.verseId}-preview`, ctx.token) : Promise.resolve({ verse: null, error: pv.hint }),
   ]);
   const gameServer = { prod: prodServer, preview: previewServer, serverCodeUploadedAt: null, serverCodeUploadedAtNote: SERVER_UPLOAD_TIME_NOTE };
 

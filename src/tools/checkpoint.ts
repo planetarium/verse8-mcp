@@ -7,8 +7,15 @@ import { detectAttachment } from "../context/attachment.js";
 import { loadToken, PROJECT_TOKEN_REL_PATH } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
 import {
+  UNUSABLE_VALUE,
+  VERSE_KEY,
   ensureVerse8EnvFile,
+  isSafeCliValue,
+  parseDotenv,
+  readAgent8Lock,
+  readEnvValue,
   readEnvAccount,
+  readEnvVerse,
 } from "../context/envFile.js";
 import { verifyToken } from "../api/v8MemeApi.js";
 import {
@@ -458,9 +465,29 @@ function resolveMessage(
   return { text: fallback, v8Format: false, subject: fallback, fileCount: 0 };
 }
 
+/**
+ * Set when this call's `.env` self-heal wrote a VITE_AGENT8_VERSE that was
+ * not there before (a new `<account>-<ms>` verse). `envCreatedVerseHint` names a different
+ * verse `.agent8.lock` holds, which the self-heal does not copy.
+ */
+export interface EnvCreatedVerse {
+  envCreatedVerse?: string;
+  envCreatedVerseHint?: string;
+}
+
 export async function runCheckpoint(
   input: CheckpointInput,
   serverCwd: string = process.cwd(),
+): Promise<CheckpointResult & EnvCreatedVerse> {
+  const heal: EnvCreatedVerse = {};
+  const result = await runCheckpointSteps(input, serverCwd, heal);
+  return heal.envCreatedVerse ? { ...result, ...heal } : result;
+}
+
+async function runCheckpointSteps(
+  input: CheckpointInput,
+  serverCwd: string,
+  heal: EnvCreatedVerse,
 ): Promise<CheckpointResult> {
   const cwd = input.projectDir ?? serverCwd;
   const detection = detectVerseProject(cwd);
@@ -530,9 +557,24 @@ export async function runCheckpoint(
         }
       }
     }
+    const verseBefore = readEnvVerse(cwd);
     const envResult = ensureVerse8EnvFile(cwd, walletAddress, { tool: "verse8_checkpoint" });
     if (envResult.status === "mismatch-preserved") {
       // hint has already been echoed to stderr from inside ensureVerse8EnvFile
+    } else if ((envResult.status === "created" || envResult.status === "added-missing") && !verseBefore) {
+      heal.envCreatedVerse = envResult.verse;
+      const lockVerse = parseDotenv(readAgent8Lock(cwd) ?? "").get(VERSE_KEY);
+      if (lockVerse && lockVerse !== envResult.verse) {
+        // A lock value that is not a plain id is neither echoed nor offered
+        // for copying (other tooling writes that file). The copy goes into the
+        // env file the client reads first (Vite's dev order), as in the
+        // preview notice: a `.env.local` verse would still win over `.env`.
+        const clientFile = readEnvValue(cwd, VERSE_KEY).file ?? ".env";
+        heal.envCreatedVerseHint = isSafeCliValue(lockVerse)
+          ? `.env had no VITE_AGENT8_VERSE, so this call created ${envResult.verse} in .env; .agent8.lock names ${lockVerse}, which was not copied. ` +
+            `Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into ${clientFile}.`
+          : `.env had no VITE_AGENT8_VERSE, so this call created ${envResult.verse} in .env; .agent8.lock has a VITE_AGENT8_VERSE that is not a valid verse id (${UNUSABLE_VALUE}), which was not copied. Tell the user.`;
+      }
     }
   } catch (e) {
     process.stderr.write(

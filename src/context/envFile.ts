@@ -51,26 +51,37 @@ export interface EnsureVerse8EnvOptions {
 }
 
 /**
- * Parse a .env-style string into a key→value map. Skips blank/comment
- * lines. Only the LAST assignment for a given key is kept (matches how
- * Vite / dotenv handle duplicates).
+ * Parse a .env-style string into a key→value map, reading single-line
+ * entries the way dotenv 16 does (Vite and `@agent8/deploy` both parse with
+ * it — checked against `@agent8/deploy` 1.5.6, which depends on dotenv
+ * ^16.4.7 and reads `.env` and `.agent8.lock` with `dotenv.parse`; the deploy
+ * pin is `latest`, so a later release may differ): blank / `#` lines are
+ * skipped, an `export ` prefix is dropped, a
+ * quoted value ends at its closing quote when only blanks or a `#` comment
+ * follow it, and any other value ends at the first `#` — so
+ * `"live"-staging` is read whole, quotes included, as dotenv reads it. Only
+ * the LAST assignment for a given key is kept (matches how Vite / dotenv
+ * handle duplicates).
  */
 export function parseDotenv(raw: string): Map<string, string> {
   const out = new Map<string, string>();
   if (!raw) return out;
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
+  for (const line of raw.split(/\r\n?|\n/)) {
+    const trimmed = line.trim().replace(/^export\s+/, "");
     if (!trimmed || trimmed.startsWith("#")) continue;
     const eq = trimmed.indexOf("=");
     if (eq <= 0) continue;
     const key = trimmed.slice(0, eq).trim();
-    let value = trimmed.slice(eq + 1).trim();
-    // Strip a single layer of matching quotes — dotenv does the same.
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
+    const rest = trimmed.slice(eq + 1).trim();
+    const quote = rest[0];
+    let value: string;
+    let close = quote === '"' || quote === "'" || quote === "`" ? rest.indexOf(quote, 1) : -1;
+    if (close > 0 && !/^\s*(#.*)?$/.test(rest.slice(close + 1))) close = -1;
+    if (close > 0) {
+      value = rest.slice(1, close);
+    } else {
+      const hash = rest.indexOf("#");
+      value = (hash === -1 ? rest : rest.slice(0, hash)).trim();
     }
     out.set(key, value);
   }
@@ -92,13 +103,18 @@ export function upsertEnvLines(
   // keep the original line endings visually the same when possible.
   const endsWithNewline = body.length === 0 || /\n$/.test(body);
   for (const [key, value] of updates) {
-    const lineRe = new RegExp(`^(\\s*${escapeRegex(key)}\\s*=).*$`, "m");
-    const replacement = `${key}=${value}`;
-    if (lineRe.test(body)) {
-      body = body.replace(lineRe, replacement);
+    // `export KEY=…` is the same entry to dotenv; replace it in place (keeping
+    // the prefix) rather than appending a second line for the key. Only the
+    // last line for the key is read, so that is the one replaced. `[ \t]`, not
+    // `\s`: in a CRLF file `\s` would match the `\n` after a `\r` (which `^`
+    // treats as a line end) and join the line to the one before.
+    const lineRe = new RegExp(`^[ \\t]*(export[ \\t]+)?${escapeRegex(key)}[ \\t]*=.*$`, "gm");
+    const last = [...body.matchAll(lineRe)].pop();
+    if (last && last.index !== undefined) {
+      body = body.slice(0, last.index) + `${last[1] ?? ""}${key}=${value}` + body.slice(last.index + last[0].length);
     } else {
       if (body.length > 0 && !/\n$/.test(body)) body += "\n";
-      body += `${replacement}\n`;
+      body += `${key}=${value}\n`;
     }
   }
   if (!endsWithNewline && !/\n$/.test(body)) body += "\n";
@@ -145,8 +161,10 @@ export function ensureVerse8EnvFile(
 
   const raw = loadRaw(envPath);
   const existing = parseDotenv(raw);
-  const existingAccount = existing.get(ACCOUNT_KEY);
-  const existingVerse = existing.get(VERSE_KEY);
+  // An empty value (`KEY=`, `export KEY=`, `KEY= # note`) is no value: the
+  // CLI and the client treat it as unset, so it is filled like a missing key.
+  const existingAccount = existing.get(ACCOUNT_KEY) || undefined;
+  const existingVerse = existing.get(VERSE_KEY) || undefined;
 
   // Explicit override — write both keys from the currently logged-in wallet.
   if (opts.overwrite === true) {
@@ -219,7 +237,7 @@ export function readEnvAccount(projectDir: string): string | null {
   const raw = loadRaw(envPath);
   if (!raw) return null;
   const map = parseDotenv(raw);
-  return map.get(ACCOUNT_KEY) ?? null;
+  return map.get(ACCOUNT_KEY) || null;
 }
 
 /**
@@ -232,6 +250,141 @@ export function readEnvVerse(projectDir: string): string | null {
   const raw = loadRaw(envPath);
   if (!raw) return null;
   const map = parseDotenv(raw);
-  return map.get(VERSE_KEY) ?? null;
+  return map.get(VERSE_KEY) || null;
 }
 
+
+/** `@agent8/deploy`'s own record of the verse / account, at the project root. */
+export const AGENT8_LOCK_FILE = ".agent8.lock";
+
+/**
+ * A verse / account value that may be handed to `@agent8/deploy` as a flag
+ * value and looked up as a preview verse: the character set `verse8_deploy`
+ * has always accepted (inert under a Windows shell), and not starting with
+ * `-` (the CLI would read `--verse --prod` as a missing value followed by
+ * another flag). The publish deploy, the preview deploy and the preview
+ * lookups use this one rule, so a value one of them accepts the others do not
+ * refuse. `.` is allowed: the lookups encode the verse into one URL segment
+ * that always ends in `-preview`.
+ */
+export function isSafeCliValue(value: string): boolean {
+  return /^[A-Za-z0-9_.-]+$/.test(value) && !value.startsWith("-");
+}
+
+/** Shown instead of an `.agent8.lock` or env-file value that fails `isSafeCliValue`. */
+export const UNUSABLE_VALUE = "(unusable value)";
+
+/**
+ * A verse / account value as it may appear in a result or hint. Other tooling
+ * (or a cloned repository) can write `.agent8.lock` and the env files, so a
+ * value that is not a plain id is not echoed: it would end up in text the
+ * agent reads as advice.
+ */
+export function shownValue(value: string): string;
+export function shownValue(value: string | null): string | null;
+export function shownValue(value: string | null): string | null {
+  return value === null || isSafeCliValue(value) ? value : UNUSABLE_VALUE;
+}
+
+/**
+ * The env files Vite loads for the dev server (mode `development`), highest
+ * priority first. A key set in an earlier file wins over the later ones, so
+ * a `.env.local` verse is the one the game client connects to even when
+ * `.env` names another.
+ */
+export const CLIENT_ENV_FILES = [".env.development.local", ".env.development", ".env.local", ".env"] as const;
+
+export interface EnvValue {
+  /** The value; null when no file sets it or the winning file sets it empty. */
+  value: string | null;
+  /** The file the value came from; null when no file sets the key. */
+  file: string | null;
+}
+
+/**
+ * `key` as resolved from `files` (highest priority first): the first file
+ * that sets the key wins, even with an empty value, as in Vite's loader.
+ */
+export function readEnvValue(projectDir: string, key: string, files: readonly string[] = CLIENT_ENV_FILES): EnvValue {
+  for (const file of files) {
+    const map = parseDotenv(loadRaw(path.join(projectDir, file)));
+    if (map.has(key)) return { value: map.get(key) || null, file };
+  }
+  return { value: null, file: null };
+}
+
+/** The raw `.agent8.lock` body, or null when there is none. */
+export function readAgent8Lock(projectDir: string): string | null {
+  try {
+    return fs.readFileSync(path.join(projectDir, AGENT8_LOCK_FILE), "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The verse verse8_preview deploys the game server to (`<verse>-preview`):
+ * the client's VITE_AGENT8_VERSE (Vite's dev order) when set, since the
+ * preview deploy passes it as `--verse`. Without it the deploy passes no
+ * flag and `@agent8/deploy` resolves `.agent8.lock` > `.env`, so this does
+ * too — also when a higher file sets the key empty, which hides `.env` from
+ * the client but not from the CLI. `file` is where the value came from.
+ */
+export function readPreviewVerse(projectDir: string): EnvValue {
+  const client = readEnvValue(projectDir, VERSE_KEY);
+  return client.value ? client : readCliFallback(projectDir, VERSE_KEY);
+}
+
+/**
+ * What `@agent8/deploy` uses for `key` when it gets no flag: `.agent8.lock`,
+ * else `.env` (its resolve-config). A value that is not a plain id comes
+ * back as `UNUSABLE_VALUE`.
+ */
+export function readCliFallback(projectDir: string, key: typeof VERSE_KEY | typeof ACCOUNT_KEY): EnvValue {
+  const lockValue = parseDotenv(readAgent8Lock(projectDir) ?? "").get(key);
+  if (lockValue) return { value: shownValue(lockValue), file: AGENT8_LOCK_FILE };
+  const env = readEnvValue(projectDir, key, [".env"]);
+  return env.value ? { value: shownValue(env.value), file: env.file } : { value: null, file: null };
+}
+
+export interface VerseSourceDifference {
+  key: typeof VERSE_KEY | typeof ACCOUNT_KEY;
+  /** The env-file value; null when the key is absent or empty there; `UNUSABLE_VALUE` when it is not a plain id. */
+  env: string | null;
+  /** The env file `env` came from; null when no file sets the key. */
+  envFile: string | null;
+  /**
+   * `.agent8.lock` value (always set — an absent lock value is no
+   * difference); `UNUSABLE_VALUE` when it is not a plain id.
+   */
+  lock: string;
+}
+
+/**
+ * Where `.agent8.lock` names another verse / account than the env files.
+ *
+ * The env files are where verse8-mcp keeps the verse: attach writes `.env`,
+ * the game client reads it through Vite (`files`, default the dev-server
+ * order; the SDK connects to `<verse>-preview` during development) and
+ * verse8_deploy publishes the `.env` value (it passes `[".env"]`).
+ * `@agent8/deploy` however resolves each value as CLI flag > `.agent8.lock`
+ * > `.env`, so a lock left behind by other tooling wins unless the value is
+ * passed as a flag. An empty value counts as absent on both sides, as it
+ * does in the CLI.
+ */
+export function verseSourceDifferences(
+  projectDir: string,
+  files: readonly string[] = CLIENT_ENV_FILES,
+): VerseSourceDifference[] {
+  const lock = parseDotenv(readAgent8Lock(projectDir) ?? "");
+  const out: VerseSourceDifference[] = [];
+  for (const key of [VERSE_KEY, ACCOUNT_KEY] as const) {
+    const lockValue = lock.get(key);
+    if (!lockValue) continue;
+    const env = readEnvValue(projectDir, key, files);
+    if (env.value !== lockValue) {
+      out.push({ key, env: shownValue(env.value), envFile: env.file, lock: shownValue(lockValue) });
+    }
+  }
+  return out;
+}
