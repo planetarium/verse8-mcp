@@ -33,7 +33,7 @@ import {
 } from "./preview.js";
 import { confirmGate, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
-import { deployInputProblem, writeDeployedFile } from "./deployGuard.js";
+import { deployInputProblem, readDeployedFile, writeDeployedFile, type CheckedFolder } from "./deployGuard.js";
 
 /**
  * verse8_deploy — publish the project to Verse8 (first deploy or update),
@@ -744,15 +744,26 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
     fs.copyFileSync(path.join(projectDir, entry.name), path.join(buildDir, entry.name));
     copiedIn.push(entry.name);
   }
-  const deployedBefore = readIfExists(path.join(buildDir, ".deployed"));
+  // The checkout's `.deployed` is never read through a link (git may track
+  // one, or install / build may make one): unread here, and the upload step
+  // is then refused before it runs.
+  // INV-18: .deployed is a regular file before a deploy rewrites it
+  let deployedBefore: string | null = null;
+  try {
+    deployedBefore = readDeployedFile(buildDir);
+  } catch {
+    /* refused at the upload step, with the hint for the user */
+  }
   return {
     sha,
     projectDir: buildDir,
     copiedIn,
     syncBack() {
-      const now = readIfExists(path.join(buildDir, ".deployed"));
+      // Throws when either `.deployed` is not a regular file; nothing is
+      // read or copied then.
+      // INV-18: .deployed is a regular file before a deploy rewrites it
+      const now = readDeployedFile(buildDir, { cleanCheckoutOf: projectDir });
       if (now !== null && now !== deployedBefore) {
-        // INV-18: A deploy never writes .deployed through a link
         writeDeployedFile(projectDir, now, "verse8_deploy");
       }
     },
@@ -776,14 +787,6 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
       }
     },
   };
-}
-
-function readIfExists(p: string): string | null {
-  try {
-    return fs.readFileSync(p, "utf8");
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -923,6 +926,8 @@ function runBuildAndUpload(
   buildCwd: string,
   steps: StepSpec[],
   timeoutMs: number,
+  /** How a refusal names `buildCwd`: as the project, or as a clean checkout of it. */
+  shown: CheckedFolder = {},
 ): { ok: true; completed: DeployStepResult[] } | { ok: false; result: DeployResult } {
   const distDir = path.join(buildCwd, "dist");
   try {
@@ -939,7 +944,7 @@ function runBuildAndUpload(
       // has the committed `.env` when it is tracked). Checked again here:
       // install and build ran project code since the preflight check.
       // INV-3: URL overrides are host-validated
-      const untrusted = deployInputProblem(buildCwd);
+      const untrusted = deployInputProblem(buildCwd, shown);
       if (untrusted) {
         return {
           ok: false,
@@ -1386,7 +1391,7 @@ export async function runDeploy(
   }
   let built: { ok: true; completed: DeployStepResult[] } | { ok: false; result: DeployResult };
   try {
-    built = runBuildAndUpload(checkout?.projectDir ?? cwd, steps, input.stepTimeoutMs);
+    built = runBuildAndUpload(checkout?.projectDir ?? cwd, steps, input.stepTimeoutMs, checkout ? { cleanCheckoutOf: cwd } : {});
   } finally {
     if (checkout) {
       try {

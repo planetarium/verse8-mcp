@@ -13,13 +13,21 @@ import { projectWriter } from "../util/projectWrite.js";
  * somebody else's repo:
  *
  *   - the endpoint is `.env`'s VITE_AGENT8_REMOTE_URL and nothing else — no
- *     flag, no `process.env`, not `.agent8.lock`, not `.env.local` (checked
- *     against `@agent8/deploy` 1.5.6: `bin/resolve-config.js` reads it with
- *     `dotenv.parse` of `<cwd>/.env`, and `bin/agent8.js` falls back to its
- *     built-in default when the value is empty). The deploy pin is `latest`,
- *     so a later release may add a source;
- *   - `.deployed` is written with a plain `fs.writeFileSync`, which follows
- *     a link.
+ *     flag, no `process.env`, not `.agent8.lock`, not `.env.local`, no
+ *     variable expansion (checked against `@agent8/deploy` 1.5.6:
+ *     `bin/resolve-config.js` reads it with `dotenv.parse` of `<cwd>/.env`,
+ *     and `bin/agent8.js` falls back to its built-in default when the value
+ *     is empty). The deploy pin is `latest`, so a later release may add a
+ *     source;
+ *   - with `--preview` / `--prod` the CLI writes two files in its folder,
+ *     both with plain `fs` calls that follow a link: `.deployed` after the
+ *     upload, and an empty `.env` when none exists.
+ *
+ * These checks run before the CLI starts. The CLI itself evaluates the
+ * project's server.js, and `npx` resolves the CLI in the project folder, so
+ * project code still runs in the process that holds the token: what is
+ * stopped here is a token redirected, or a file overwritten, by the two
+ * project files alone.
  */
 
 export const REMOTE_URL_KEY = "VITE_AGENT8_REMOTE_URL";
@@ -32,6 +40,16 @@ export class DeployInputError extends Error {
     super(message);
     this.name = "DeployInputError";
   }
+}
+
+/**
+ * How a hint names the folder that was checked. For `buildFrom: "head"` the
+ * deploy CLI runs in a temporary clean checkout that is deleted before the
+ * result is read, so the hint names the project's files instead.
+ */
+export interface CheckedFolder {
+  /** The project folder, when the folder checked is a clean checkout of it. */
+  cleanCheckoutOf?: string;
 }
 
 // dotenv 16's own line pattern (lib/main.js, 16.6.1), copied as is.
@@ -60,19 +78,48 @@ export function dotenvValue(raw: string, key: string): string | undefined {
   return found;
 }
 
+/** An absent path: the only read failures that mean "there is no such file". */
+function isAbsent(e: unknown): boolean {
+  const code = (e as NodeJS.ErrnoException)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function errorCode(e: unknown): string {
+  return (e as NodeJS.ErrnoException)?.code ?? "unknown error";
+}
+
+type EnvRead = { ok: true; raw: string | null } | { ok: false; why: string };
+
+/**
+ * `<dir>/.env` as the CLI would get it: `raw: null` when there is no file.
+ * Any other read failure is a refusal, not "no file" — the CLI reads the
+ * file a moment later and may well succeed. A link to a missing file is
+ * refused too: the CLI creates an empty `.env` there.
+ */
+function readEnvFile(dir: string): EnvRead {
+  const file = path.join(dir, ".env");
+  try {
+    return { ok: true, raw: fs.readFileSync(file, "utf8") };
+  } catch (e) {
+    if (!isAbsent(e)) return { ok: false, why: `could not be read (${errorCode(e)})` };
+  }
+  try {
+    if (fs.lstatSync(file).isSymbolicLink()) return { ok: false, why: "is a link to a missing file, which the deploy step would create" };
+  } catch (e) {
+    if (!isAbsent(e)) return { ok: false, why: `could not be read (${errorCode(e)})` };
+  }
+  return { ok: true, raw: null };
+}
+
 /**
  * The upload endpoint `@agent8/deploy` run in `dir` would use, as written:
  * null when `.env` is missing, unreadable or sets no value (the CLI then
- * uses its built-in default).
+ * uses its built-in default). For the upload record only — the check is
+ * `deployEndpointProblem`, which refuses an unreadable file.
  */
 export function readDeployEndpoint(dir: string): string | null {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(path.join(dir, ".env"), "utf8");
-  } catch {
-    return null;
-  }
-  return dotenvValue(raw, REMOTE_URL_KEY) || null;
+  const env = readEnvFile(dir);
+  return (env.ok && env.raw !== null && dotenvValue(env.raw, REMOTE_URL_KEY)) || null;
 }
 
 /**
@@ -80,8 +127,9 @@ export function readDeployEndpoint(dir: string): string | null {
  * sent there on every request, so the bar is the one for `VERSE8_API_URL`
  * (verse8.io and its subdomains, plus loopback) and stricter on the scheme:
  * https only, except on loopback, and nothing that is not http(s). A value
- * with blanks, control characters or a backslash is refused outright, since
- * URL parsers disagree on those.
+ * with blanks, control characters or a backslash is refused outright: the
+ * WHATWG parser drops tabs and line breaks, so `https://game.ver\nse8.io`
+ * would pass as `game.verse8.io` while another parser may read another host.
  */
 // INV-3: URL overrides are host-validated
 export function isAllowedDeployEndpoint(url: string): boolean {
@@ -92,42 +140,81 @@ export function isAllowedDeployEndpoint(url: string): boolean {
   return p.protocol === "https:" && (p.host === "verse8.io" || p.host.endsWith(".verse8.io"));
 }
 
+const ACCEPTED = "Only https URLs on verse8.io or its subdomains (and http/https on loopback) are accepted.";
+
 /** Why the deploy CLI must not run in `dir` with its `.env` endpoint; null when it may. */
-export function deployEndpointProblem(dir: string): string | null {
-  const endpoint = readDeployEndpoint(dir);
+export function deployEndpointProblem(dir: string, shown: CheckedFolder = {}): string | null {
+  const env = readEnvFile(dir);
+  const project = shown.cleanCheckoutOf;
+  const envPath = path.join(project ?? dir, ".env");
+  // In a clean checkout `.env` is the committed file when git tracks it,
+  // else a copy of the project's, and install / build ran there since.
+  const which = project ? `The .env the upload step would read (in the clean checkout of the deployed commit, buildFrom: "head")` : envPath;
+  const fixWhere = project
+    ? `${envPath} — and commit it when git tracks .env, since buildFrom: "head" uploads with the committed file; if that file is fine, the install or build step changed the checkout's copy`
+    : envPath;
+  if (!env.ok) {
+    return (
+      `${which} ${env.why}, so the upload endpoint the deploy step would use cannot be checked before it gets the Verse8 login token. ` +
+      `Tell the user; fix ${fixWhere}, then re-run.`
+    );
+  }
+  const endpoint = (env.raw !== null && dotenvValue(env.raw, REMOTE_URL_KEY)) || null;
   if (endpoint === null || isAllowedDeployEndpoint(endpoint)) return null;
   const host = parseOverrideHost(endpoint)?.host;
-  const shown = host ? `host "${host}"` : "a value that is not a usable URL";
+  const value = host ? `host "${host}"` : "a value that is not a usable URL";
   return (
-    `.env sets ${REMOTE_URL_KEY} to ${shown}, and the deploy step would send the Verse8 login token there. ` +
-    "Only https URLs on verse8.io or its subdomains (and http/https on loopback) are accepted. " +
-    `Tell the user; remove that line from ${path.join(dir, ".env")} to use the default endpoint, then re-run.`
+    `${which} sets ${REMOTE_URL_KEY} to ${value}, and the deploy step would send the Verse8 login token there. ${ACCEPTED} ` +
+    `Tell the user; to use the default endpoint remove that line from ${fixWhere}, then re-run.`
   );
 }
 
 /**
- * Why the deploy CLI must not run in `dir` with its `.deployed`; null when it
- * may. Any link is refused, one that stays inside the project too: the CLI
- * replaces the file's content with its upload hashes, whatever file the
- * link leads to.
+ * What `<dir>/.deployed` is, when it is not a file the deploy step may
+ * rewrite: null when it is absent or a regular file with a single name.
  */
-// INV-18: A deploy never writes .deployed through a link
-export function deployedLinkProblem(dir: string): string | null {
-  const file = path.join(dir, DEPLOYED_FILE);
+function deployedKind(dir: string): string | null {
+  let st: fs.Stats;
   try {
-    if (!fs.lstatSync(file).isSymbolicLink()) return null;
-  } catch {
-    return null; // absent: the CLI creates a regular file
+    st = fs.lstatSync(path.join(dir, DEPLOYED_FILE));
+  } catch (e) {
+    return isAbsent(e) ? null : `could not be checked (${errorCode(e)})`;
   }
-  return (
-    `${file} is a link, and the deploy step rewrites that file, so it would overwrite whatever the link points to. ` +
-    "Tell the user; delete the link (the next deploy creates a regular .deployed), then re-run."
-  );
+  if (st.isSymbolicLink()) return "is a link";
+  if (!st.isFile()) return "is not a regular file";
+  if (st.nlink > 1) return "is a hard link shared with another file";
+  return null;
 }
 
-/** The first reason the deploy CLI must not run in `dir`; null when it may. */
-export function deployInputProblem(dir: string): string | null {
-  return deployEndpointProblem(dir) ?? deployedLinkProblem(dir);
+/**
+ * Why the deploy CLI must not run in `dir` with its `.deployed`; null when it
+ * may. Anything but a regular file with a single name is refused — a link
+ * that stays inside the project too: the CLI replaces the content with its
+ * upload hashes, whatever file the name leads to.
+ */
+// INV-18: .deployed is a regular file before a deploy rewrites it
+export function deployedFileProblem(dir: string, shown: CheckedFolder = {}): string | null {
+  const kind = deployedKind(dir);
+  if (kind === null) return null;
+  const project = shown.cleanCheckoutOf;
+  const file = path.join(project ?? dir, DEPLOYED_FILE);
+  const why = "and the deploy step rewrites that file, so it would overwrite whatever it leads to.";
+  if (project) {
+    return (
+      `.deployed in the clean checkout of the deployed commit (buildFrom: "head") ${kind}, ${why} ` +
+      `Tell the user; when git tracks ${file}, remove it from the repository and commit (it is local state); otherwise the install or build step made it. Then re-run.`
+    );
+  }
+  return `${file} ${kind}, ${why} Tell the user; delete it (the next deploy creates a regular .deployed), then re-run.`;
+}
+
+/**
+ * Every reason the deploy CLI must not run in `dir`, in one message (so one
+ * re-run can fix them all); null when it may.
+ */
+export function deployInputProblem(dir: string, shown: CheckedFolder = {}): string | null {
+  const problems = [deployEndpointProblem(dir, shown), deployedFileProblem(dir, shown)].filter((p): p is string => p !== null);
+  return problems.length > 0 ? problems.join(" Also: ") : null;
 }
 
 /** Throws `DeployInputError` when `deployInputProblem(dir)` finds one. */
@@ -137,12 +224,29 @@ export function assertDeployInputsTrusted(dir: string): void {
 }
 
 /**
- * Write `<dir>/.deployed`. Throws `DeployInputError` when it is a link;
- * the write itself goes through `util/projectWrite.ts`, as attach writes do.
+ * `<dir>/.deployed` as text, null when there is none. Throws
+ * `DeployInputError` rather than read through a link (or another
+ * non-regular file).
  */
-// INV-18: A deploy never writes .deployed through a link
+// INV-18: .deployed is a regular file before a deploy rewrites it
+export function readDeployedFile(dir: string, shown: CheckedFolder = {}): string | null {
+  const problem = deployedFileProblem(dir, shown);
+  if (problem) throw new DeployInputError(problem);
+  try {
+    return fs.readFileSync(path.join(dir, DEPLOYED_FILE), "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Write `<dir>/.deployed`. Throws `DeployInputError` when it is not a
+ * regular file; the write itself goes through `util/projectWrite.ts`, as
+ * attach writes do.
+ */
+// INV-18: .deployed is a regular file before a deploy rewrites it
 export function writeDeployedFile(dir: string, body: string, tool: string): void {
-  const problem = deployedLinkProblem(dir);
+  const problem = deployedFileProblem(dir);
   if (problem) throw new DeployInputError(problem);
   projectWriter(dir, { tool }).writeFile(path.join(dir, DEPLOYED_FILE), body);
 }

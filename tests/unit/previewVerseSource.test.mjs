@@ -639,6 +639,15 @@ test("runPreview (full preflight): the upload endpoint (VITE_AGENT8_REMOTE_URL i
   const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
   assert.equal(result.preflight.serverUpload, "always");
   assert.deepEqual(uploads(dir), ["upload", "skip", "upload"]);
+  // The record holds what the CLI's dotenv reads, also for a line a plain
+  // KEY=value reader misses (`KEY: value`) and for a repeated key (last wins).
+  fs.writeFileSync(
+    path.join(dir, ".env"),
+    `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\nVITE_AGENT8_REMOTE_URL=https://b.verse8.io\nVITE_AGENT8_REMOTE_URL: https://c.verse8.io\n`,
+  );
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  assert.equal(uploadRecord(dir)["."].remoteUrl, "https://c.verse8.io");
+  assert.deepEqual(uploads(dir), ["upload", "skip", "upload", "upload"], "another endpoint: uploaded again");
 });
 
 test("runPreview (full preflight): a record written before the endpoint field existed counts as the default endpoint", async () => {

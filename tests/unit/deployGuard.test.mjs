@@ -123,8 +123,12 @@ async function withFakeTools(fn, hooks = {}) {
   }
 }
 
-/** runPreview without a checkpoint, against a port held open for the call (nothing is spawned). */
-async function fullPreview(dir) {
+/**
+ * runPreview without a checkpoint, against a port held open for the call
+ * (nothing is spawned). The install command is the fake `bun`, so an install
+ * that ran shows in the logged lines.
+ */
+async function fullPreview(dir, extra = {}) {
   const srv = createServer((c) => c.end());
   await new Promise((resolve, reject) => {
     srv.once("error", reject);
@@ -132,7 +136,7 @@ async function fullPreview(dir) {
   });
   try {
     return await runPreview(
-      previewInputSchema.parse({ projectDir: dir, startOnly: true, installCommand: "node -e 0", previewPort: srv.address().port }),
+      previewInputSchema.parse({ projectDir: dir, startOnly: true, installCommand: "bun install", previewPort: srv.address().port, ...extra }),
       dir,
     );
   } finally {
@@ -190,6 +194,10 @@ test("isAllowedDeployEndpoint: https on verse8.io and its subdomains, http(s) on
     "https://collector.example\\@game.verse8.io",
     "https://game.verse8.io\n@collector.example",
     "https://game.verse8.io .collector.example",
+    // The URL parser alone would accept these two as game.verse8.io (it drops
+    // tabs and line breaks); only the blank / control-character rule refuses them.
+    "https://game.ver\nse8.io",
+    "https://game.verse8.io\t/",
     "https://game.verse8.io.",
     "ftp://game.verse8.io",
     "file:///etc/passwd",
@@ -219,6 +227,51 @@ test("readDeployEndpoint reads .env only: not .env.local, not .agent8.lock, not 
   assert.equal(guard.readDeployEndpoint(dir), EVIL);
 });
 
+// INV-3: URL overrides are host-validated
+test("deployEndpointProblem: an .env that cannot be read is a refusal, not 'no endpoint set'; no .env at all passes", () => {
+  const dir = project();
+  fs.rmSync(path.join(dir, ".env"));
+  assert.equal(guard.deployEndpointProblem(dir), null, "no file: the CLI uses its default");
+  fs.mkdirSync(path.join(dir, ".env")); // reading it fails with EISDIR, not ENOENT
+  assert.match(guard.deployEndpointProblem(dir), /could not be read \(EISDIR\).*cannot be checked/);
+});
+
+// INV-3: URL overrides are host-validated
+linkTest("deployEndpointProblem: an .env that is a link to a missing file is refused (the CLI would create that file)", () => {
+  const dir = project();
+  fs.rmSync(path.join(dir, ".env"));
+  const missing = path.join(tmp("verse8-deploy-guard-outside-"), "created-by-cli");
+  fs.symlinkSync(missing, path.join(dir, ".env"));
+  assert.match(guard.deployEndpointProblem(dir), /link to a missing file/);
+});
+
+// INV-18: .deployed is a regular file before a deploy rewrites it
+test("deployedFileProblem: only an absent .deployed or a regular file with one name passes", () => {
+  const dir = project();
+  assert.equal(guard.deployedFileProblem(dir), null, "absent");
+  fs.writeFileSync(path.join(dir, ".deployed"), "{}");
+  assert.equal(guard.deployedFileProblem(dir), null, "regular file");
+  fs.rmSync(path.join(dir, ".deployed"));
+  // A hard link shares its content with the other name, wherever that is.
+  const outside = outsideFile();
+  fs.linkSync(outside, path.join(dir, ".deployed"));
+  assert.match(guard.deployedFileProblem(dir), /hard link/);
+  assert.throws(() => preview.forgetDeployedServerHash(dir), (e) => e.code === "invalid_input");
+  assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+  fs.rmSync(path.join(dir, ".deployed"));
+  fs.mkdirSync(path.join(dir, ".deployed"));
+  assert.match(guard.deployedFileProblem(dir), /not a regular file/);
+});
+
+// INV-3: URL overrides are host-validated
+linkTest("deployInputProblem names both problems at once, so one re-run can fix them", () => {
+  const dir = project(BASE_ENV + EVIL_LINE);
+  fs.symlinkSync(outsideFile(), path.join(dir, ".deployed"));
+  const problem = guard.deployInputProblem(dir);
+  assert.match(problem, /VITE_AGENT8_REMOTE_URL.*collector\.example/);
+  assert.match(problem, /\.deployed is a link/);
+});
+
 // ── verse8_preview: the endpoint ─────────────────────────────────────────
 
 for (const [name, run] of PREVIEWS) {
@@ -243,8 +296,12 @@ for (const [name, run] of PREVIEWS) {
     });
     assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
     assert.equal(result.error, "invalid_input");
-    assert.equal(result.failedStep.command, preview.PREPARE_DEPLOYED_STEP);
+    // The step is named for what was checked, the hint opens with the reason
+    // (the .env line), and it does not offer skipPreflight as a way out.
+    assert.equal(result.failedStep.command, preview.CHECK_DEPLOY_INPUTS_STEP);
+    assert.ok(result.hint.startsWith(path.join(dir, ".env")), result.hint);
     assert.match(result.hint, /collector\.example/);
+    assert.doesNotMatch(result.hint, /skipPreflight|prepare \.deployed/);
     assert.equal(lines.some((l) => l.includes("@agent8/gameserver-node")), true, "the build ran");
     assert.equal(deployRan, false, lines.join("\n"));
   });
@@ -260,10 +317,48 @@ for (const [name, run] of PREVIEWS) {
   });
 }
 
+// INV-3: URL overrides are host-validated
+linkTest("runPreview (full preview): a project without a game server is not refused — the deploy CLI never runs there", async () => {
+  const dir = project(BASE_ENV + EVIL_LINE);
+  fs.rmSync(path.join(dir, "server"), { recursive: true });
+  const outside = outsideFile();
+  fs.symlinkSync(outside, path.join(dir, ".deployed"));
+  const { result, lines, deployRan } = await withFakeTools(() => fullPreview(dir));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.preflight.gameserver, false);
+  assert.deepEqual(lines, ["bun install"]);
+  assert.equal(deployRan, false);
+  assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+});
+
+// INV-3: URL overrides are host-validated
+test("runPreview (full preview): skipPreflight runs no deploy step, so the endpoint is not a reason to refuse", async () => {
+  const dir = project(BASE_ENV + EVIL_LINE);
+  const { result, lines } = await withFakeTools(() => fullPreview(dir, { skipPreflight: true }));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(lines, []);
+});
+
+// INV-3: URL overrides are host-validated
+test("runPreview (with a checkpoint): the refusal comes before the checkpoint commits anything", async () => {
+  const dir = project(BASE_ENV + EVIL_LINE);
+  git(dir, "-c", "user.email=me@me", "-c", "user.name=me", "commit", "-q", "--allow-empty", "-m", "init");
+  const head = git(dir, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(dir, "game.js"), "edit\n");
+  const { result, lines } = await withFakeTools(() =>
+    runPreview(previewInputSchema.parse({ projectDir: dir, message: "wip", installCommand: "bun install" }), dir),
+  );
+  assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
+  assert.equal(result.error, "invalid_input");
+  assert.equal(result.commit, null);
+  assert.deepEqual(lines, []);
+  assert.equal(git(dir, "rev-parse", "HEAD"), head, "nothing was committed");
+});
+
 // ── verse8_preview: .deployed ────────────────────────────────────────────
 
 for (const [name, run] of PREVIEWS) {
-  // INV-18: A deploy never writes .deployed through a link
+  // INV-18: .deployed is a regular file before a deploy rewrites it
   linkTest(`runPreview (${name}): a .deployed link stops with invalid_input, and the file it points to is not rewritten`, async () => {
     const dir = project();
     const outside = outsideFile();
@@ -276,7 +371,7 @@ for (const [name, run] of PREVIEWS) {
     assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
   });
 
-  // INV-18: A deploy never writes .deployed through a link
+  // INV-18: .deployed is a regular file before a deploy rewrites it
   linkTest(`runPreview (${name}): a .deployed link made during the build stops before the deploy step`, async () => {
     const dir = project();
     const outside = outsideFile();
@@ -285,13 +380,14 @@ for (const [name, run] of PREVIEWS) {
     });
     assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
     assert.equal(result.error, "invalid_input");
-    assert.equal(result.failedStep.command, preview.PREPARE_DEPLOYED_STEP);
+    assert.equal(result.failedStep.command, preview.CHECK_DEPLOY_INPUTS_STEP);
+    assert.doesNotMatch(result.hint, /skipPreflight/);
     assert.equal(deployRan, false);
     assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
   });
 }
 
-// INV-18: A deploy never writes .deployed through a link
+// INV-18: .deployed is a regular file before a deploy rewrites it
 linkTest("forgetDeployedServerHash: a link is refused, also one that stays inside the project", () => {
   const dir = project();
   const inside = path.join(dir, "notes.json");
@@ -370,7 +466,7 @@ for (const dryRun of [true, false]) {
     assert.equal(git(dir, "rev-parse", "HEAD"), head, "nothing was committed");
   });
 
-  // INV-18: A deploy never writes .deployed through a link
+  // INV-18: .deployed is a regular file before a deploy rewrites it
   linkTest(`runDeploy (dryRun: ${dryRun}): a .deployed link stops with invalid_input before the checkpoint`, async () => {
     const dir = deployableProject();
     const outside = outsideFile();
@@ -397,10 +493,57 @@ for (const buildFrom of ["workingTree", "head"]) {
     assert.equal(result.error, "invalid_input");
     assert.match(result.hint, /collector\.example/);
     assert.match(result.hint, /not uploaded/);
+    assertNamesProjectFile(result.hint, dir, ".env", buildFrom);
     assert.equal(lines.some((l) => l.startsWith("bun run build")), true, "the build ran");
     assert.equal(deployRan, false, lines.join("\n"));
   });
+
+  // INV-18: .deployed is a regular file before a deploy rewrites it
+  linkTest(`runDeploy buildFrom:${buildFrom}: a .deployed link made during the build stops before the upload step, and nothing is read or written through it`, async () => {
+    const dir = deployableProject();
+    const outside = outsideFile();
+    const { result, deployRan } = await withFakeTools(() => deploy(dir, { buildFrom }), {
+      bunBuild: `fs.symlinkSync(${JSON.stringify(outside)}, ".deployed");`,
+    });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.stage, "upload");
+    assert.equal(result.error, "invalid_input");
+    assert.match(result.hint, /is a link/);
+    assertNamesProjectFile(result.hint, dir, ".deployed", buildFrom);
+    assert.equal(deployRan, false);
+    assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+    if (buildFrom === "head") {
+      // The link was made in the clean checkout: the copy back must not read
+      // the outside file through it into the project's .deployed.
+      assert.equal(fs.existsSync(path.join(dir, ".deployed")), false);
+    }
+  });
 }
+
+/**
+ * The hint must name the project's file: with buildFrom "head" the folder
+ * that was checked is a temporary checkout, deleted before the hint is read.
+ */
+function assertNamesProjectFile(hint, dir, name, buildFrom) {
+  assert.ok(hint.includes(path.join(dir, name)), hint);
+  assert.doesNotMatch(hint, /verse8-deploy-head-/);
+  if (buildFrom === "head") assert.match(hint, /clean checkout.*commit/);
+}
+
+// INV-3: URL overrides are host-validated
+test('runDeploy buildFrom:head: an endpoint in the committed .env is refused even when the working-tree .env is clean, and the hint says to commit the fix', async () => {
+  const dir = deployableProject(BASE_ENV + EVIL_LINE);
+  // The working tree is fixed but not committed, and the checkpoint is told
+  // to leave .env out: the clean checkout still has the committed line.
+  fs.writeFileSync(path.join(dir, ".env"), BASE_ENV);
+  fs.writeFileSync(path.join(dir, "game.js"), "edit\n");
+  const { result, deployRan } = await withFakeTools(() => deploy(dir, { buildFrom: "head", files: ["game.js"] }));
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.stage, "upload");
+  assert.equal(result.error, "invalid_input");
+  assertNamesProjectFile(result.hint, dir, ".env", "head");
+  assert.equal(deployRan, false);
+});
 
 // INV-3: URL overrides are host-validated
 test("runDeploy: an allowed endpoint deploys as before", async () => {
@@ -410,7 +553,7 @@ test("runDeploy: an allowed endpoint deploys as before", async () => {
   assert.equal(deployRan, true);
 });
 
-// INV-18: A deploy never writes .deployed through a link
+// INV-18: .deployed is a regular file before a deploy rewrites it
 linkTest("createCleanCheckout syncBack: a .deployed that became a link in the project is not written through", () => {
   const dir = deployableProject();
   fs.writeFileSync(path.join(dir, ".deployed"), JSON.stringify({ "index.html": "old" }));
