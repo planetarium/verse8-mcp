@@ -66,8 +66,10 @@ import { RollbackJournal } from "../util/rollback.js";
  *
  * Idempotent: running on an already-attached project re-verifies files
  * without clobbering existing content (unless `overwriteAgentsDoc` is true).
- * An existing AGENTS.md / CLAUDE.md keeps its text; only the marked
- * verse8-mcp section (skills catalog) is added or refreshed (#74).
+ * An existing AGENTS.md / CLAUDE.md keeps its own text: the marked
+ * verse8-mcp section (skills catalog) is appended after a blank line or
+ * refreshed, a pre-#74 doc's unmarked catalog is replaced by it, and a
+ * missing counterpart is created as a copy (#74).
  */
 
 export const attachInputSchema = z
@@ -87,7 +89,7 @@ export const attachInputSchema = z
       .boolean()
       .default(false)
       .describe(
-        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost. Default false keeps their text and only adds or refreshes the verse8-mcp section (between its marker comments) with the skills catalog; a missing one is created as a copy of the other.",
+        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost. Default false keeps their own text: it appends (after a blank line) or refreshes the verse8-mcp section with the skills catalog between its marker comments, replaces a pre-#74 doc's unmarked catalog with that section, and creates a missing one as a copy of the other.",
       ),
     overwriteAllSkills: z
       .boolean()
@@ -260,6 +262,9 @@ export type AgentsDocName = "AGENTS.md" | "CLAUDE.md";
  * - `imports-agents` — a CLAUDE.md that only imports `@AGENTS.md`: left
  *   as is, the agent reads the section through AGENTS.md;
  * - `unreadable` — exists but is not a readable regular file: left as is;
+ * - `not-utf8` — not valid UTF-8 text (UTF-16, a legacy code page such as
+ *   CP949): left as is, since rewriting it would garble its text (a UTF-8
+ *   byte-order mark is fine and is kept);
  * - `unwritable` — not writable (read-only): left as is;
  * - `not-created` — missing, and the other doc could not be used as its
  *   source (malformed, unreadable or unwritable).
@@ -275,8 +280,27 @@ export type AgentsDocFileStatus =
   | "imports-agents"
   | "unreadable"
   | "unwritable"
+  | "not-utf8"
   | "not-created";
 export type AgentsDocFiles = Record<AgentsDocName, AgentsDocFileStatus>;
+
+/**
+ * What happened to AGENTS.md / CLAUDE.md, for tools that attach as one step
+ * of a larger flow (`verse8_new_project_confirm`, `verse8_open_project`).
+ */
+export interface AgentsDocReport {
+  status: AgentsDocStatus;
+  files: AgentsDocFiles;
+  warning?: string;
+}
+
+export function agentsDocReport(installed: ApplyAttachmentArtifactsResult): AgentsDocReport {
+  return {
+    status: installed.agentsDoc,
+    files: installed.agentsDocFiles,
+    ...(installed.agentsDocWarning ? { warning: installed.agentsDocWarning } : {}),
+  };
+}
 
 /**
  * Which vendored plugins this project gets, and why — read from the
@@ -580,10 +604,41 @@ const AGENTS_DOC_NAMES = ["AGENTS.md", "CLAUDE.md"] as const;
 type AgentsDocState =
   | { kind: "missing" }
   | { kind: "unreadable" }
-  | { kind: "file"; text: string; mode: number; real: string; writable: boolean };
+  | {
+      kind: "file";
+      /** The file's bytes, as read: what an undo writes back. */
+      bytes: Buffer;
+      /** Decoded text; "" when `utf8` is false. */
+      text: string;
+      /** False when the bytes are not UTF-8 text (see `decodeUtf8`). */
+      utf8: boolean;
+      mode: number;
+      real: string;
+      writable: boolean;
+    };
 
 function isNotFound(e: unknown): boolean {
   return (e as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
+/**
+ * The text of an agents doc, or null when its bytes are not UTF-8 text: an
+ * invalid UTF-8 sequence (a CP949 / EUC-KR file), a UTF-16 byte-order mark,
+ * or a NUL character (UTF-16 without a mark). Reading those as UTF-8 and
+ * writing them back would turn their text into U+FFFD. A UTF-8 byte-order
+ * mark is kept in the text, so it is written back unchanged.
+ */
+function decodeUtf8(bytes: Buffer): string | null {
+  if (bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))) {
+    return null;
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+  return text.includes("\0") ? null : text;
 }
 
 /**
@@ -602,7 +657,8 @@ function readAgentsDoc(writer: ProjectWriter, p: string): AgentsDocState {
   try {
     const stat = fs.statSync(p);
     if (!stat.isFile()) return { kind: "unreadable" };
-    const text = fs.readFileSync(p, "utf8");
+    const bytes = fs.readFileSync(p);
+    const text = decodeUtf8(bytes);
     // The file the path ends at, spelled under the project folder the writer
     // checks against (assertInside above proved it is inside).
     const real = fs.lstatSync(p).isSymbolicLink()
@@ -614,7 +670,15 @@ function readAgentsDoc(writer: ProjectWriter, p: string): AgentsDocState {
     } catch {
       writable = false;
     }
-    return { kind: "file", text, mode: stat.mode & 0o777, real, writable };
+    return {
+      kind: "file",
+      bytes,
+      text: text ?? "",
+      utf8: text !== null,
+      mode: stat.mode & 0o777,
+      real,
+      writable,
+    };
   } catch (e) {
     return isNotFound(e) ? { kind: "missing" } : { kind: "unreadable" };
   }
@@ -632,6 +696,8 @@ const WARNING_TEXT: Partial<Record<AgentsDocFileStatus, string>> = {
     "its verse8-mcp section markers are broken, so the skills list was not refreshed — keep exactly one `<!-- verse8-mcp:start` line and one `<!-- verse8-mcp:end -->` line after it (or delete both), then re-run verse8_attach",
   unreadable: "it exists but is not a readable file, so it was left as is",
   unwritable: "it is read-only, so the skills list in it was not refreshed — make it writable and re-run verse8_attach",
+  "not-utf8":
+    "it is not UTF-8 text (for example UTF-16 or a legacy code page such as CP949), so it was left as is and its skills list was not refreshed — save it as UTF-8 and re-run verse8_attach",
   "not-created": "it is missing and was not created, because the other doc could not be used as its source",
 };
 
@@ -680,14 +746,17 @@ function writeAgentsDoc(
     }
   } else {
     // #74: an existing doc (a web template's AGENTS.md, or the user's own)
-    // keeps its text; only the marked verse8-mcp section is added or
-    // refreshed. A missing counterpart becomes a copy, as both are written
+    // keeps its own text; the marked verse8-mcp section is appended (after a
+    // blank line) or refreshed, and a pre-#74 doc's unmarked catalog is
+    // replaced by it. A missing counterpart becomes a copy, as both are written
     // together everywhere else — Claude Code reads only CLAUDE.md.
     for (const name of AGENTS_DOC_NAMES) {
       const s = state[name];
       if (s.kind === "missing") continue;
       if (s.kind === "unreadable") {
         files[name] = "unreadable";
+      } else if (!s.utf8) {
+        files[name] = "not-utf8";
       } else if (name === "CLAUDE.md" && onlyImportsAgentsDoc(s.text)) {
         files[name] = "imports-agents";
       } else {
@@ -725,7 +794,7 @@ function writeAgentsDoc(
     if (s.kind === "file") {
       if (writtenReals.has(s.real)) continue;
       writtenReals.add(s.real);
-      journal.record(() => writer.writeFileAtomic(s.real, s.text, s.mode));
+      journal.record(() => writer.writeFileAtomic(s.real, s.bytes, s.mode));
       // Temp file + rename on the link's target: a failed write leaves the
       // user's text whole, and a link stays a link.
       writer.writeFileAtomic(s.real, content, s.mode);

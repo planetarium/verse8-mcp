@@ -4,9 +4,11 @@
  * `verse8_attach` owns only the two marker lines below and the text between
  * them. A project that already has its own agents doc — the AGENTS.md of a
  * web 3D template (`basic-3d` and its `basic-3d-*` variants), or one the
- * user wrote — keeps every other byte; attach adds the section once and
- * refreshes it in place on every later run, so the skill catalog follows
- * the installed skills without `overwriteAgentsDoc`.
+ * user wrote — keeps its own text; attach appends the section once (after
+ * a blank line, if the doc does not end in one) and refreshes it in place
+ * on every later run, so the skill catalog follows the installed skills
+ * without `overwriteAgentsDoc`. The only other change outside the section
+ * is the migration of a doc written before #74 (see `upsertManagedBlock`).
  *
  * Section content:
  *   - the skills catalog, then the active plugins' instructions — always;
@@ -146,8 +148,10 @@ function findLegacyCatalog(text: string, eol: string): { start: number; end: num
 }
 
 /**
- * Add or refresh the managed section in an existing agents doc. Text
- * outside the marker lines is returned byte for byte. A doc that does not
+ * Add or refresh the managed section in an existing agents doc. Refreshing
+ * returns the text outside the marker lines byte for byte; adding keeps the
+ * doc's text and appends a blank line (if it has none at the end) and the
+ * section. A doc that does not
  * have exactly one start and one end marker (either missing, or more than
  * one), or has the end before the start, is left as is (`malformed`)
  * rather than guessed at.

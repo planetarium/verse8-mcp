@@ -386,6 +386,50 @@ test("overwriteAgentsDoc with only AGENTS.md: AGENTS.md is overwritten, CLAUDE.m
   });
 });
 
+// ---------------------------------------------------------------- encodings
+
+test("a doc that is not UTF-8 text is left byte for byte and reported; it is not copied", () => {
+  const cases = {
+    // "# 게임\r\n" as UTF-16LE with its byte-order mark.
+    "UTF-16LE with BOM": Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("# 게임\r\n", "utf16le")]),
+    "UTF-16BE with BOM": Buffer.from([0xfe, 0xff, 0x00, 0x23, 0x00, 0x0a]),
+    "UTF-16LE without BOM": Buffer.from("# Game\n", "utf16le"),
+    // "# 한글\n" in CP949 / EUC-KR (한 = C7 D1, 글 = B1 DB): not valid UTF-8.
+    "CP949": Buffer.from([0x23, 0x20, 0xc7, 0xd1, 0xb1, 0xdb, 0x0a]),
+  };
+  for (const [label, bytes] of Object.entries(cases)) {
+    withProject({}, {}, (root) => {
+      fs.writeFileSync(path.join(root, "AGENTS.md"), bytes);
+      const r = applyAttachmentArtifacts(root, OPTS);
+      assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "not-utf8", "CLAUDE.md": "not-created" }, label);
+      assert.equal(r.agentsDoc, "skipped-existing", label);
+      assert.ok(fs.readFileSync(path.join(root, "AGENTS.md")).equals(bytes), `${label}: bytes unchanged`);
+      assert.equal(fs.existsSync(path.join(root, "CLAUDE.md")), false, label);
+      assert.match(r.agentsDocWarning, /AGENTS\.md: it is not UTF-8 text/, label);
+    });
+  }
+  // A non-UTF-8 CLAUDE.md next to a UTF-8 AGENTS.md: only AGENTS.md is updated.
+  withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
+    fs.writeFileSync(path.join(root, "CLAUDE.md"), cases.CP949);
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "not-utf8" });
+    assert.ok(fs.readFileSync(path.join(root, "CLAUDE.md")).equals(cases.CP949));
+  });
+});
+
+test("a UTF-8 doc with a byte-order mark keeps the mark and its text", () => {
+  const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+  withProject({}, {}, (root) => {
+    fs.writeFileSync(path.join(root, "AGENTS.md"), Buffer.concat([BOM, Buffer.from("# 게임\n")]));
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "copied" });
+    const bytes = fs.readFileSync(path.join(root, "AGENTS.md"));
+    assert.ok(bytes.subarray(0, 3).equals(BOM), "BOM kept");
+    assert.equal(bytes.subarray(3).toString("utf8"), `# 게임\n\n${blockFor({})}`);
+    assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "unchanged");
+  });
+});
+
 // ---------------------------------------------------------------- docs that cannot be written
 
 test("a read-only CLAUDE.md is left as is and attach still succeeds", (t) => {

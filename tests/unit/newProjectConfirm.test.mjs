@@ -241,6 +241,11 @@ test("confirm happy path: clones fixture + attaches + nextCallRequires.projectDi
       fs.existsSync(path.join(confirm.projectDir, ".verse8", "project.json")),
     );
     assert.ok(fs.existsSync(path.join(confirm.projectDir, "AGENTS.md")));
+    // #74: the attach step's agents-doc outcome reaches the tool result.
+    assert.deepEqual(confirm.agentsDoc, {
+      status: "created",
+      files: { "AGENTS.md": "created", "CLAUDE.md": "created" },
+    });
     // AC-4: token never in .verse8/project.json
     const projectJson = fs.readFileSync(
       path.join(confirm.projectDir, ".verse8", "project.json"),
