@@ -22,6 +22,7 @@ import {
 import { renderSkillsCatalog, renderPluginInstructions } from "../../dist/resources/skillCatalog.js";
 import { listSkillResources, vendorPluginsRoot } from "../../dist/resources/skills.js";
 import { selectProjectSkills } from "../../dist/resources/pluginGate.js";
+import { REPO_ROOT } from "./_repoPaths.mjs";
 
 /**
  * #74 — a project that already has AGENTS.md / CLAUDE.md (a web 3D
@@ -30,13 +31,6 @@ import { selectProjectSkills } from "../../dist/resources/pluginGate.js";
  * the section stays byte for byte, and a re-attach refreshes the section
  * instead of adding a second one.
  */
-
-// Skills in the developer's own ~/.cache/verse8/skills join the catalog
-// (listSkillResources); a throwaway home keeps the sizes and rows below to
-// the bundled skills.
-const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-agents-home-"));
-process.env.HOME = fakeHome;
-process.env.USERPROFILE = fakeHome;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.resolve(here, "..", "fixtures");
@@ -109,6 +103,19 @@ function partsFor(deps) {
 }
 const blockFor = (deps, withRules = true) => renderManagedBlock({ ...partsFor(deps), withRules });
 
+/**
+ * Like `partsFor`, but from the skills this package ships only: skills in
+ * the developer's own skill cache (listSkillResources reads it too) would
+ * make the size checks depend on the machine.
+ */
+function bundledPartsFor(deps) {
+  return withProject({}, deps, (root) => {
+    const bundled = listSkillResources().filter((s) => s.fsPath.startsWith(REPO_ROOT + path.sep));
+    const sel = selectProjectSkills(bundled, root, vendorPluginsRoot());
+    return { catalog: renderSkillsCatalog(sel.active), instructions: renderPluginInstructions(sel.plugins) };
+  });
+}
+
 // ---------------------------------------------------------------- web templates
 
 test("attach on the basic-3d template: AGENTS.md gets the section, its own text is unchanged, CLAUDE.md is a copy, project counts as attached", () => {
@@ -148,7 +155,7 @@ test("attach on the basic-3d template: AGENTS.md gets the section, its own text 
 test("size: on every web 3D template, the rules and the whole doc stay within the first 32 KiB", () => {
   assert.ok(Buffer.byteLength(AGENTS_BLOCK_RULES) <= 900, `rules are ${Buffer.byteLength(AGENTS_BLOCK_RULES)} bytes`);
   for (const t of TEMPLATES) {
-    const doc = upsertManagedBlock(templateDoc(t), partsFor(templateDeps(t))).content;
+    const doc = upsertManagedBlock(templateDoc(t), bundledPartsFor(templateDeps(t))).content;
     const rulesEnd = doc.indexOf("## Available Verse8 skills");
     assert.ok(doc.indexOf("## Verse8 rules") < rulesEnd);
     assert.ok(Buffer.byteLength(doc.slice(0, rulesEnd)) <= 32 * 1024, `${t}: rules end past 32 KiB`);
@@ -159,7 +166,7 @@ test("size: on every web 3D template, the rules and the whole doc stay within th
 test("size: the markers and catalog intro do not grow the full template past its pre-#74 size", () => {
   // Pre-#74: the catalog intro (heading through the table header) plus the
   // newline before the plugin instructions was 687 bytes, with no markers.
-  const parts = partsFor({});
+  const parts = bundledPartsFor({});
   const rows = parts.catalog.slice(parts.catalog.indexOf("|-------|---------|---------|\n") + 30);
   const overhead =
     Buffer.byteLength(renderTemplateDoc("{{SKILLS_CATALOG}}", parts)) -
