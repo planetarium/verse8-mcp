@@ -1225,25 +1225,36 @@ test("verseId description: the preview wording is on the two lookup tools only, 
   }
 });
 
-test("verse8_gameserver / verse8_deploy_status: an explicit verseId follows the rule an env-file preview verse follows", async () => {
-  for (const [schema, base] of [
-    [gameserverInputSchema, { action: "status", target: "preview" }],
-    [deployStatusInputSchema, {}],
-  ]) {
-    const parse = (verseId) => schema.safeParse({ ...base, verseId }).success;
-    assert.equal(parse("my.game"), true, "a `.` the env files may hold");
-    for (const bad of ["-x", ".", "..", "a b", "a".repeat(129)]) assert.equal(parse(bad), false, bad);
-  }
+test("verse8_gameserver preview: an explicit verseId follows the rule an env-file preview verse follows", async () => {
+  const parse = (verseId) => gameserverInputSchema.safeParse({ action: "status", target: "preview", verseId }).success;
+  assert.equal(parse("my.game"), true, "a `.` the env files may hold");
+  for (const bad of ["-x", ".", "..", "a b", "a".repeat(129)]) assert.equal(parse(bad), false, bad);
   const dir = checkpointProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n` });
-  const gw = await withFetch(() => json(200, { version: "1" }), () =>
-    runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "preview", verseId: "my.game" }), dir),
-  );
-  assert.equal(gw.result.verse, "my.game-preview", JSON.stringify(gw.result));
-  const st = await withFetch((u) => (u.pathname.startsWith("/v1/verses/") ? json(200, { version: "1" }) : json(404, { message: "Verse not found" })), () =>
-    runDeployStatus(deployStatusInputSchema.parse({ projectDir: dir, verseId: "my.game" }), dir),
-  );
-  assert.equal(st.result.ok, true, JSON.stringify(st.result));
-  assert.equal(st.result.gameServer.preview.verse, "my.game-preview");
+  for (const verseId of ["my.game", "..."]) {
+    const gw = await withFetch(() => json(200, { version: "1" }), () =>
+      runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "preview", verseId }), dir),
+    );
+    assert.equal(gw.result.verse, `${verseId}-preview`, JSON.stringify(gw.result));
+  }
+});
+
+test("production lookups keep the VERSE_ID rule for an explicit verseId: no getVerse or gateway request for `a.b` / `...`", async () => {
+  const dir = checkpointProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n` });
+  for (const verseId of ["a.b", "..."]) {
+    // verse8_deploy_status (always a production lookup): the schema refuses it…
+    assert.equal(deployStatusInputSchema.safeParse({ verseId }).success, false, verseId);
+    // …and a call that skips the schema stops before any request.
+    const st = await withFetch(() => json(200, { version: "1" }), () => runDeployStatus({ projectDir: dir, verseId }, dir));
+    assert.equal(st.result.error, "invalid_input", JSON.stringify(st.result));
+    assert.deepEqual(st.asked, [], verseId);
+    // verse8_gameserver prod: its schema allows `.` for the preview target, so
+    // the check before the request is what stops it.
+    const gw = await withFetch(() => json(200, { version: "1" }), () =>
+      runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "prod", verseId }), dir),
+    );
+    assert.equal(gw.result.error, "invalid_input", JSON.stringify(gw.result));
+    assert.deepEqual(gw.asked, [], verseId);
+  }
 });
 
 test("verse8_gameserver preview and verse8_deploy_status read the preview verse the way the preview deploy does (.env.local wins)", async () => {

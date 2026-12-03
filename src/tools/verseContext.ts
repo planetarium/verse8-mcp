@@ -34,12 +34,12 @@ export const verseIdField = z
   .describe("Verse id to act on. Defaults to VITE_AGENT8_VERSE in <projectDir>/.env.");
 
 /**
- * `verseId` for the tools that also look up the preview server
- * (verse8_gameserver, verse8_deploy_status): the same values the preview
- * deploy accepts from the env files (`isSafeCliValue`, so `.` too), at most
- * 128 characters, and never `.` or `..` alone (the gateway puts the verse into
- * one URL path segment). An explicit verse and the one read from the files
- * then follow one rule.
+ * `verseId` of verse8_gameserver, whose preview target accepts the same values
+ * the preview deploy accepts from the env files (`isSafeCliValue`, so `.`
+ * too), at most 128 characters, and never `.` or `..` alone (the gateway puts
+ * the verse into one URL path segment). Its prod target still takes VERSE_ID
+ * only: `resolveVerseContext` refuses anything else before a request.
+ * verse8_deploy_status always looks up production, so it keeps verseIdField.
  */
 export const previewVerseIdField = z
   .string()
@@ -92,10 +92,18 @@ export function resolveVerseContext(
       hint: `No verseId given and VITE_AGENT8_VERSE is absent from ${path.join(projectDir, ".env")}. Pass verseId, or projectDir of an attached verse8 project.`,
     };
   }
-  // An explicit verseId was checked by the tool's own schema (verseIdField, or
-  // previewVerseIdField on the preview lookups); the `.env` value is checked here.
-  if (!input.verseId && !VERSE_ID.test(verseId)) {
-    return { ok: false, error: "invalid_input", hint: "VITE_AGENT8_VERSE in .env contains unexpected characters." };
+  // Production lookups take VERSE_ID only, explicit or from `.env`, as before
+  // the preview lookups were loosened: verse8_gameserver's schema accepts
+  // previewVerseIdField for its preview target, so a `.` id must stop here
+  // before a production getVerse / gateway request.
+  if (!VERSE_ID.test(verseId)) {
+    return {
+      ok: false,
+      error: "invalid_input",
+      hint: input.verseId
+        ? "verseId must be letters, digits, `_` or `-` for a production lookup."
+        : "VITE_AGENT8_VERSE in .env contains unexpected characters.",
+    };
   }
   return { ok: true, projectDir, verseId, token, tokenWhere };
 }
