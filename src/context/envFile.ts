@@ -257,14 +257,16 @@ export const AGENT8_LOCK_FILE = ".agent8.lock";
 
 /**
  * A verse / account value that may be handed to `@agent8/deploy` as a flag
- * value and looked up as a verse id: inert under a Windows shell, one path
- * segment of at most 128 characters (the lookup tools' verse id rule), and
- * not starting with `-` (the CLI would read `--verse --prod` as a missing
- * value followed by another flag). Deploy and lookup use this one rule, so
- * a value one of them accepts the other does not refuse.
+ * value and looked up as a preview verse: the character set `verse8_deploy`
+ * has always accepted (inert under a Windows shell), and not starting with
+ * `-` (the CLI would read `--verse --prod` as a missing value followed by
+ * another flag). The publish deploy, the preview deploy and the preview
+ * lookups use this one rule, so a value one of them accepts the others do not
+ * refuse. `.` is allowed: the lookups encode the verse into one URL segment
+ * that always ends in `-preview`.
  */
 export function isSafeCliValue(value: string): boolean {
-  return /^[A-Za-z0-9_-]{1,128}$/.test(value) && !value.startsWith("-");
+  return /^[A-Za-z0-9_.-]+$/.test(value) && !value.startsWith("-");
 }
 
 /** Shown instead of an `.agent8.lock` value that fails `isSafeCliValue`. */

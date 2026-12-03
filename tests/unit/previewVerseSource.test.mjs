@@ -868,15 +868,16 @@ test("verse8_gameserver preview and verse8_deploy_status: an empty verse in a hi
   assert.equal(gw2.result.verse, `${ENV_VERSE}-preview`);
 });
 
-test("one value rule for the preview deploy and the preview lookup: a verse the deploy refuses is refused by the lookup too", async () => {
-  for (const bad of ["my.game", "-x", "a".repeat(129)]) {
+test("one value rule for the preview deploy and the preview lookup: both take a verse with `.`, both refuse a leading `-`", async () => {
+  for (const [verse, ok] of [["my.game", true], ["-x", false], ["a b", false]]) {
     const dir = checkpointProject({ env: "VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=0xabc-1\n" });
-    fs.writeFileSync(path.join(dir, ".env.local"), `VITE_AGENT8_VERSE=${bad}\n`);
-    assert.equal(preview.readPreviewDeployTarget(dir).ok, false, bad);
+    fs.writeFileSync(path.join(dir, ".env.local"), `VITE_AGENT8_VERSE=${verse}\n`);
+    assert.equal(preview.readPreviewDeployTarget(dir).ok, ok, verse);
     const gw = await withFetch(() => json(200, { version: "1" }), () =>
       runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "preview" }), dir),
     );
-    assert.equal(gw.result.error, "invalid_input", `${bad}: ${JSON.stringify(gw.result)}`);
+    if (ok) assert.equal(gw.result.verse, `${verse}-preview`, JSON.stringify(gw.result));
+    else assert.equal(gw.result.error, "invalid_input", `${verse}: ${JSON.stringify(gw.result)}`);
   }
 });
 
@@ -972,6 +973,14 @@ test("runDeploy dryRun: a .env verse with a trailing comment publishes the value
   const { res } = await deployDryRun(project({ env: `VITE_AGENT8_ACCOUNT=0xabc # me\nexport VITE_AGENT8_VERSE=${ENV_VERSE} # main\n` }));
   assert.equal(res.ok, true, JSON.stringify(res));
   assert.equal(res.publishBody.verseId, ENV_VERSE);
+});
+
+test("runDeploy dryRun: a .env verse with a `.` still publishes (the value rule is the one verse8_deploy had before this change)", async () => {
+  const dotted = "my.game-1700000000000";
+  const { res, asked } = await deployDryRun(project({ env: `VITE_AGENT8_ACCOUNT=0x.abc\nVITE_AGENT8_VERSE=${dotted}\n` }));
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.publishBody.verseId, dotted);
+  assert.ok(asked.length > 0, "reached the API");
 });
 
 test("runDeploy: a .env verse or account that the deploy CLI would read as a flag is refused before any network", async () => {

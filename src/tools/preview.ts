@@ -700,7 +700,7 @@ export function readPreviewDeployTarget(
     if (v.value && !isSafeCliValue(v.value)) {
       return {
         ok: false,
-        hint: `VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in ${v.file} contain unexpected characters (only letters, digits, "_" and "-", up to 128, not leading "-"), so the preview deploy cannot be pointed at the verse the client connects to. Fix the value in ${v.file}, then re-run.`,
+        hint: `VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in ${v.file} contain unexpected characters (only letters, digits, "_", "." and "-", not leading "-"), so the preview deploy cannot be pointed at the verse the client connects to. Fix the value in ${v.file}, then re-run.`,
       };
     }
   }
