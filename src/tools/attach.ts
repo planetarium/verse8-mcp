@@ -34,6 +34,7 @@ import {
 import { isSafeAbsPath } from "../util/safePath.js";
 import {
   isPathInside,
+  ProjectWriteError,
   projectWriter,
   resolveCandidates,
   resolveLoose,
@@ -89,7 +90,7 @@ export const attachInputSchema = z
       .boolean()
       .default(false)
       .describe(
-        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost. Default false keeps their own text: it appends (after a blank line) or refreshes the verse8-mcp section with the skills catalog between its marker comments, replaces a pre-#74 doc's unmarked catalog with that section, and creates a missing one as a copy of the other.",
+        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost (a doc attach cannot safely write, e.g. read-only, is left alone and reported). Default false keeps their own text: it appends (after a blank line) or refreshes the verse8-mcp section with the skills catalog between its marker comments, replaces an older verse8-mcp's unmarked skills list with that section (text after it that attach did not write is kept), and creates a missing one as a copy of the other (a CLAUDE.md that only imports @AGENTS.md is left as is; a missing AGENTS.md then gets the template).",
       ),
     overwriteAllSkills: z
       .boolean()
@@ -242,10 +243,13 @@ export interface ApplyAttachmentArtifactsResult {
 }
 
 /**
- * `created`: neither doc existed; both are now the verse8 template.
- * `overwritten`: `overwriteAgentsDoc: true` — both are the template.
- * `updated`: an existing doc kept its text and got the verse8-mcp section
- * added or refreshed, or a missing counterpart was created (#74).
+ * `created`: no doc existed; the missing ones are now the verse8 template.
+ * `overwritten`: `overwriteAgentsDoc: true` and at least one doc was
+ * rewritten as the template — a doc left alone keeps its own per-file
+ * status (`unreadable`, `unwritable`, `refused-link`, …).
+ * `updated`: an existing doc kept its own text and got the verse8-mcp
+ * section added, refreshed or migrated, or a missing counterpart was
+ * created (#74).
  * `skipped-existing`: nothing was written.
  */
 export type AgentsDocStatus = "created" | "skipped-existing" | "overwritten" | "updated";
@@ -255,19 +259,30 @@ export type AgentsDocName = "AGENTS.md" | "CLAUDE.md";
  * - `created` / `overwritten` — the file is now the verse8 template (it
  *   was missing / it existed);
  * - `section-added` / `section-updated` — only the marked section changed;
+ * - `section-migrated` — a doc written before #74: its unmarked catalog was
+ *   replaced by the section (text after the old table that is not today's
+ *   plugin instructions is kept, with a warning);
  * - `copied` — the file was missing and is now a copy of the other;
  * - `unchanged` — already current;
- * - `malformed-section` — not exactly one start and one end marker
- *   (missing, or more than one), or the end before the start: left as is;
+ * - `malformed-section` — one marker without the other, more than one of
+ *   either, or the end before the start: left as is;
+ * - `legacy-catalog` — an unmarked catalog from before #74 that does not
+ *   have the shape attach wrote: left as is;
+ * - `unclosed-code-block` — the doc ends inside a fenced code block, so an
+ *   appended section would be code: left as is;
  * - `imports-agents` — a CLAUDE.md that only imports `@AGENTS.md`: left
  *   as is, the agent reads the section through AGENTS.md;
  * - `unreadable` — exists but is not a readable regular file: left as is;
+ * - `refused-link` — a link that leads out of the project (or into its `.git` folder): not read, left
+ *   as is (INV-14);
+ * - `dangling-link` — a link to a file that does not exist (other than the
+ *   other agents doc): left as is;
  * - `not-utf8` — not valid UTF-8 text (UTF-16, a legacy code page such as
  *   CP949): left as is, since rewriting it would garble its text (a UTF-8
  *   byte-order mark is fine and is kept);
  * - `unwritable` — not writable (read-only): left as is;
  * - `not-created` — missing, and the other doc could not be used as its
- *   source (malformed, unreadable or unwritable).
+ *   source (any of the left-as-is states above).
  */
 export type AgentsDocFileStatus =
   | "created"
@@ -275,10 +290,15 @@ export type AgentsDocFileStatus =
   | "copied"
   | "section-added"
   | "section-updated"
+  | "section-migrated"
   | "unchanged"
   | "malformed-section"
+  | "legacy-catalog"
+  | "unclosed-code-block"
   | "imports-agents"
   | "unreadable"
+  | "refused-link"
+  | "dangling-link"
   | "unwritable"
   | "not-utf8"
   | "not-created";
@@ -604,6 +624,12 @@ const AGENTS_DOC_NAMES = ["AGENTS.md", "CLAUDE.md"] as const;
 type AgentsDocState =
   | { kind: "missing" }
   | { kind: "unreadable" }
+  /** A link that leads out of the project: never read (INV-14). */
+  | { kind: "refused-link" }
+  /** A link to a missing file that is not the other agents doc. */
+  | { kind: "dangling" }
+  /** A link to the other agents doc, which does not exist yet. */
+  | { kind: "alias" }
   | {
       kind: "file";
       /** The file's bytes, as read: what an undo writes back. */
@@ -642,20 +668,36 @@ function decodeUtf8(bytes: Buffer): string | null {
 }
 
 /**
- * Read one agents doc. Only a path that does not exist counts as missing
- * (a dangling link inside the project too: writing through it is checked
- * later). A link out of the project is refused before it is read, so
- * outside content is never copied in (INV-14).
+ * Read one agents doc. Only a path that does not exist at all counts as
+ * missing. A link out of the project is reported, never read, so outside
+ * content is neither copied in nor kept for an undo (INV-14). A link to a
+ * missing file is reported too, unless it points at the other agents doc
+ * (`otherPath`), which attach is about to write.
  */
-function readAgentsDoc(writer: ProjectWriter, p: string): AgentsDocState {
+function readAgentsDoc(writer: ProjectWriter, p: string, otherPath: string): AgentsDocState {
+  let lst: fs.Stats;
   try {
-    fs.lstatSync(p);
+    lst = fs.lstatSync(p);
   } catch (e) {
     return isNotFound(e) ? { kind: "missing" } : { kind: "unreadable" };
   }
-  writer.assertInside(p);
   try {
-    const stat = fs.statSync(p);
+    writer.assertInside(p);
+  } catch (e) {
+    if (e instanceof ProjectWriteError) return { kind: "refused-link" };
+    throw e;
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(p);
+  } catch (e) {
+    if (!isNotFound(e)) return { kind: "unreadable" };
+    if (lst.isSymbolicLink() && path.resolve(path.dirname(p), fs.readlinkSync(p)) === otherPath) {
+      return { kind: "alias" };
+    }
+    return { kind: "dangling" };
+  }
+  try {
     if (!stat.isFile()) return { kind: "unreadable" };
     const bytes = fs.readFileSync(p);
     const text = decodeUtf8(bytes);
@@ -679,8 +721,8 @@ function readAgentsDoc(writer: ProjectWriter, p: string): AgentsDocState {
       real,
       writable,
     };
-  } catch (e) {
-    return isNotFound(e) ? { kind: "missing" } : { kind: "unreadable" };
+  } catch {
+    return { kind: "unreadable" };
   }
 }
 
@@ -688,12 +730,25 @@ const BLOCK_STATUS: Record<ManagedBlockAction, AgentsDocFileStatus> = {
   added: "section-added",
   updated: "section-updated",
   unchanged: "unchanged",
+  migrated: "section-migrated",
+  "migrated-kept-text": "section-migrated",
   malformed: "malformed-section",
+  "legacy-unrecognized": "legacy-catalog",
+  "unclosed-fence": "unclosed-code-block",
 };
+
+/** Actions after which the doc can be the source of a missing counterpart. */
+const COPY_SOURCE: AgentsDocFileStatus[] = ["section-added", "section-updated", "section-migrated", "unchanged"];
 
 const WARNING_TEXT: Partial<Record<AgentsDocFileStatus, string>> = {
   "malformed-section":
     "its verse8-mcp section markers are broken, so the skills list was not refreshed — keep exactly one `<!-- verse8-mcp:start` line and one `<!-- verse8-mcp:end -->` line after it (or delete both), then re-run verse8_attach",
+  "legacy-catalog":
+    "it has a skills list from an older verse8-mcp that attach could not tell apart from your own text, so it was left as is — delete that list (from `## Available Verse8 skills` up to the next verse8 heading) and re-run verse8_attach",
+  "unclosed-code-block":
+    "it ends inside a code block (a ``` or ~~~ fence that is never closed), so the skills list was not added — close the code block and re-run verse8_attach",
+  "refused-link": "it is a link that leads outside the project (or into its .git folder), so it was not read or changed",
+  "dangling-link": "it is a link to a file that does not exist, so it was left as is",
   unreadable: "it exists but is not a readable file, so it was left as is",
   unwritable: "it is read-only, so the skills list in it was not refreshed — make it writable and re-run verse8_attach",
   "not-utf8":
@@ -714,10 +769,19 @@ function writeAgentsDoc(
     "CLAUDE.md": path.join(projectDir, "CLAUDE.md"),
   };
   const state: Record<AgentsDocName, AgentsDocState> = {
-    "AGENTS.md": readAgentsDoc(writer, paths["AGENTS.md"]),
-    "CLAUDE.md": readAgentsDoc(writer, paths["CLAUDE.md"]),
+    "AGENTS.md": readAgentsDoc(writer, paths["AGENTS.md"], paths["CLAUDE.md"]),
+    "CLAUDE.md": readAgentsDoc(writer, paths["CLAUDE.md"], paths["AGENTS.md"]),
   };
-  const existsAny = AGENTS_DOC_NAMES.some((n) => state[n].kind !== "missing");
+  // A broken link is not a doc to keep or refresh, but it is not a missing
+  // file either: it is left alone (or, pointing at the other doc, follows it).
+  const existsAny = AGENTS_DOC_NAMES.some((n) =>
+    ["file", "unreadable", "refused-link"].includes(state[n].kind),
+  );
+  const leftAlone: Partial<Record<AgentsDocState["kind"], AgentsDocFileStatus>> = {
+    unreadable: "unreadable",
+    "refused-link": "refused-link",
+    dangling: "dangling-link",
+  };
   // Active plugins' instructions follow the catalog, as the container
   // appends them after its base instructions.
   const parts = {
@@ -738,11 +802,16 @@ function writeAgentsDoc(
     }
   };
 
+  const otherOf = (name: AgentsDocName): AgentsDocName => (name === "AGENTS.md" ? "CLAUDE.md" : "AGENTS.md");
+  /** Docs migrated from before #74 whose text after the old table was kept. */
+  const keptText: AgentsDocName[] = [];
+
   if (!existsAny || overwrite) {
     for (const name of AGENTS_DOC_NAMES) {
       const s = state[name];
-      if (s.kind === "unreadable") files[name] = "unreadable";
-      else settle(name, s, template(), s.kind === "missing" ? "created" : "overwritten");
+      const alone = leftAlone[s.kind];
+      if (alone) files[name] = alone;
+      else if (s.kind !== "alias") settle(name, s, template(), s.kind === "missing" ? "created" : "overwritten");
     }
   } else {
     // #74: an existing doc (a web template's AGENTS.md, or the user's own)
@@ -752,25 +821,27 @@ function writeAgentsDoc(
     // together everywhere else — Claude Code reads only CLAUDE.md.
     for (const name of AGENTS_DOC_NAMES) {
       const s = state[name];
-      if (s.kind === "missing") continue;
-      if (s.kind === "unreadable") {
-        files[name] = "unreadable";
+      const alone = leftAlone[s.kind];
+      if (alone) {
+        files[name] = alone;
+      } else if (s.kind !== "file") {
+        continue; // missing / alias: handled below
       } else if (!s.utf8) {
         files[name] = "not-utf8";
       } else if (name === "CLAUDE.md" && onlyImportsAgentsDoc(s.text)) {
         files[name] = "imports-agents";
       } else {
         const r = upsertManagedBlock(s.text, parts);
-        if (r.action === "malformed") files[name] = "malformed-section";
+        if (r.content === s.text && r.action !== "unchanged") files[name] = BLOCK_STATUS[r.action];
         else settle(name, s, r.content, BLOCK_STATUS[r.action]);
+        if (r.action === "migrated-kept-text") keptText.push(name);
       }
     }
-    const usable: AgentsDocFileStatus[] = ["section-added", "section-updated", "unchanged"];
     for (const name of AGENTS_DOC_NAMES) {
       if (state[name].kind !== "missing") continue;
-      const other: AgentsDocName = name === "AGENTS.md" ? "CLAUDE.md" : "AGENTS.md";
+      const other = otherOf(name);
       const os = state[other];
-      if (os.kind === "file" && usable.includes(files[other])) {
+      if (os.kind === "file" && COPY_SOURCE.includes(files[other])) {
         next[name] = next[other] ?? os.text;
         files[name] = "copied";
       } else if (files[other] === "imports-agents") {
@@ -781,6 +852,10 @@ function writeAgentsDoc(
         files[name] = "not-created";
       }
     }
+  }
+  // A link to the other doc gets whatever that doc got.
+  for (const name of AGENTS_DOC_NAMES) {
+    if (state[name].kind === "alias") files[name] = files[otherOf(name)] ?? "not-created";
   }
 
   // CLAUDE.md may be a link to AGENTS.md: write that file once.
@@ -808,13 +883,18 @@ function writeAgentsDoc(
   const problems = AGENTS_DOC_NAMES.filter((n) => WARNING_TEXT[files[n]]).map(
     (n) => `${n}: ${WARNING_TEXT[files[n]]}.`,
   );
-  const status: AgentsDocStatus = !existsAny
-    ? "created"
-    : overwrite
-      ? "overwritten"
-      : wrote
-        ? "updated"
-        : "skipped-existing";
+  for (const n of keptText) {
+    problems.push(
+      `${n}: its skills list from an older verse8-mcp was replaced by the section, but the text after that list did not match today's plugin instructions and was kept after the section — review it (it may repeat older plugin instructions).`,
+    );
+  }
+  const status: AgentsDocStatus = !wrote
+    ? "skipped-existing"
+    : !existsAny
+      ? "created"
+      : overwrite
+        ? "overwritten"
+        : "updated";
   return { status, files, ...(problems.length > 0 ? { warning: problems.join(" ") } : {}) };
 }
 

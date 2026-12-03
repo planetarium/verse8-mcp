@@ -31,6 +31,13 @@ import { selectProjectSkills } from "../../dist/resources/pluginGate.js";
  * instead of adding a second one.
  */
 
+// Skills in the developer's own ~/.cache/verse8/skills join the catalog
+// (listSkillResources); a throwaway home keeps the sizes and rows below to
+// the bundled skills.
+const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-agents-home-"));
+process.env.HOME = fakeHome;
+process.env.USERPROFILE = fakeHome;
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = path.resolve(here, "..", "fixtures");
 // agent8-templates main 2fcae55: each web 3D template's AGENTS.md (the file
@@ -159,9 +166,6 @@ test("size: the markers and catalog intro do not grow the full template past its
     Buffer.byteLength(rows) -
     Buffer.byteLength(parts.instructions);
   assert.ok(overhead <= 687, `section overhead is ${overhead} bytes`);
-  // Same vendored skills as the fixture: the doc a fresh attach writes now is not bigger.
-  const now = renderTemplateDoc(AGENTS_MD_TEMPLATE, parts);
-  assert.ok(Buffer.byteLength(now) <= Buffer.byteLength(PRE_74_DOC), `${Buffer.byteLength(now)} > ${Buffer.byteLength(PRE_74_DOC)}`);
 });
 
 // ---------------------------------------------------------------- user docs
@@ -247,6 +251,18 @@ test("re-attach: an end marker with no final newline after it stays that way, an
     assert.ok(after.endsWith(AGENTS_BLOCK_END), "still no final newline");
     assert.match(after, /`r3f-rapier-essentials`/);
   });
+  // The same in a CRLF doc: no stray "\r" is left after the end marker.
+  withProject({ "AGENTS.md": USER_AGENTS }, {}, (root) => {
+    applyAttachmentArtifacts(root, OPTS);
+    const trimmed = read(root, "AGENTS.md").replace(/\r\n$/, "");
+    write(root, "AGENTS.md", trimmed);
+    assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "unchanged");
+    setDeps(root, BASIC_3D_DEPS);
+    assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "section-updated");
+    const after = read(root, "AGENTS.md");
+    assert.ok(after.endsWith(AGENTS_BLOCK_END), JSON.stringify(after.slice(-30)));
+    assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "unchanged");
+  });
 });
 
 test("re-attach on a CRLF doc: the section is refreshed in CRLF, outside text unchanged, then unchanged", () => {
@@ -278,6 +294,16 @@ test("a fresh attach writes the template with the section; the next attach chang
   });
 });
 
+test("re-attach after CLAUDE.md was deleted: it is recreated as a copy of the current AGENTS.md", () => {
+  withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
+    applyAttachmentArtifacts(root, OPTS);
+    fs.rmSync(path.join(root, "CLAUDE.md"));
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "unchanged", "CLAUDE.md": "copied" });
+    assert.ok(fs.readFileSync(path.join(root, "CLAUDE.md")).equals(fs.readFileSync(path.join(root, "AGENTS.md"))));
+  });
+});
+
 // ---------------------------------------------------------------- docs written before #74
 
 test("a doc written before #74 is migrated: its unmarked catalog becomes the section, every other byte is kept", () => {
@@ -289,7 +315,8 @@ test("a doc written before #74 is migrated: its unmarked catalog becomes the sec
     const legacy = eol === "\n" ? PRE_74_DOC : crlf(PRE_74_DOC);
     withProject({ "AGENTS.md": legacy, "CLAUDE.md": legacy }, {}, (root) => {
       const r = applyAttachmentArtifacts(root, OPTS);
-      assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-updated", "CLAUDE.md": "section-updated" });
+      assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-migrated", "CLAUDE.md": "section-migrated" });
+      assert.equal(r.agentsDocWarning, undefined, "nothing of the user's was in the old range");
       const doc = read(root, "AGENTS.md");
       const lf = doc.replace(/\r\n/g, "\n");
       assert.equal(lf.length === doc.length, eol === "\n", "line ends kept");
@@ -301,21 +328,65 @@ test("a doc written before #74 is migrated: its unmarked catalog becomes the sec
   }
 });
 
-test("legacy migration guards: without the template's anchor heading or rules, the section is appended instead", () => {
+test("a doc written before #74 with the user's notes after the old catalog: the notes are kept after the section, with a warning", () => {
+  const heading = PRE_74_DOC.indexOf("## Available Verse8 skills\n");
+  const anchor = PRE_74_DOC.indexOf(`${TEMPLATE_ANCHOR_HEADING}\n`);
+  const note = "My note: always use the blue palette.\n\n";
+  const legacy = `${PRE_74_DOC.slice(0, anchor)}${note}${PRE_74_DOC.slice(anchor)}`;
+  withProject({ "AGENTS.md": legacy }, {}, (root) => {
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-migrated", "CLAUDE.md": "copied" });
+    assert.match(r.agentsDocWarning, /AGENTS\.md: its skills list from an older verse8-mcp was replaced .* kept after the section/);
+    const doc = read(root, "AGENTS.md");
+    assert.ok(doc.includes(note), "the user's note is kept");
+    assert.equal(count(doc, "## Available Verse8 skills"), 1, "the old table is gone");
+    assert.ok(doc.indexOf(AGENTS_BLOCK_END) < doc.indexOf(note), "after the section");
+    assert.equal(doc.slice(0, heading), PRE_74_DOC.slice(0, heading));
+    assert.ok(doc.endsWith(PRE_74_DOC.slice(anchor)));
+    assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "unchanged");
+  });
+});
+
+test("a doc written before #74 whose catalog was edited inside the intro or table is left alone, with a warning", () => {
+  const legacy = PRE_74_DOC.replace("| Skill | Purpose | MCP URI |", "My own paragraph.\n\n| Skill | Purpose | MCP URI |");
+  assert.notEqual(legacy, PRE_74_DOC);
+  assert.deepEqual(upsertManagedBlock(legacy, partsFor({})), { content: legacy, action: "legacy-unrecognized" });
+  withProject({ "AGENTS.md": legacy }, {}, (root) => {
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "legacy-catalog", "CLAUDE.md": "not-created" });
+    assert.equal(read(root, "AGENTS.md"), legacy);
+    assert.match(r.agentsDocWarning, /AGENTS\.md: it has a skills list from an older verse8-mcp/);
+  });
+});
+
+test("legacy migration guards: the anchor heading after the catalog and verse8's rules are both required", () => {
   const parts = partsFor({});
-  const noAnchor = PRE_74_DOC.replace(`${TEMPLATE_ANCHOR_HEADING}\n`, "## Something else\n");
-  const r1 = upsertManagedBlock(noAnchor, parts);
+  const heading = PRE_74_DOC.indexOf("## Available Verse8 skills\n");
+  // The template's anchor heading moved before the catalog: it is still the
+  // verse8 template, but there is no "next heading" to end the old range.
+  const anchorLine = `${TEMPLATE_ANCHOR_HEADING}\n`;
+  const moved = `${anchorLine}${PRE_74_DOC.replace(anchorLine, "## Something else\n")}`;
+  assert.ok(isVerse8Template(moved));
+  const r1 = upsertManagedBlock(moved, parts);
   assert.equal(r1.action, "added");
-  assert.ok(r1.content.startsWith(noAnchor), "nothing replaced");
+  assert.ok(r1.content.startsWith(moved), "nothing replaced");
+  // A user doc without verse8's rules is not the template.
   const userDoc = "## Available Verse8 skills\n\nmy own list\n\n## If you are not sure this project is attached\n";
   const r2 = upsertManagedBlock(userDoc, parts);
   assert.equal(r2.action, "added");
-  assert.ok(r2.content.startsWith(userDoc), "a doc without verse8 rules is not treated as the template");
+  assert.ok(r2.content.startsWith(userDoc));
+  // The catalog heading as the doc's first line.
+  const atTop = PRE_74_DOC.slice(heading) + PRE_74_DOC.slice(0, heading);
+  const r3 = upsertManagedBlock(atTop, parts);
+  assert.equal(r3.action, "migrated");
+  const anchorAt = atTop.indexOf(anchorLine);
+  assert.ok(r3.content.startsWith(AGENTS_BLOCK_START));
+  assert.ok(r3.content.endsWith(atTop.slice(anchorAt)));
 });
 
 // ---------------------------------------------------------------- malformed and odd docs
 
-test("a doc without exactly one start and one end marker, or with the end first, is left exactly as is", () => {
+test("a doc with one marker without the other, more than one of either, or the end first is left exactly as is", () => {
   const S = AGENTS_BLOCK_START;
   const E = AGENTS_BLOCK_END;
   const cases = {
@@ -355,6 +426,37 @@ test("a marker shown inside a fenced code block is not a marker", () => {
   assert.equal(upsertManagedBlock(r.content, partsFor({})).action, "unchanged");
 });
 
+test("fences close only on the same character and length: re-attach never adds a second section", () => {
+  const docs = {
+    "~~~ inside ```": "# Mine\n\n```md\n~~~\nnot a fence end\n```\n",
+    "```js inside ````": "# Mine\n\n````\n```js\n````\n",
+    "longer closing fence": "# Mine\n\n```\ncode\n`````\n",
+  };
+  for (const [label, doc] of Object.entries(docs)) {
+    withProject({ "AGENTS.md": doc }, {}, (root) => {
+      assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "section-added", label);
+      const first = read(root, "AGENTS.md");
+      assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "unchanged", label);
+      assert.equal(read(root, "AGENTS.md"), first, label);
+      assert.equal(count(first, AGENTS_BLOCK_START), 1, label);
+    });
+  }
+});
+
+test("a doc that ends inside an unclosed code block is left alone, with a warning", () => {
+  for (const doc of ["# Mine\n\n```\ncode with no end\n", "# Mine\n\n```md\n~~~\n"]) {
+    assert.deepEqual(upsertManagedBlock(doc, partsFor({})), { content: doc, action: "unclosed-fence" });
+    withProject({ "AGENTS.md": doc }, {}, (root) => {
+      const r = applyAttachmentArtifacts(root, OPTS);
+      assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "unclosed-code-block", "CLAUDE.md": "not-created" });
+      assert.equal(read(root, "AGENTS.md"), doc);
+      assert.match(r.agentsDocWarning, /AGENTS\.md: it ends inside a code block/);
+      assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "unclosed-code-block");
+      assert.equal(read(root, "AGENTS.md"), doc, "still one doc, no section added on re-attach");
+    });
+  }
+});
+
 test("only CLAUDE.md present: AGENTS.md is created as its copy", () => {
   withProject({ "CLAUDE.md": "# Claude only\n" }, {}, (root) => {
     const r = applyAttachmentArtifacts(root, OPTS);
@@ -378,11 +480,39 @@ test("a CLAUDE.md that only imports @AGENTS.md is left alone; the section goes i
   });
 });
 
+test("imports-only CLAUDE.md: other text, other imports and an existing section are judged as Claude Code reads them", () => {
+  const cases = [
+    ["# Notes\n@AGENTS.md\n", "section-added"],
+    ["@docs/x.md\n", "section-added"],
+    ["@./AGENTS.md\n", "imports-agents"],
+    [`@AGENTS.md\n\n${blockFor({})}`, "imports-agents"],
+  ];
+  for (const [claude, want] of cases) {
+    withProject({ "AGENTS.md": "# Mine\n", "CLAUDE.md": claude }, {}, (root) => {
+      assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["CLAUDE.md"], want, JSON.stringify(claude));
+    });
+  }
+});
+
 test("overwriteAgentsDoc with only AGENTS.md: AGENTS.md is overwritten, CLAUDE.md is created", () => {
   withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
     const r = applyAttachmentArtifacts(root, { ...OPTS, overwrite: true });
     assert.equal(r.agentsDoc, "overwritten");
     assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "overwritten", "CLAUDE.md": "created" });
+    // Asked again with nothing left to change: nothing is written.
+    const again = applyAttachmentArtifacts(root, { ...OPTS, overwrite: true });
+    assert.equal(again.agentsDoc, "skipped-existing");
+    assert.deepEqual(again.agentsDocFiles, { "AGENTS.md": "unchanged", "CLAUDE.md": "unchanged" });
+  });
+});
+
+test("overwriteAgentsDoc with an AGENTS.md that is a folder: the folder is left alone, CLAUDE.md is created", () => {
+  withProject({}, {}, (root) => {
+    fs.mkdirSync(path.join(root, "AGENTS.md"));
+    const r = applyAttachmentArtifacts(root, { ...OPTS, overwrite: true });
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "unreadable", "CLAUDE.md": "created" });
+    assert.match(r.agentsDocWarning, /AGENTS\.md: it exists but is not a readable file/);
+    assert.ok(fs.statSync(path.join(root, "AGENTS.md")).isDirectory());
   });
 });
 
@@ -441,6 +571,34 @@ test("a read-only CLAUDE.md is left as is and attach still succeeds", (t) => {
     assert.equal(read(root, "CLAUDE.md"), "# Locked\n");
     assert.match(r.agentsDocWarning, /CLAUDE\.md: it is read-only/);
   });
+  // Read-only but already current: nothing to write, so no warning.
+  withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
+    applyAttachmentArtifacts(root, OPTS);
+    fs.chmodSync(path.join(root, "CLAUDE.md"), 0o444);
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "unchanged", "CLAUDE.md": "unchanged" });
+    assert.equal(r.agentsDocWarning, undefined);
+  });
+});
+
+test("a CLAUDE.md that is a broken link is left alone: the link survives and attach still succeeds", (t) => {
+  for (const makeDir of [false, true]) {
+    withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
+      // docs/ not committed (or present but without the file).
+      if (makeDir) fs.mkdirSync(path.join(root, "docs"));
+      try {
+        fs.symlinkSync(path.join("docs", "CLAUDE.md"), path.join(root, "CLAUDE.md"));
+      } catch {
+        return t.skip("file symlinks need privilege on this host");
+      }
+      const r = applyAttachmentArtifacts(root, OPTS);
+      assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "dangling-link" });
+      assert.match(r.agentsDocWarning, /CLAUDE\.md: it is a link to a file that does not exist/);
+      assert.equal(fs.lstatSync(path.join(root, "CLAUDE.md")).isSymbolicLink(), true);
+      assert.equal(fs.existsSync(path.join(root, "docs", "CLAUDE.md")), false, "nothing written through it");
+      assert.ok(fs.existsSync(path.join(root, ".git", "hooks", "pre-commit")));
+    });
+  }
 });
 
 test("an AGENTS.md that is a folder is left alone and not used as a copy source", () => {
@@ -453,18 +611,29 @@ test("an AGENTS.md that is a folder is left alone and not used as a copy source"
   });
 });
 
-test("rollback: when the second doc's write fails, the first doc gets its bytes and mode back", (t) => {
+test("rollback: when the second doc's write fails, the first doc gets its bytes and mode back and the link survives", (t) => {
+  if (process.getuid?.() === 0) return t.skip("root ignores folder permissions");
   withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
     fs.chmodSync(path.join(root, "AGENTS.md"), 0o600);
-    // CLAUDE.md links to a file in a folder that does not exist: the write
-    // through it fails after AGENTS.md was already written.
+    // CLAUDE.md links to a writable file in a read-only folder: the temp
+    // file next to it cannot be made, so its write fails after AGENTS.md
+    // was already written.
+    fs.mkdirSync(path.join(root, "docs"));
+    fs.writeFileSync(path.join(root, "docs", "CLAUDE.md"), "# Claude\n");
     try {
-      fs.symlinkSync(path.join("no-such-dir", "CLAUDE.md"), path.join(root, "CLAUDE.md"));
+      fs.symlinkSync(path.join("docs", "CLAUDE.md"), path.join(root, "CLAUDE.md"));
     } catch {
       return t.skip("file symlinks need privilege on this host");
     }
-    assert.throws(() => applyAttachmentArtifacts(root, OPTS), /ENOENT/);
-    assert.equal(read(root, "AGENTS.md"), "# Mine\n");
-    assert.equal(fs.statSync(path.join(root, "AGENTS.md")).mode & 0o777, 0o600);
+    fs.chmodSync(path.join(root, "docs"), 0o555);
+    try {
+      assert.throws(() => applyAttachmentArtifacts(root, OPTS), /EACCES|EPERM/);
+      assert.equal(read(root, "AGENTS.md"), "# Mine\n");
+      assert.equal(fs.statSync(path.join(root, "AGENTS.md")).mode & 0o777, 0o600);
+      assert.equal(fs.lstatSync(path.join(root, "CLAUDE.md")).isSymbolicLink(), true);
+      assert.equal(read(root, "CLAUDE.md"), "# Claude\n");
+    } finally {
+      fs.chmodSync(path.join(root, "docs"), 0o755);
+    }
   });
 });

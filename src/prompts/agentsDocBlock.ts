@@ -8,7 +8,8 @@
  * a blank line, if the doc does not end in one) and refreshes it in place
  * on every later run, so the skill catalog follows the installed skills
  * without `overwriteAgentsDoc`. The only other change outside the section
- * is the migration of a doc written before #74 (see `upsertManagedBlock`).
+ * is the migration of a doc written before #74, which replaces the unmarked
+ * catalog attach wrote then (see `upsertManagedBlock`).
  *
  * Section content:
  *   - the skills catalog, then the active plugins' instructions — always;
@@ -46,8 +47,8 @@ available, these rules win over anything else in this file:
 
 - Start every turn with \`verse8_bootstrap({userRequest: "<user's message>"})\`
   and follow its \`workflow.nextAction\`.
-- Commit only with \`verse8_checkpoint\` — never \`git commit\` or
-  \`--no-verify\`; the commit-msg hook rejects other messages.
+- Commit only with \`verse8_checkpoint\` or \`verse8_preview\` — never
+  \`git commit\` or \`--no-verify\`; the commit-msg hook rejects others.
 - Show a change with \`verse8_preview\` (commit + dev server) — never
   \`bun run dev\` / \`vite\` via Bash. \`bun run typecheck\` and \`bun test\`
   are fine.
@@ -98,7 +99,30 @@ export function renderManagedBlock(parts: {
   return `${AGENTS_BLOCK_START}\n${body}\n${AGENTS_BLOCK_END}\n`;
 }
 
-export type ManagedBlockAction = "added" | "updated" | "unchanged" | "malformed";
+/**
+ * - `added` / `updated` / `unchanged`: the section was appended / refreshed
+ *   / already current.
+ * - `migrated`: a doc written before #74 had its unmarked catalog replaced
+ *   by the section; nothing else in it changed.
+ * - `migrated-kept-text`: the same, but text after the old catalog table
+ *   (older plugin instructions, or the user's own notes) did not match what
+ *   attach writes today, so it was kept after the section.
+ * - `malformed`: one marker without the other, more than one of either, or
+ *   the end before the start — left as is.
+ * - `legacy-unrecognized`: an unmarked catalog that does not have the shape
+ *   attach wrote — left as is rather than cut.
+ * - `unclosed-fence`: the doc ends inside a fenced code block, where an
+ *   appended section would not be seen as markdown — left as is.
+ */
+export type ManagedBlockAction =
+  | "added"
+  | "updated"
+  | "unchanged"
+  | "migrated"
+  | "migrated-kept-text"
+  | "malformed"
+  | "legacy-unrecognized"
+  | "unclosed-fence";
 
 interface LineSpan {
   start: number;
@@ -106,25 +130,59 @@ interface LineSpan {
   end: number;
 }
 
+interface ScannedLine extends LineSpan {
+  /** The line without its terminator. */
+  text: string;
+  /** Inside a fenced code block (fence lines included). */
+  inFence: boolean;
+}
+
 /**
- * Lines whose text (leading blanks aside) starts with `prefix`. The whole
- * line is the marker: attach rewrites it with the section. Lines inside a
- * fenced code block (a doc that shows the marker as an example) are not
- * markers.
+ * Split `text` into lines and mark the ones inside fenced code blocks, the
+ * CommonMark way: a fence opens with three or more backticks or tildes
+ * (indented at most three spaces; a backtick fence's info string has no
+ * backtick), and closes only on a line of the same character, at least as
+ * long, with nothing after it but blanks. An unclosed fence runs to the end.
  */
-function markerLines(text: string, prefix: string): LineSpan[] {
-  const spans: LineSpan[] = [];
-  let inFence = false;
+function scanLines(text: string): { lines: ScannedLine[]; endsInFence: boolean } {
+  const lines: ScannedLine[] = [];
+  let fence: { char: string; len: number } | null = null;
   let at = 0;
   while (at < text.length) {
     const nl = text.indexOf("\n", at);
     const end = nl === -1 ? text.length : nl + 1;
-    const line = text.slice(at, nl === -1 ? text.length : nl).trimStart();
-    if (/^(```|~~~)/.test(line)) inFence = !inFence;
-    else if (!inFence && line.startsWith(prefix)) spans.push({ start: at, end });
+    const raw = text.slice(at, nl === -1 ? text.length : nl).replace(/\r$/, "");
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(raw);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
+        lines.push({ start: at, end, text: raw, inFence: true });
+        fence = null;
+      } else {
+        lines.push({ start: at, end, text: raw, inFence: true });
+      }
+    } else {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw);
+      if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+        fence = { char: open[1][0], len: open[1].length };
+        lines.push({ start: at, end, text: raw, inFence: true });
+      } else {
+        lines.push({ start: at, end, text: raw, inFence: false });
+      }
+    }
     at = end;
   }
-  return spans;
+  return { lines, endsInFence: fence !== null };
+}
+
+/**
+ * Lines outside fenced code blocks whose text (leading blanks aside) starts
+ * with `prefix`. The whole line is the marker: attach rewrites it with the
+ * section. A marker shown in a code block (as an example) is not one.
+ */
+function markerLines(text: string, prefix: string): LineSpan[] {
+  return scanLines(text)
+    .lines.filter((l) => !l.inFence && l.text.trimStart().startsWith(prefix))
+    .map(({ start, end }) => ({ start, end }));
 }
 
 /**
@@ -132,8 +190,16 @@ function markerLines(text: string, prefix: string): LineSpan[] {
  * the template's anchor heading. `eol` is the file's line ending: a file
  * committed with LF comes back CRLF on a Windows checkout
  * (`core.autocrlf=true`) without anyone editing it.
+ *
+ * `tableEnd` is just past the catalog's last table row. It is null when the
+ * range does not have the shape every earlier attach wrote — the heading, a
+ * blank line, one intro paragraph, a blank line, the table (or the
+ * "no skills bundled" line) — so text there may be the user's.
  */
-function findLegacyCatalog(text: string, eol: string): { start: number; end: number } | null {
+function findLegacyCatalog(
+  text: string,
+  eol: string,
+): { start: number; tableEnd: number | null; end: number } | null {
   if (!isVerse8Template(text)) return null;
   const heading = `## Available Verse8 skills${eol}`;
   let start = 0;
@@ -144,21 +210,38 @@ function findLegacyCatalog(text: string, eol: string): { start: number; end: num
   }
   const next = text.indexOf(`${eol}${TEMPLATE_ANCHOR_HEADING}${eol}`, start);
   if (next === -1) return null;
-  return { start, end: next + eol.length };
+  const end = next + eol.length;
+
+  const lines = text.slice(start, end).split(eol);
+  const lineAt = (i: number) => lines[i] ?? "\u0000";
+  let i = 1;
+  let ok = lineAt(i++) === "";
+  if (ok && lineAt(i) === "_(no skills bundled)_") {
+    i++;
+  } else if (ok) {
+    const introStart = i;
+    while (lineAt(i) !== "" && !lineAt(i).startsWith("|") && i < lines.length) i++;
+    ok = i > introStart && lineAt(i++) === "";
+    ok = ok && lineAt(i++).startsWith("| Skill |") && lineAt(i++).startsWith("|--");
+    while (ok && lineAt(i).startsWith("| `")) i++;
+  }
+  const tableEnd = ok ? start + lines.slice(0, i).reduce((n, l) => n + l.length + eol.length, 0) : null;
+  return { start, tableEnd, end };
 }
 
 /**
  * Add or refresh the managed section in an existing agents doc. Refreshing
  * returns the text outside the marker lines byte for byte; adding keeps the
  * doc's text and appends a blank line (if it has none at the end) and the
- * section. A doc that does not
- * have exactly one start and one end marker (either missing, or more than
- * one), or has the end before the start, is left as is (`malformed`)
- * rather than guessed at.
+ * section. A doc with one marker without the other, more than one of
+ * either, or the end before the start is left as is (`malformed`) rather
+ * than guessed at.
  *
  * A doc written before #74 (the full template with an unmarked catalog) has
- * the range from the catalog heading up to the template's next heading
- * replaced by the section — that range was the catalog attach wrote.
+ * that catalog — heading, intro and table — replaced by the section. The
+ * text after the table up to the template's next heading goes too only when
+ * it is today's plugin instructions; otherwise it is kept after the section
+ * (`migrated-kept-text`). A catalog without that shape is left alone.
  */
 export function upsertManagedBlock(
   existing: string,
@@ -189,12 +272,23 @@ export function upsertManagedBlock(
 
   const legacy = findLegacyCatalog(existing, eol);
   if (legacy) {
+    if (legacy.tableEnd === null) return { content: existing, action: "legacy-unrecognized" };
     const before = existing.slice(0, legacy.start);
     const after = existing.slice(legacy.end);
-    const block = render(before + after);
-    // The template keeps a blank line between the section and the next heading.
-    return { content: `${before}${block}${eol}${after}`, action: "updated" };
+    // What follows the table: the plugin instructions that attach wrote, if
+    // it still matches today's; anything else may be the user's and stays.
+    const rest = existing.slice(legacy.tableEnd, legacy.end);
+    const restNorm = rest.replace(/\r\n/g, "\n").trim();
+    if (restNorm === "" || restNorm === parts.instructions.trim()) {
+      const block = render(before + after);
+      // The template keeps a blank line between the section and the next heading.
+      return { content: `${before}${block}${eol}${after}`, action: "migrated" };
+    }
+    const block = render(before + rest + after);
+    return { content: `${before}${block}${rest}${after}`, action: "migrated-kept-text" };
   }
+
+  if (scanLines(existing).endsInFence) return { content: existing, action: "unclosed-fence" };
 
   const block = render(existing);
   if (existing.length === 0) return { content: block, action: "added" };

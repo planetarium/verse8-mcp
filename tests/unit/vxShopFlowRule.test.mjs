@@ -5,6 +5,7 @@ import * as path from "node:path";
 
 import { VXSHOP_TOOL } from "../../dist/server.js";
 import { AGENTS_MD_TEMPLATE } from "../../dist/prompts/agentsMdTemplate.js";
+import { AGENTS_BLOCK_END, renderTemplateDoc } from "../../dist/prompts/agentsDocBlock.js";
 import { REPO_ROOT } from "./_repoPaths.mjs";
 
 /**
@@ -31,9 +32,14 @@ test("AGENTS_MD_TEMPLATE: the VX Shop section is the last section, after the ski
 test("AGENTS_MD_TEMPLATE: nothing about the VX flow comes before the existing rules", () => {
   const before = AGENTS_MD_TEMPLATE.slice(0, AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}"));
   for (const s of ["verse8_vxshop", "vx-shop-impl", "Sell an in-game item"]) assert.ok(!before.includes(s), `${s} before the catalog`);
-  // As attach renders it: plugin rules replace the marker; the VX section still comes after them.
-  const rendered = AGENTS_MD_TEMPLATE.replace("{{SKILLS_CATALOG}}", () => "## Available Verse8 skills\n\n### Rules\n- Read gameserver-sdk first.\n");
-  assert.ok(rendered.indexOf(HEAD) > rendered.indexOf("### Rules"));
+  // As attach renders it: the managed section (catalog, then plugin rules)
+  // replaces the marker; the VX section still comes after its end marker.
+  const rendered = renderTemplateDoc(AGENTS_MD_TEMPLATE, {
+    catalog: "## Available Verse8 skills\n",
+    instructions: "### Rules\n- Read gameserver-sdk first.\n",
+  });
+  assert.ok(rendered.indexOf("### Rules") > 0);
+  assert.ok(rendered.indexOf(HEAD) > rendered.indexOf(AGENTS_BLOCK_END));
 });
 
 test("AGENTS_MD_TEMPLATE: the short VX flow — seller, publish first, reuse/restore, hidden, wire, user confirms", () => {

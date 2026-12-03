@@ -146,10 +146,14 @@ test("attach: AGENTS.md as a dangling link out of the project is refused and not
       t.skip("file symlinks need privilege on this Windows host");
       return;
     }
-    assert.throws(() => attach(project), /AGENTS\.md is a link to .*\(missing\), which is outside the project folder/);
+    // Refused as a status (#74): the link is left alone, nothing is written
+    // through it, and the rest of attach (hooks) still runs.
+    const r = attach(project);
+    assert.equal(r.agentsDocFiles["AGENTS.md"], "refused-link");
+    assert.match(r.agentsDocWarning, /AGENTS\.md: it is a link that leads outside the project/);
     assert.equal(fs.existsSync(target), false);
-    // Rolled back: the hooks written in step 1 are gone again.
-    assert.equal(fs.existsSync(path.join(project, ".git", "hooks", "pre-commit")), false);
+    assert.equal(fs.lstatSync(path.join(project, "AGENTS.md")).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(path.join(project, ".git", "hooks", "pre-commit")), true);
   } finally {
     cleanup(base);
   }
@@ -286,22 +290,23 @@ test("attach: .env linked to an outside file is refused and the outside content 
 });
 
 // INV-14: Attach writes never leave the project folder
-test("attach: CLAUDE.md linked to an outside file is refused before it is read, and its content is not copied into AGENTS.md", (t) => {
+test("attach: CLAUDE.md linked to an outside file is not read, its content is not copied into AGENTS.md, and attach still succeeds", (t) => {
   const { base, project, outside } = setup();
   try {
     const target = path.join(outside, "CLAUDE.md");
-    // Malformed markers: the section would be left as is, so no write would
-    // check the link — only the read-time check stands between this file
-    // and an AGENTS.md copy inside the project.
-    const body = "# shared\n<!-- verse8-mcp:end -->\n<!-- verse8-mcp:start -->\n";
+    // Already current-looking content: if the outside file were read, it would
+    // be a copy source for AGENTS.md. Only the read-time check stops that.
+    const body = "# shared notes from outside\n";
     fs.writeFileSync(target, body);
     if (!tryLinkFile(target, path.join(project, "CLAUDE.md"))) {
       t.skip("file symlinks need privilege on this Windows host");
       return;
     }
-    assert.throws(() => attach(project), /CLAUDE\.md is a link to .*, which is outside the project folder/);
+    const r = attach(project);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "not-created", "CLAUDE.md": "refused-link" });
     assert.equal(fs.existsSync(path.join(project, "AGENTS.md")), false);
     assert.equal(fs.readFileSync(target, "utf8"), body);
+    assert.equal(fs.existsSync(path.join(project, ".git", "hooks", "pre-commit")), true);
   } finally {
     cleanup(base);
   }
@@ -421,7 +426,8 @@ test("attach: a link to a dangling link that points outside is refused", (t) => 
       t.skip("file symlinks need privilege on this Windows host");
       return;
     }
-    assert.throws(() => attach(project), /AGENTS\.md is a link to .*outside the project folder/);
+    // Refused as a status (#74): the doc is left alone and the rest of attach runs.
+    assert.equal(attach(project).agentsDocFiles["AGENTS.md"], "refused-link");
     assert.equal(fs.existsSync(target), false);
   } finally {
     cleanup(base);
@@ -454,7 +460,7 @@ for (const [label, subTarget, depth] of [
         t.skip("file symlinks need privilege on this Windows host");
         return;
       }
-      assert.throws(() => attach(project), /AGENTS\.md is a link to .*outside the project folder/);
+      assert.equal(attach(project).agentsDocFiles["AGENTS.md"], "refused-link");
       // Where the kernel would put it: `sub` leads to <base>/d0, `..` to <base>.
       assert.equal(fs.existsSync(path.join(base, "planted")), false);
     } finally {
@@ -529,7 +535,7 @@ test("attach: a dangling CLAUDE.md → s/../hooks/x with s → .git/info is refu
       t.skip("file symlinks need privilege on this Windows host");
       return;
     }
-    assert.throws(() => attach(project), /CLAUDE\.md is a link to .*inside the project's \.git folder/);
+    assert.equal(attach(project).agentsDocFiles["CLAUDE.md"], "refused-link");
     assert.equal(fs.existsSync(path.join(project, ".git", "hooks", "x")), false);
     assert.equal(fs.existsSync(path.join(project, "hooks", "x")), false);
   } finally {
