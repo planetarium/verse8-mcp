@@ -13,6 +13,7 @@ import {
   isSafeCliValue,
   parseDotenv,
   readAgent8Lock,
+  readEnvValue,
   readEnvAccount,
   readEnvVerse,
 } from "../context/envFile.js";
@@ -565,10 +566,13 @@ async function runCheckpointSteps(
       const lockVerse = parseDotenv(readAgent8Lock(cwd) ?? "").get(VERSE_KEY);
       if (lockVerse && lockVerse !== envResult.verse) {
         // A lock value that is not a plain id is neither echoed nor offered
-        // for copying (other tooling writes that file).
+        // for copying (other tooling writes that file). The copy goes into the
+        // env file the client reads first (Vite's dev order), as in the
+        // preview notice: a `.env.local` verse would still win over `.env`.
+        const clientFile = readEnvValue(cwd, VERSE_KEY).file ?? ".env";
         heal.envCreatedVerseHint = isSafeCliValue(lockVerse)
           ? `.env had no VITE_AGENT8_VERSE, so this call created ${envResult.verse} in .env; .agent8.lock names ${lockVerse}, which was not copied. ` +
-            "Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into .env."
+            `Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into ${clientFile}.`
           : `.env had no VITE_AGENT8_VERSE, so this call created ${envResult.verse} in .env; .agent8.lock has a VITE_AGENT8_VERSE that is not a valid verse id (${UNUSABLE_VALUE}), which was not copied. Tell the user.`;
       }
     }

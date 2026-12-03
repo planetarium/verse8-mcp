@@ -803,11 +803,11 @@ export function verseMismatchNotice(
   const parts: string[] = [];
   if (!deployedWith) {
     parts.push(
-      `No preview deploy ran in this call. The client connects to ${clientVerse ? `${clientVerse} (from ${sources.verse.file})` : "no verse (no env file sets one)"}; a deploy run by hand follows .agent8.lock instead.`,
+      `No preview deploy ran in this call. The client connects to ${clientVerse ? `${clientVerse} (from ${sources.verse.file})` : sources.verse.file ? `no verse (${sources.verse.file} sets it empty)` : "no verse (no env file sets one)"}; a deploy run by hand follows .agent8.lock instead.`,
     );
   } else {
     const { verse, account } = deployedWith;
-    const say = (v: DeployedValue, suffix = "") => (v.value ? `${v.value}${suffix} (from ${v.source})` : "none");
+    const say = (v: DeployedValue, suffix = "") => (v.value ? `${v.value}${v.value === UNUSABLE_VALUE ? "" : suffix} (from ${v.source})` : "none");
     parts.push(`The preview deploy ran with verse ${say(verse, "-preview")} and account ${say(account)}.`);
     if (!target?.verse && verse.source) {
       parts.push(
@@ -1067,12 +1067,15 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
   let forcedServerUpload = false;
   let uploadTarget: UploadTarget = { verse: null, remoteUrl: null };
   const steps = buildPreflightSteps(input.installCommand, true, { token, skipInstall: true, target: resolved.target });
+  // The verse the CLI deploys to as it can be shown: `UNUSABLE_VALUE` when it
+  // is a lock value that is not a plain id (never recorded, but deployed to).
+  let shownVerse: string | null = null;
   const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token, () => {
     uploadTarget = readUploadTarget(cwd);
+    shownVerse = readPreviewVerse(cwd).value;
     forcedServerUpload = dropDeployedHash(cwd);
   });
   recordServerUpload(cwd, uploadTarget, deployOutcome(result, steps));
-  const deployVerse = uploadTarget.verse;
   if (!result.ok) {
     const { notice: verseMismatch, hintSuffix } = failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep);
     return {
@@ -1100,8 +1103,9 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
       serverUpload: "always",
     },
     forcedServerUpload,
-    // Where the deploy went: the flag, or the CLI's fallback without one.
-    verse: deployVerse ? `${deployVerse}-preview` : null,
+    // Where the deploy went: the flag, or the CLI's fallback without one;
+    // `UNUSABLE_VALUE` (no `-preview`) when that is a lock value not shown.
+    verse: shownVerse === UNUSABLE_VALUE ? UNUSABLE_VALUE : shownVerse ? `${shownVerse}-preview` : null,
   };
 }
 

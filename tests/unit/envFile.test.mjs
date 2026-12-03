@@ -180,9 +180,10 @@ test("ensureVerse8EnvFile overwrite: a CRLF .env stays readable â€” every key ke
   try {
     fs.writeFileSync(path.join(dir, ".env"), `${ACCOUNT_KEY}=${WALLET_A}\r\nFOO=1\r\n${VERSE_KEY}=${WALLET_A}-1\r\n`);
     const o = ensureVerse8EnvFile(dir, WALLET_B, { overwrite: true });
-    assert.equal(readEnvVerse(dir), o.verse);
-    assert.equal(readEnvAccount(dir), WALLET_B);
-    assert.equal(parseDotenv(readEnv(dir)).get("FOO"), "1");
+    // The exact body: every key on its own CRLF line (a lone CR would still
+    // parse, so reading the values back would not show a joined line).
+    assert.equal(readEnv(dir), `${ACCOUNT_KEY}=${WALLET_B}\r\nFOO=1\r\n${VERSE_KEY}=${o.verse}\r\n`);
+    assert.doesNotMatch(readEnv(dir), /\r(?!\n)/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -202,6 +203,10 @@ test("ensureVerse8EnvFile: `export ` lines and trailing comments count as set â€
     assert.equal(o.status, "overwrote");
     const after = readEnv(dir);
     assert.equal(after.split("\n").filter((l) => l.includes(VERSE_KEY)).length, 1, after);
+    // The account line too: replaced in place, not left stale above a new one.
+    assert.equal(after.split("\n").filter((l) => l.includes(ACCOUNT_KEY)).length, 1, after);
+    assert.match(after, new RegExp(`^export ${ACCOUNT_KEY}=${WALLET_B}$`, "m"));
+    assert.match(after, new RegExp(`^export ${VERSE_KEY}=${o.verse}$`, "m"));
     assert.equal(readEnvVerse(dir), o.verse);
     assert.equal(readEnvAccount(dir), WALLET_B);
   } finally {

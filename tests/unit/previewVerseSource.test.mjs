@@ -340,6 +340,33 @@ test("runPreview serverOnly: a failed deploy that took a value from .agent8.lock
   assert.match(result.hint, /the deploy took a value from \.agent8\.lock, so the mismatch may be why it failed/);
 });
 
+test("runPreview serverOnly: a failed deploy that took only the account from .agent8.lock says the mismatch may be why", async () => {
+  const dir = project({ env: `VITE_AGENT8_VERSE=${ENV_VERSE}\n`, lock: STALE_LOCK });
+  const { result } = await withFakeNpx(dir, () => serverOnly(dir), { deploy: "process.exit(1);" });
+  assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
+  assert.equal(result.verseMismatch.deployedWith.verse.source, ".env");
+  assert.equal(result.verseMismatch.deployedWith.account.source, ".agent8.lock");
+  assert.match(result.hint, /may be why it failed/);
+});
+
+test("verseMismatchNotice with no deploy: an empty value in a higher env file is named as such, not as 'no env file sets one'", () => {
+  const dir = project({ lock: STALE_LOCK, files: { ".env.local": "VITE_AGENT8_VERSE=\n" } });
+  const notice = preview.verseMismatchNotice(preview.readVerseSources(dir), null);
+  assert.ok(notice.hint.includes("The client connects to no verse (.env.local sets it empty)"), notice.hint);
+  assert.ok(!notice.hint.includes("no env file sets one"), notice.hint);
+});
+
+test("runPreview serverOnly: a deploy to an unusable .agent8.lock verse reports it as such — not null, not '(unusable value)-preview'", async () => {
+  const dir = project({ env: "VITE_AGENT8_ACCOUNT=0xabc\n", lock: 'VITE_AGENT8_ACCOUNT=0xold\nVITE_AGENT8_VERSE="bad one"\n' });
+  const { result, deployLine } = await withFakeNpx(dir, () => serverOnly(dir));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.ok(!deployLine.includes("--verse"), deployLine);
+  assert.equal(result.verse, envFile.UNUSABLE_VALUE);
+  const hint = result.preflight.verseMismatch.hint;
+  assert.ok(hint.includes(`verse ${envFile.UNUSABLE_VALUE} (from .agent8.lock)`), hint);
+  assert.ok(!hint.includes(`${envFile.UNUSABLE_VALUE}-preview`), hint);
+});
+
 test("runPreview serverOnly: a build that fails before the deploy → notice without deployedWith, and no claim it caused the failure", async () => {
   const dir = project({ lock: STALE_LOCK });
   const { result, deployLine } = await withFakeNpx(dir, () => serverOnly(dir), { build: "process.exit(1);" });
@@ -910,6 +937,15 @@ test("runCheckpoint: a self-heal that creates .env from nothing reports the crea
   assert.equal(result.envCreatedVerse, created, JSON.stringify(result));
   // No lock, so nothing it failed to copy.
   assert.equal("envCreatedVerseHint" in result, false);
+});
+
+test("runCheckpoint: with a .env.local verse, the hint names .env.local as the file to copy the lock verse into (as the preview notice does)", async () => {
+  const dir = checkpointProject({ env: "VITE_AGENT8_ACCOUNT=0xabc\n", lock: `VITE_AGENT8_VERSE=${LOCK_VERSE}\n` });
+  fs.writeFileSync(path.join(dir, ".env.local"), `VITE_AGENT8_VERSE=${LOCAL_VERSE}\n`);
+  fs.writeFileSync(path.join(dir, "game.js"), "1\n");
+  const input = { projectDir: dir, skipAttachCheck: true, useAutoToolLog: false, message: "[verse8] test" };
+  const { result } = await withFetch(() => json(500, {}), () => runCheckpoint(input, dir));
+  assert.ok(result.envCreatedVerseHint.includes("copy that value into .env.local."), result.envCreatedVerseHint);
 });
 
 test("runCheckpoint: when the .env self-heal creates a verse while .agent8.lock has one, the result says so", async () => {

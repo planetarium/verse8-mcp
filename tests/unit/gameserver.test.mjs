@@ -253,6 +253,31 @@ test("no login → not_logged_in; no verse in .env → missing_verse_env", async
   });
 });
 
+test("target preview (its own lookup): no login → not_logged_in with no request; no verse in any env file or .agent8.lock → missing_verse_env", async () => {
+  const dir = project();
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-gs-xdg-"));
+  try {
+    await withMocks({}, async (calls) => {
+      assert.equal((await run(dir, { action: "status", target: "preview" })).error, "not_logged_in");
+      assert.equal(calls.length, 0);
+    }, { token: null });
+  } finally {
+    if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved;
+  }
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-gs-noenv-"));
+  fs.writeFileSync(path.join(empty, ".env"), "VITE_AGENT8_ACCOUNT=0xabc\n");
+  await withMocks({}, async (calls) => {
+    const r = await run(empty, { action: "status", target: "preview" });
+    assert.equal(r.error, "missing_verse_env", JSON.stringify(r));
+    for (const file of [".env.development.local", ".env.development", ".env.local", ".env", ".agent8.lock"]) {
+      assert.ok(r.hint.includes(file), `${file} in: ${r.hint}`);
+    }
+    assert.equal(calls.length, 0);
+  });
+});
+
 test("tools/list: verse8_gameserver is listed with a token; description under 2,048 chars; action enum advertised", async () => {
   const saved = process.env.VERSE8_ACCESS_TOKEN;
   process.env.VERSE8_ACCESS_TOKEN = "tok";
