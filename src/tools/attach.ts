@@ -260,8 +260,8 @@ export type AgentsDocName = "AGENTS.md" | "CLAUDE.md";
  *   was missing / it existed);
  * - `section-added` / `section-updated` — only the marked section changed;
  * - `section-migrated` — a doc written before #74: its unmarked catalog was
- *   replaced by the section (text after the old table that is not today's
- *   plugin instructions is kept, with a warning);
+ *   removed and the section added at the end (text after the old table that
+ *   is not today's plugin instructions is kept, with a warning);
  * - `copied` — the file was missing and is now a copy of the other;
  * - `unchanged` — already current;
  * - `malformed-section` — one marker without the other, more than one of
@@ -885,7 +885,7 @@ function writeAgentsDoc(
   );
   for (const n of keptText) {
     problems.push(
-      `${n}: its skills list from an older verse8-mcp was replaced by the section, but the text after that list did not match today's plugin instructions and was kept after the section — review it (it may repeat older plugin instructions).`,
+      `${n}: its skills list from an older verse8-mcp was removed and the section added at the end, but the text after that list did not match today's plugin instructions and was kept where it was — review it (it may repeat older plugin instructions).`,
     );
   }
   const status: AgentsDocStatus = !wrote

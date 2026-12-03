@@ -163,6 +163,53 @@ test("size: on every web 3D template, the rules and the whole doc stay within th
   }
 });
 
+/** A dependency set that turns on every vendored plugin that is gated on packages. */
+function allPluginDeps() {
+  const deps = {};
+  for (const name of fs.readdirSync(vendorPluginsRoot())) {
+    const manifest = path.join(vendorPluginsRoot(), name, "plugin.json");
+    if (!fs.existsSync(manifest)) continue;
+    for (const pkg of JSON.parse(fs.readFileSync(manifest, "utf8")).requiresPackage ?? []) deps[pkg] = "*";
+  }
+  return deps;
+}
+
+// #74: the section grows with the stack, so it is the last thing in every
+// doc; a host that reads only the first 32 KiB (Codex
+// `project_doc_max_bytes`) cuts the end of the plugin rules, never a
+// template section or the verse8 rules.
+test("32 KiB: with every plugin on, nothing but the end of the section falls past the first 32 KiB", () => {
+  const LIMIT = 32 * 1024;
+  const parts = bundledPartsFor(allPluginDeps());
+  const head = (doc, upTo) => Buffer.byteLength(doc.slice(0, upTo));
+
+  // The verse8 template, fresh and migrated from a pre-#74 doc.
+  const fresh = renderTemplateDoc(AGENTS_MD_TEMPLATE, parts);
+  const migrated = upsertManagedBlock(PRE_74_DOC, parts).content;
+  assert.ok(Buffer.byteLength(fresh) > LIMIT, "the scenario: the whole doc is past 32 KiB");
+  for (const [label, doc] of [["fresh template", fresh], ["migrated pre-#74 doc", migrated]]) {
+    const sectionAt = doc.indexOf(AGENTS_BLOCK_START);
+    assert.ok(doc.slice(sectionAt).startsWith(AGENTS_BLOCK_START) && doc.endsWith(`${AGENTS_BLOCK_END}\n`), `${label}: section is last`);
+    for (const h of [
+      TEMPLATE_ANCHOR_HEADING,
+      "## Preview server upload and verse mismatch",
+      "## VX Shop items (only when the game sells something for VX)",
+    ]) {
+      const at = doc.indexOf(h);
+      assert.ok(at >= 0 && at < sectionAt, `${label}: ${h} before the section`);
+    }
+    assert.ok(head(doc, sectionAt) <= LIMIT, `${label}: template text ends at ${head(doc, sectionAt)} B`);
+  }
+
+  // The web 3D templates: their own text and the verse8 rules.
+  for (const t of TEMPLATES) {
+    const doc = upsertManagedBlock(templateDoc(t), parts).content;
+    const rulesEnd = doc.indexOf("## Available Verse8 skills");
+    assert.ok(doc.indexOf("## Verse8 rules") < rulesEnd && doc.indexOf(AGENTS_BLOCK_START) >= templateDoc(t).length);
+    assert.ok(head(doc, rulesEnd) <= LIMIT, `${t}: rules end at ${head(doc, rulesEnd)} B`);
+  }
+});
+
 test("size: the markers and catalog intro do not grow the full template past its pre-#74 size", () => {
   // Pre-#74: the catalog intro (heading through the table header) plus the
   // newline before the plugin instructions was 687 bytes, with no markers.
@@ -313,7 +360,7 @@ test("re-attach after CLAUDE.md was deleted: it is recreated as a copy of the cu
 
 // ---------------------------------------------------------------- docs written before #74
 
-test("a doc written before #74 is migrated: its unmarked catalog becomes the section, every other byte is kept", () => {
+test("a doc written before #74 is migrated: its unmarked catalog is removed, the section goes to the end, every other byte is kept", () => {
   const heading = PRE_74_DOC.indexOf("## Available Verse8 skills\n");
   const anchor = PRE_74_DOC.indexOf(`${TEMPLATE_ANCHOR_HEADING}\n`);
   assert.ok(heading > 0 && anchor > heading);
@@ -328,14 +375,15 @@ test("a doc written before #74 is migrated: its unmarked catalog becomes the sec
       const lf = doc.replace(/\r\n/g, "\n");
       assert.equal(lf.length === doc.length, eol === "\n", "line ends kept");
       assert.equal(count(doc, "## Available Verse8 skills"), 1);
-      assert.equal(lf, `${PRE_74_DOC.slice(0, heading)}${blockFor({}, false)}\n${PRE_74_DOC.slice(anchor)}`);
+      // The template's last sections now come before the section, as in a fresh template.
+      assert.equal(lf, `${PRE_74_DOC.slice(0, heading)}${PRE_74_DOC.slice(anchor)}\n${blockFor({}, false)}`);
       const r2 = applyAttachmentArtifacts(root, OPTS);
       assert.equal(r2.agentsDocFiles["AGENTS.md"], "unchanged");
     });
   }
 });
 
-test("a doc written before #74 with the user's notes after the old catalog: the notes are kept after the section, with a warning", () => {
+test("a doc written before #74 with the user's notes after the old catalog: the notes stay where they were, with a warning", () => {
   const heading = PRE_74_DOC.indexOf("## Available Verse8 skills\n");
   const anchor = PRE_74_DOC.indexOf(`${TEMPLATE_ANCHOR_HEADING}\n`);
   const note = "My note: always use the blue palette.\n\n";
@@ -343,13 +391,15 @@ test("a doc written before #74 with the user's notes after the old catalog: the 
   withProject({ "AGENTS.md": legacy }, {}, (root) => {
     const r = applyAttachmentArtifacts(root, OPTS);
     assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-migrated", "CLAUDE.md": "copied" });
-    assert.match(r.agentsDocWarning, /AGENTS\.md: its skills list from an older verse8-mcp was replaced .* kept after the section/);
+    assert.match(r.agentsDocWarning, /AGENTS\.md: its skills list from an older verse8-mcp was removed .* kept where it was/);
     const doc = read(root, "AGENTS.md");
-    assert.ok(doc.includes(note), "the user's note is kept");
     assert.equal(count(doc, "## Available Verse8 skills"), 1, "the old table is gone");
-    assert.ok(doc.indexOf(AGENTS_BLOCK_END) < doc.indexOf(note), "after the section");
-    assert.equal(doc.slice(0, heading), PRE_74_DOC.slice(0, heading));
-    assert.ok(doc.endsWith(PRE_74_DOC.slice(anchor)));
+    // The text after the old table (older plugin rules, then the note) now
+    // starts where the old catalog began; the section is last.
+    const kept = PRE_74_DOC.slice(PRE_74_DOC.indexOf("\n\n", PRE_74_DOC.lastIndexOf("| `", anchor)) + 2, anchor);
+    assert.ok(doc.startsWith(`${PRE_74_DOC.slice(0, heading)}${kept}${note}${PRE_74_DOC.slice(anchor)}`));
+    assert.ok(doc.indexOf(note) < doc.indexOf(AGENTS_BLOCK_START), "before the section");
+    assert.ok(doc.endsWith(`${AGENTS_BLOCK_END}\n`));
     assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "unchanged");
   });
 });
@@ -387,8 +437,9 @@ test("legacy migration guards: the anchor heading after the catalog and verse8's
   const r3 = upsertManagedBlock(atTop, parts);
   assert.equal(r3.action, "migrated");
   const anchorAt = atTop.indexOf(anchorLine);
-  assert.ok(r3.content.startsWith(AGENTS_BLOCK_START));
-  assert.ok(r3.content.endsWith(atTop.slice(anchorAt)));
+  assert.ok(r3.content.startsWith(atTop.slice(anchorAt)));
+  assert.ok(r3.content.endsWith(renderManagedBlock({ ...parts, withRules: false })));
+  assert.equal(count(r3.content, "## Available Verse8 skills"), 1);
 });
 
 // ---------------------------------------------------------------- malformed and odd docs

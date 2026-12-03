@@ -5,13 +5,16 @@
 
 import { NEW_PROJECT_CONFIRM_STEPS } from "./newProjectSteps.js";
 
-// The VX Shop section is the template's LAST section, after the skills
-// catalog and the plugin rules (#66 review): hosts that read only the first
-// N bytes of AGENTS.md (Codex `project_doc_max_bytes`, 32 KiB by default)
-// cut it first instead of the rules before it, and the same flow is in the
-// verse8_vxshop tool description. For the same reason, notes that only
-// matter in rare cases (the preview `verseMismatch` line) go after the
-// catalog, not into the rules before it.
+// Hosts that read only the first N bytes of AGENTS.md (Codex
+// `project_doc_max_bytes`, 32 KiB by default) cut the end of the file. The
+// template text is about 20 KiB; the skills catalog and plugin rules that
+// replace `{{SKILLS_CATALOG}}` grow with the project's stack (well past
+// 12 KiB on 3D stacks), so the placeholder is the LAST thing in the
+// template (#74): a cut falls on the end of the plugin rules, never on a
+// template section. The sections nearest the end are the ones that matter
+// least often — the VX Shop flow (#66 review; also in the verse8_vxshop
+// tool description) and the preview `verseMismatch` note — so no new rule
+// goes after them, and none goes into the rules before them.
 
 export const AGENTS_MD_TEMPLATE = `# Verse8 Project — Agent Instructions
 
@@ -349,8 +352,6 @@ A **3D** game with none of those (nor \`three\`) uses React Three Fiber
 
 A 2D game stays on the 2D stack (Phaser).
 
-{{SKILLS_CATALOG}}
-
 ## If you are not sure this project is attached
 
 Call \`verse8_status\`. If \`project.attached\` is false, call
@@ -393,6 +394,8 @@ applies). Its tool description has the full flow:
    the user in a confirmation you cannot answer. If the game is published
    and the granting code is not live there yet, tell the user a deploy is
    needed and deploy only when they ask.
+
+{{SKILLS_CATALOG}}
 `;
 
 /**

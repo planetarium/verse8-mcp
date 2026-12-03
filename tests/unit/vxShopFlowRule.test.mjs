@@ -20,30 +20,34 @@ import { REPO_ROOT } from "./_repoPaths.mjs";
 
 const HEAD = "## VX Shop items (only when the game sells something for VX)";
 
-test("AGENTS_MD_TEMPLATE: the VX Shop section is the last section, after the skills catalog and plugin rules", () => {
+test("AGENTS_MD_TEMPLATE: the VX Shop section is the last template section; only the skills catalog placeholder follows it", () => {
   const t = AGENTS_MD_TEMPLATE;
   const at = t.indexOf(HEAD);
   assert.ok(at > 0, "section present");
-  assert.ok(at > t.indexOf("{{SKILLS_CATALOG}}"), "after the catalog marker (the catalog and the plugin rules go there)");
   assert.ok(at > t.indexOf("## If you are not sure this project is attached"), "after the last existing section");
   assert.equal(t.slice(at + HEAD.length).search(/^## /m), -1, "no section follows it");
+  // #74: the catalog and plugin rules grow with the stack, so they go last —
+  // a host that reads only the first 32 KiB cuts them, not this section.
+  assert.ok(t.indexOf("{{SKILLS_CATALOG}}") > at);
+  assert.equal(t.slice(t.indexOf("{{SKILLS_CATALOG}}")), "{{SKILLS_CATALOG}}\n");
 });
 
 test("AGENTS_MD_TEMPLATE: nothing about the VX flow comes before the existing rules", () => {
-  const before = AGENTS_MD_TEMPLATE.slice(0, AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}"));
-  for (const s of ["verse8_vxshop", "vx-shop-impl", "Sell an in-game item"]) assert.ok(!before.includes(s), `${s} before the catalog`);
+  const before = AGENTS_MD_TEMPLATE.slice(0, AGENTS_MD_TEMPLATE.indexOf("## If you are not sure this project is attached"));
+  for (const s of ["verse8_vxshop", "vx-shop-impl", "Sell an in-game item"]) assert.ok(!before.includes(s), `${s} before the existing rules`);
   // As attach renders it: the managed section (catalog, then plugin rules)
-  // replaces the marker; the VX section still comes after its end marker.
+  // replaces the placeholder at the end, after the VX section.
   const rendered = renderTemplateDoc(AGENTS_MD_TEMPLATE, {
     catalog: "## Available Verse8 skills\n",
     instructions: "### Rules\n- Read gameserver-sdk first.\n",
   });
-  assert.ok(rendered.indexOf("### Rules") > 0);
-  assert.ok(rendered.indexOf(HEAD) > rendered.indexOf(AGENTS_BLOCK_END));
+  assert.ok(rendered.indexOf("Read gameserver-sdk first.") > rendered.indexOf(HEAD));
+  assert.ok(rendered.endsWith(`${AGENTS_BLOCK_END}\n`));
 });
 
 test("AGENTS_MD_TEMPLATE: the short VX flow — seller, publish first, reuse/restore, hidden, wire, user confirms", () => {
-  const s = AGENTS_MD_TEMPLATE.slice(AGENTS_MD_TEMPLATE.indexOf(HEAD));
+  // The section, up to the skills catalog placeholder that ends the template.
+  const s = AGENTS_MD_TEMPLATE.slice(AGENTS_MD_TEMPLATE.indexOf(HEAD), AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}"));
   assert.match(s, /do not ask the user to register it\s+on the web and paste a Product ID \(that is the `vx-shop-impl` skill's\s+Step 0/);
   assert.match(s, /`seller\.isSeller` false → give the user\s+`seller\.applyUrl` and stop/);
   assert.match(s, /`needsPublish` → the game must be\s+published first: tell the user, never deploy on your own/);
@@ -58,7 +62,7 @@ test("AGENTS_MD_TEMPLATE: the short VX flow — seller, publish first, reuse/res
   assert.match(s, /Put the returned `productId` exactly in the client's `getItem` \/\s+`buyItem`, always; grant it in `\$onItemPurchased`, or in the external\s+receiver if the game uses external-only delivery\./);
   // Every deploy mention in the VX guidance waits for the user.
   for (const m of s.matchAll(/[^.]*\bdeploy\b[^.]*\./gi)) assert.match(m[0], /never deploy|only when they ask|deploy is needed/, m[0]);
-  // Last section, so its size moves no rule; kept short so it is rarely cut either.
+  // Last template section, so its size moves no rule; kept short.
   assert.ok(Buffer.byteLength(s) < 1500, `short: ${Buffer.byteLength(s)} B`);
 });
 

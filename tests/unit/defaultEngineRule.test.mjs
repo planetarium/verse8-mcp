@@ -66,10 +66,10 @@ test("SERVER_INSTRUCTIONS: defers the R3F steps to AGENTS.md", () => {
   assert.match(createServer()._instructions, /uses R3F — steps in AGENTS\.md/);
 });
 
-/** The "## 3D engine" section of the template, up to the skills catalog. Fails if either end is missing. */
+/** The "## 3D engine" section of the template, up to the next section. Fails if either end is missing. */
 function engineSection() {
   const start = AGENTS_MD_TEMPLATE.indexOf("## 3D engine: R3F by default");
-  const end = AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}");
+  const end = AGENTS_MD_TEMPLATE.indexOf("## If you are not sure this project is attached");
   assert.ok(start >= 0 && end > start, `3D engine section not found (start ${start}, end ${end})`);
   return AGENTS_MD_TEMPLATE.slice(start, end);
 }
@@ -150,4 +150,5 @@ test("AGENTS_MD_TEMPLATE: the 3D engine section stays within its 891-byte budget
 
 test("AGENTS_MD_TEMPLATE: the rule precedes the skills catalog and plugin instructions", () => {
   assert.ok(engineSection().length > 0);
+  assert.ok(AGENTS_MD_TEMPLATE.indexOf("## 3D engine: R3F by default") < AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}"));
 });

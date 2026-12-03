@@ -57,8 +57,9 @@ available, these rules win over anything else in this file:
 `;
 
 /**
- * A heading only the verse8 template has (since its first version), right
- * after the catalog placeholder. Pinned by a unit test.
+ * A heading only the verse8 template has (since its first version). Docs
+ * written before #74 have it right after the unmarked catalog. Pinned by a
+ * unit test.
  */
 export const TEMPLATE_ANCHOR_HEADING = "## If you are not sure this project is attached";
 
@@ -102,11 +103,11 @@ export function renderManagedBlock(parts: {
 /**
  * - `added` / `updated` / `unchanged`: the section was appended / refreshed
  *   / already current.
- * - `migrated`: a doc written before #74 had its unmarked catalog replaced
- *   by the section; nothing else in it changed.
+ * - `migrated`: a doc written before #74 had its unmarked catalog removed
+ *   and the section appended at its end; nothing else in it changed.
  * - `migrated-kept-text`: the same, but text after the old catalog table
  *   (older plugin instructions, or the user's own notes) did not match what
- *   attach writes today, so it was kept after the section.
+ *   attach writes today, so it stayed where it was.
  * - `malformed`: one marker without the other, more than one of either, or
  *   the end before the start — left as is.
  * - `legacy-unrecognized`: an unmarked catalog that does not have the shape
@@ -238,9 +239,10 @@ function findLegacyCatalog(
  * than guessed at.
  *
  * A doc written before #74 (the full template with an unmarked catalog) has
- * that catalog — heading, intro and table — replaced by the section. The
- * text after the table up to the template's next heading goes too only when
- * it is today's plugin instructions; otherwise it is kept after the section
+ * that catalog — heading, intro and table — removed, and the section
+ * appended at the end of the doc, where a fresh template has it. The text
+ * after the table up to the template's next heading goes too only when it
+ * is today's plugin instructions; otherwise it stays where it was
  * (`migrated-kept-text`). A catalog without that shape is left alone.
  */
 export function upsertManagedBlock(
@@ -279,21 +281,29 @@ export function upsertManagedBlock(
     // it still matches today's; anything else may be the user's and stays.
     const rest = existing.slice(legacy.tableEnd, legacy.end);
     const restNorm = rest.replace(/\r\n/g, "\n").trim();
-    if (restNorm === "" || restNorm === parts.instructions.trim()) {
-      const block = render(before + after);
-      // The template keeps a blank line between the section and the next heading.
-      return { content: `${before}${block}${eol}${after}`, action: "migrated" };
-    }
-    const block = render(before + rest + after);
-    return { content: `${before}${block}${rest}${after}`, action: "migrated-kept-text" };
+    const matches = restNorm === "" || restNorm === parts.instructions.trim();
+    // The old catalog came before the template's last sections; the section
+    // goes to the end instead, as in a fresh template, so a host that reads
+    // only the first 32 KiB cuts the plugin rules, not those sections.
+    const kept = matches ? "" : rest.replace(/^(\r?\n)+/, "");
+    const remaining = `${before}${kept}${after}`;
+    const block = render(remaining);
+    return {
+      content: `${remaining}${separatorBefore(remaining, eol)}${block}`,
+      action: matches ? "migrated" : "migrated-kept-text",
+    };
   }
 
   if (scanLines(existing).endsInFence) return { content: existing, action: "unclosed-fence" };
 
   const block = render(existing);
-  if (existing.length === 0) return { content: block, action: "added" };
-  const sep = existing.endsWith(`${eol}${eol}`) ? "" : existing.endsWith(eol) ? eol : `${eol}${eol}`;
-  return { content: `${existing}${sep}${block}`, action: "added" };
+  return { content: `${existing}${separatorBefore(existing, eol)}${block}`, action: "added" };
+}
+
+/** What goes between a doc and a section appended to it: one blank line. */
+function separatorBefore(text: string, eol: string): string {
+  if (text.length === 0 || text.endsWith(`${eol}${eol}`)) return "";
+  return text.endsWith(eol) ? eol : `${eol}${eol}`;
 }
 
 /**
