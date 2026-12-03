@@ -394,7 +394,7 @@ test("runPreview (full preflight): the same verse and the same server code → n
     const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
     assert.equal(result.ok, true, JSON.stringify(result));
     modes.push(result.preflight.serverUpload);
-    if (i === 1) assert.match(result.preflight.serverUploadHint, /re-run with serverOnly: true/);
+    if (i === 1) assert.match(result.preflight.serverUploadHint, /another deploy in this folder .* ran at the same time, re-run with serverOnly: true/);
   }
   assert.deepEqual(uploads(dir), ["upload", "skip"]);
   assert.deepEqual(modes, ["always", "if_changed"]);
@@ -423,7 +423,7 @@ test("runPreview (full preflight): the same code to another verse → uploaded; 
 test("runPreview: the record of the last preview upload stays out of the commit (`git add -A` does not pick it up)", async () => {
   const dir = gitProject();
   await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
-  assert.deepEqual(uploadRecord(dir), { ".": { verse: ENV_VERSE, serverHash: "v1" } });
+  assert.deepEqual(uploadRecord(dir), { ".": { verse: ENV_VERSE, serverHash: "v1", remoteUrl: null } });
   execFileSync("git", ["add", "-A"], { cwd: dir });
   const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: dir, encoding: "utf8" });
   assert.ok(!staged.includes(preview.PREVIEW_UPLOAD_RECORD), staged);
@@ -443,7 +443,7 @@ test("runPreview (full preflight): an install that fails before the deploy leave
   // An unknown node flag exits non-zero, and passes the Windows shell check.
   const failed = await withFakeNpx(dir, () => startOnlyPreview(dir, { installCommand: "node --no-such-flag-for-this-test" }), { deploy: CLI_LIKE_DEPLOY });
   assert.equal(failed.result.stage, "preflight_failed", JSON.stringify(failed.result));
-  assert.deepEqual(uploadRecord(dir), { ".": { verse: ENV_VERSE, serverHash: "v1" } });
+  assert.deepEqual(uploadRecord(dir), { ".": { verse: ENV_VERSE, serverHash: "v1", remoteUrl: null } });
   await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
   assert.deepEqual(uploads(dir), ["upload", "skip"]);
 });
@@ -558,18 +558,63 @@ test("runPreview (full preflight): a .deployed that cannot be rewritten ends as 
   const result = out.result.result;
   assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
   assert.match(result.hint, /Could not update .*\.deployed/);
+  assert.equal(result.failedStep.command, preview.PREPARE_DEPLOYED_STEP);
   assert.equal(result.commit?.envCreatedVerse, envFile.readEnvVerse(dir), JSON.stringify(result));
-  assert.ok(result.verseMismatch, "carries the notice");
-  assert.deepEqual(out.lines, [], "no step runs");
+  assert.equal(result.verseMismatch?.deployedWith, null, "no deploy ran");
+  // Install and build ran; the deploy did not.
+  assert.equal(out.lines.some((l) => l.includes("@agent8/deploy")), false, out.lines.join("\n"));
 });
 
-test("runPreview serverOnly: a .deployed that cannot be rewritten ends as preflight_failed before any step", { skip: process.getuid?.() === 0 }, async () => {
+test("runPreview serverOnly: a .deployed that cannot be rewritten ends as preflight_failed before the deploy step", { skip: process.getuid?.() === 0 }, async () => {
   const dir = project({ lock: STALE_LOCK });
   const { result, lines } = await withReadOnlyDeployed(dir, () => withFakeNpx(dir, () => serverOnly(dir)));
   assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
   assert.match(result.hint, /Could not update .*\.deployed/);
+  assert.equal(result.failedStep.command, preview.PREPARE_DEPLOYED_STEP);
   assert.equal(result.verseMismatch?.deployedWith, null);
-  assert.deepEqual(lines, [], "no step runs");
+  assert.equal(lines.some((l) => l.includes("@agent8/deploy")), false, lines.join("\n"));
+});
+
+test("runPreview (full preflight): the reuse decision is made after install and build — a .deployed another deploy rewrote meanwhile is not trusted", async () => {
+  const dir = gitProject();
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  assert.deepEqual(uploadRecord(dir)["."].serverHash, "v1");
+  // New server code; during the build another session's prod deploy records
+  // its hash in .deployed (prod always uploads, the preview server has v1).
+  fs.writeFileSync(path.join(dir, "server", "code"), "v2");
+  const build = 'fs.writeFileSync(".deployed", JSON.stringify({ "server.js": "v2" }));';
+  const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY, build });
+  assert.equal(result.preflight.serverUpload, "always", JSON.stringify(result.preflight));
+  assert.deepEqual(uploads(dir), ["upload", "upload"]);
+});
+
+test("runPreview (full preflight): an .agent8.lock verse that changes during the build is the one compared with the record", async () => {
+  const dir = gitProject({ env: "VITE_AGENT8_ACCOUNT=0xabc\n", lock: `VITE_AGENT8_VERSE=${LOCK_VERSE}\n` });
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  const build = `fs.writeFileSync(".agent8.lock", "VITE_AGENT8_VERSE=${LOCAL_VERSE}\\n");`;
+  const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY, build });
+  assert.equal(result.preflight.serverUpload, "always");
+  assert.deepEqual(uploads(dir), ["upload", "upload"]);
+  assert.equal(uploadRecord(dir)["."].verse, LOCAL_VERSE);
+});
+
+test("runPreview (full preflight): the upload endpoint (VITE_AGENT8_REMOTE_URL in .env) is part of the record", async () => {
+  const dir = gitProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\nVITE_AGENT8_REMOTE_URL=https://a.example\n` });
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  assert.deepEqual(uploads(dir), ["upload", "skip"], "same endpoint: reused");
+  assert.equal(uploadRecord(dir)["."].remoteUrl, "https://a.example");
+  fs.writeFileSync(path.join(dir, ".env"), `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\nVITE_AGENT8_REMOTE_URL=https://b.example\n`);
+  const { result } = await withFakeNpx(dir, () => startOnlyPreview(dir), { deploy: CLI_LIKE_DEPLOY });
+  assert.equal(result.preflight.serverUpload, "always");
+  assert.deepEqual(uploads(dir), ["upload", "skip", "upload"]);
+});
+
+test("verse8_preview: blank install / preview commands are refused by the schema", () => {
+  for (const field of ["installCommand", "previewCommand"]) {
+    assert.equal(previewInputSchema.safeParse({ [field]: "   " }).success, false, field);
+  }
+  assert.equal(previewInputSchema.parse({ installCommand: "  npm ci  " }).installCommand, "npm ci");
 });
 
 test("runPreview (full preflight): a failed deploy carries the notice; the lock is named as a possible cause only when the deploy used it", async () => {
@@ -883,11 +928,18 @@ test("runPreview: a verse the checkpoint created in this call reaches the previe
   assert.ok(notice.hint.includes(`.agent8.lock names ${LOCK_VERSE}`), notice.hint);
 });
 
-// Port 1: no test binds it, so the readiness check finds it free and the
-// dev server (which exits at once, or never starts) never binds it. Skipped
-// when something on the host already listens there.
-const PORT_1_BUSY = await isLoopbackPortInUse(1);
-const port1 = { skip: PORT_1_BUSY && "something on this host listens on port 1" };
+// A low port nothing on this host listens on, checked once up front rather
+// than assumed: no test binds ports this low, and the dev server (which exits
+// at once, or never starts) never binds it either, so the readiness check
+// keeps finding it free. Skipped only if every candidate is taken.
+let FREE_LOW_PORT = null;
+for (const p of [1, 7, 9, 11, 13, 17, 19]) {
+  if (!(await isLoopbackPortInUse(p))) {
+    FREE_LOW_PORT = p;
+    break;
+  }
+}
+const port1 = { skip: FREE_LOW_PORT === null && "every low candidate port is taken on this host" };
 
 /** The failure result carries this call's checkpoint and preflight, as a success does. */
 function assertCarriesCheckpointAndPreflight(result, dir) {
@@ -897,25 +949,20 @@ function assertCarriesCheckpointAndPreflight(result, dir) {
 
 test("runPreview: a dev server that does not come up still returns the checkpoint (envCreatedVerse) and the preflight (verseMismatch)", port1, async () => {
   const dir = lockOnlyCheckpointProject();
-  const out = await fullPreview(dir, { previewPort: 1, previewCommand: "node -e 0", readinessTimeoutMs: 5000 });
+  const out = await fullPreview(dir, { previewPort: FREE_LOW_PORT, previewCommand: "node -e 0", readinessTimeoutMs: 5000 });
   const result = out.result.result;
   assert.equal(result.stage, "dev_server_not_ready", JSON.stringify(result));
   assertCarriesCheckpointAndPreflight(result, dir);
 });
 
-test("runPreview: a dev server that cannot be spawned (empty command, or a log path spawn cannot open) still returns the checkpoint and the preflight", port1, async () => {
-  for (const [extra, error] of [
-    [{ previewCommand: "   " }, "empty_command"],
-    // A directory as the log file: opening it for append throws before spawn.
-    [{ previewCommand: "node -e 0", logPath: "." }, undefined],
-  ]) {
-    const dir = lockOnlyCheckpointProject();
-    const out = await fullPreview(dir, { previewPort: 1, ...extra });
-    const result = out.result.result;
-    assert.equal(result.stage, "preview_spawn_failed", JSON.stringify(result));
-    if (error) assert.equal(result.error, error);
-    assertCarriesCheckpointAndPreflight(result, dir);
-  }
+test("runPreview: a dev server that cannot be spawned (a log path spawn cannot open) still returns the checkpoint and the preflight", port1, async () => {
+  const dir = lockOnlyCheckpointProject();
+  // A directory as the log file: opening it for append throws before spawn.
+  // (A blank previewCommand, the other spawn failure, is refused by the schema.)
+  const out = await fullPreview(dir, { previewPort: FREE_LOW_PORT, previewCommand: "node -e 0", logPath: "." });
+  const result = out.result.result;
+  assert.equal(result.stage, "preview_spawn_failed", JSON.stringify(result));
+  assertCarriesCheckpointAndPreflight(result, dir);
 });
 
 test("runPreview (full preflight): no login on a game-server project → preflight_failed with the notice and the commit field", async () => {
@@ -1051,6 +1098,27 @@ test("verseId description: the preview wording is on the two lookup tools only, 
     assert.ok(schema.shape.verseId.description, "has a description");
     assert.doesNotMatch(schema.shape.verseId.description, preview);
   }
+});
+
+test("verse8_gameserver / verse8_deploy_status: an explicit verseId follows the rule an env-file preview verse follows", async () => {
+  for (const [schema, base] of [
+    [gameserverInputSchema, { action: "status", target: "preview" }],
+    [deployStatusInputSchema, {}],
+  ]) {
+    const parse = (verseId) => schema.safeParse({ ...base, verseId }).success;
+    assert.equal(parse("my.game"), true, "a `.` the env files may hold");
+    for (const bad of ["-x", ".", "..", "a b", "a".repeat(129)]) assert.equal(parse(bad), false, bad);
+  }
+  const dir = checkpointProject({ env: `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VERSE}\n` });
+  const gw = await withFetch(() => json(200, { version: "1" }), () =>
+    runGameserver(gameserverInputSchema.parse({ projectDir: dir, action: "status", target: "preview", verseId: "my.game" }), dir),
+  );
+  assert.equal(gw.result.verse, "my.game-preview", JSON.stringify(gw.result));
+  const st = await withFetch((u) => (u.pathname.startsWith("/v1/verses/") ? json(200, { version: "1" }) : json(404, { message: "Verse not found" })), () =>
+    runDeployStatus(deployStatusInputSchema.parse({ projectDir: dir, verseId: "my.game" }), dir),
+  );
+  assert.equal(st.result.ok, true, JSON.stringify(st.result));
+  assert.equal(st.result.gameServer.preview.verse, "my.game-preview");
 });
 
 test("verse8_gameserver preview and verse8_deploy_status read the preview verse the way the preview deploy does (.env.local wins)", async () => {

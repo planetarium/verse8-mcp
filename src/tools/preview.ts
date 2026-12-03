@@ -87,8 +87,12 @@ export const previewInputSchema = z
     skipAttachCheck: z.boolean().default(false),
 
     // Preview-specific
+    // Blank commands are refused here: an empty install command would leave
+    // no step to run, and the preflight would report a deploy that never ran.
     previewCommand: z
       .string()
+      .trim()
+      .min(1)
       .default("bun run dev")
       .describe(
         "Shell command to launch the Vite dev server. Verse8 default is `bun run dev`. Override only when the project overrides it in package.json.",
@@ -123,6 +127,7 @@ export const previewInputSchema = z
       ),
     installCommand: z
       .string()
+      .trim()
       .min(1)
       .default("bun update")
       .describe(
@@ -543,6 +548,18 @@ interface PreviewUploadRecord {
   verse: string;
   /** `.deployed`'s server.js entry right after that upload. */
   serverHash: string;
+  /**
+   * The upload endpoint the CLI used: `.env`'s VITE_AGENT8_REMOTE_URL (the
+   * CLI reads it from `.env` only), null for its default. A record written
+   * before this field existed counts as null.
+   */
+  remoteUrl: string | null;
+}
+
+/** Where a preview deploy sends server.js: the verse and the endpoint. */
+export interface UploadTarget {
+  verse: string | null;
+  remoteUrl: string | null;
 }
 
 /** The git dir holding the record, and this project's key in it. */
@@ -584,7 +601,7 @@ function readUploadRecord(cwd: string): PreviewUploadRecord | null {
   if (!at) return null;
   const entry = readRecordFile(at.file)[at.key] as Partial<PreviewUploadRecord> | undefined;
   return typeof entry?.verse === "string" && typeof entry?.serverHash === "string"
-    ? { verse: entry.verse, serverHash: entry.serverHash }
+    ? { verse: entry.verse, serverHash: entry.serverHash, remoteUrl: typeof entry.remoteUrl === "string" ? entry.remoteUrl : null }
     : null;
 }
 
@@ -607,27 +624,50 @@ function recordableVerse(cwd: string): string | null {
 }
 
 /**
- * Before a full preview deploy: keep `.deployed`'s server.js hash only when
- * the last preview upload from this folder went to this same `verse` and
- * `.deployed` still holds the hash that upload recorded. The CLI then uploads
- * only if the code changed, so re-running the preview with the same server
- * code does not make the game server reload the verse (dropping connections
- * and room state). Any other case — another verse, a hash a prod deploy
- * rewrote, no record, no git dir — drops the hash so the upload happens.
- * Throws when `.deployed` cannot be rewritten.
+ * Where the preview deploy sends server.js, read at the moment it is called
+ * (right before the deploy step, so a lock or `.env` edit during install and
+ * build counts): the verse as `recordableVerse` gives it, and `.env`'s
+ * VITE_AGENT8_REMOTE_URL.
  */
-export function prepareServerUpload(cwd: string, verse: string | null): ServerUploadMode {
+export function readUploadTarget(cwd: string): UploadTarget {
+  return { verse: recordableVerse(cwd), remoteUrl: readEnvValue(cwd, "VITE_AGENT8_REMOTE_URL", [".env"]).value };
+}
+
+/**
+ * Right before a full preview's deploy step: keep `.deployed`'s server.js
+ * hash only when the last preview upload from this folder went to this same
+ * verse and endpoint and `.deployed` still holds the hash that upload
+ * recorded. The CLI then uploads only if the code changed, so re-running the
+ * preview with the same server code does not make the game server reload the
+ * verse (dropping connections and room state). Any other case — another verse
+ * or endpoint, a hash a prod deploy rewrote, no record, no git dir — drops the
+ * hash so the upload happens. Deciding after install and build leaves only
+ * the deploy itself for another session to race with. Throws when `.deployed`
+ * cannot be rewritten.
+ */
+export function prepareServerUpload(cwd: string, target: UploadTarget): ServerUploadMode {
   const record = readUploadRecord(cwd);
   const hash = readDeployedServerHash(cwd);
-  if (verse && record && hash && record.verse === verse && record.serverHash === hash) return "if_changed";
-  forgetDeployedServerHash(cwd);
+  if (
+    target.verse &&
+    record &&
+    hash &&
+    record.verse === target.verse &&
+    record.remoteUrl === target.remoteUrl &&
+    record.serverHash === hash
+  ) {
+    return "if_changed";
+  }
+  dropDeployedHash(cwd);
   return "always";
 }
 
 /**
  * Whether the preview deploy step ran: `uploaded` when every step passed,
  * `deploy_failed` when the deploy step (always the last) failed, `not_run`
- * when an earlier step (install, gameserver build) failed.
+ * when something before it failed (install, gameserver build, or preparing
+ * `.deployed`). This is the one place that tells a deploy failure from an
+ * earlier one; the upload record and the mismatch notice both use it.
  */
 export type DeployOutcome = "uploaded" | "deploy_failed" | "not_run";
 
@@ -636,25 +676,29 @@ export function deployOutcome(
   steps: PreflightSpec[],
 ): DeployOutcome {
   if (result.ok) return "uploaded";
-  return result.failedStep.command === steps[steps.length - 1]?.command ? "deploy_failed" : "not_run";
+  const deployStep = steps[steps.length - 1];
+  return deployStep !== undefined && result.failedStep.command === deployStep.command ? "deploy_failed" : "not_run";
 }
 
 /**
- * After a preview: record the verse the deploy step went to with the hash the
- * CLI left in `.deployed`; clear this folder's entry when the deploy step
+ * After a preview: record the target the deploy step went to with the hash
+ * the CLI left in `.deployed`; clear this folder's entry when the deploy step
  * failed or there is nothing to pair (the next preview then uploads). When the
  * deploy step did not run, the server still has what the entry says, so the
  * entry is left alone.
  */
-export function recordServerUpload(cwd: string, verse: string | null, outcome: DeployOutcome): void {
+export function recordServerUpload(cwd: string, target: UploadTarget, outcome: DeployOutcome): void {
   if (outcome === "not_run") return;
   const at = recordLocation(cwd);
   if (!at) return;
   const hash = outcome === "uploaded" ? readDeployedServerHash(cwd) : null;
   try {
     const all = readRecordFile(at.file);
-    if (verse && hash) all[at.key] = { verse, serverHash: hash } satisfies PreviewUploadRecord;
-    else delete all[at.key];
+    if (target.verse && hash) {
+      all[at.key] = { verse: target.verse, serverHash: hash, remoteUrl: target.remoteUrl } satisfies PreviewUploadRecord;
+    } else {
+      delete all[at.key];
+    }
     fs.writeFileSync(at.file, JSON.stringify(all, null, 2));
   } catch {
     /* best effort: a missing entry only costs one more upload */
@@ -815,7 +859,8 @@ export function verseMismatchNotice(
 
 /**
  * A gameserver preflight that stops before any step runs (no login, an
- * unsafe env value, `.deployed` not writable). It carries the verseMismatch
+ * unsafe env value). A `.deployed` that cannot be rewritten stops later, right
+ * before the deploy step, as a failed `PREPARE_DEPLOYED_STEP`. It carries the verseMismatch
  * notice like a failed step does (no deploy ran, so `deployedWith` is null)
  * and, on the full preview, the checkpoint this call made.
  */
@@ -847,6 +892,15 @@ function deployedWriteHint(cwd: string, e: unknown): string {
   );
 }
 
+/** `forgetDeployedServerHash`, with a write failure explained for the hint. */
+function dropDeployedHash(cwd: string): boolean {
+  try {
+    return forgetDeployedServerHash(cwd);
+  } catch (e) {
+    throw new Error(deployedWriteHint(cwd, e));
+  }
+}
+
 /**
  * The notice for a preflight that stopped at `failed`, and the line its hint
  * gets. The deploy flags count as used only when the deploy step itself
@@ -861,8 +915,7 @@ function failedPreflightNotice(
   failed: PreflightStepResult,
   opts: { createdVerse?: string | null } = {},
 ): { notice: VerseMismatchNotice | undefined; hintSuffix: string } {
-  const deployStep = steps[steps.length - 1];
-  const deployRan = deployStep !== undefined && failed.command === deployStep.command;
+  const deployRan = deployOutcome({ ok: false, failedStep: failed }, steps) === "deploy_failed";
   const notice = verseMismatchNotice(sources, deployRan ? target : null, opts);
   if (!notice) return { notice, hintSuffix: "" };
   const lockUsed =
@@ -875,11 +928,20 @@ function failedPreflightNotice(
   };
 }
 
+/** The name a failed `beforeDeploy` hook reports as its step (not the deploy step). */
+export const PREPARE_DEPLOYED_STEP = "prepare .deployed for the preview deploy";
+
 function runPreflightSteps(
   cwd: string,
   steps: PreflightSpec[],
   timeoutMs: number,
   token: string | null,
+  /**
+   * Runs right before the last step (the gameserver deploy), after install and
+   * build. A throw stops the preflight there, reported as a failed step named
+   * `PREPARE_DEPLOYED_STEP` with the message as its stderr.
+   */
+  beforeDeploy?: () => void,
 ):
   | { ok: true; results: PreflightStepResult[] }
   | { ok: false; failedStep: PreflightStepResult; completed: PreflightStepResult[] } {
@@ -891,7 +953,18 @@ function runPreflightSteps(
   // npx is a .cmd shim on Windows, so the steps run through the shell there
   // (the gameserver build failed with `spawnSync npx ENOENT` without it).
   const shell = stepsUseShell();
-  for (const step of steps) {
+  for (const [index, step] of steps.entries()) {
+    if (beforeDeploy && index === steps.length - 1) {
+      try {
+        beforeDeploy();
+      } catch (e) {
+        return {
+          ok: false,
+          failedStep: { command: PREPARE_DEPLOYED_STEP, durationMs: 0, exitCode: -1, stdoutTail: "", stderrTail: maskedTail(safeErrorHint(e)) },
+          completed,
+        };
+      }
+    }
     const start = Date.now();
     let stdout = "";
     let stderr = "";
@@ -989,16 +1062,17 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
   if (!resolved.ok) return preflightSetupFailure(cwd, resolved.hint, UNSAFE_VALUE_TAIL);
   // serverOnly is the explicit "deploy my server" call: it always uploads.
   // It still records the upload, so the next full preview knows it is there.
-  let forcedServerUpload: boolean;
-  try {
-    forcedServerUpload = forgetDeployedServerHash(cwd);
-  } catch (e) {
-    return preflightSetupFailure(cwd, deployedWriteHint(cwd, e), safeErrorHint(e));
-  }
-  const deployVerse = recordableVerse(cwd);
+  // The hash is dropped (and the target read) right before the deploy step,
+  // after the build, as on a full preview.
+  let forcedServerUpload = false;
+  let uploadTarget: UploadTarget = { verse: null, remoteUrl: null };
   const steps = buildPreflightSteps(input.installCommand, true, { token, skipInstall: true, target: resolved.target });
-  const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
-  recordServerUpload(cwd, deployVerse, deployOutcome(result, steps));
+  const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token, () => {
+    uploadTarget = readUploadTarget(cwd);
+    forcedServerUpload = dropDeployedHash(cwd);
+  });
+  recordServerUpload(cwd, uploadTarget, deployOutcome(result, steps));
+  const deployVerse = uploadTarget.verse;
   if (!result.ok) {
     const { notice: verseMismatch, hintSuffix } = failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep);
     return {
@@ -1123,19 +1197,25 @@ export async function runPreview(
     // changed (an `.env` edit, or the flags replacing the lock's verse) the
     // new verse would get no server while the result says it was deployed.
     // The hash is dropped unless the last preview upload went to this verse
-    // with this hash (then the CLI's own check skips unchanged code).
-    const deployVerse = gameserver ? recordableVerse(cwd) : null;
+    // and endpoint with this hash (then the CLI's own check skips unchanged
+    // code). Decided right before the deploy step, after install and build.
+    let uploadTarget: UploadTarget = { verse: null, remoteUrl: null };
     let serverUpload: ServerUploadMode | undefined;
-    if (gameserver) {
-      try {
-        serverUpload = prepareServerUpload(cwd, deployVerse);
-      } catch (e) {
-        return preflightSetupFailure(cwd, deployedWriteHint(cwd, e), safeErrorHint(e), failedEarly);
-      }
-    }
     const steps = buildPreflightSteps(input.installCommand, gameserver, { token, target: resolved?.target });
-    const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
-    if (gameserver) recordServerUpload(cwd, deployVerse, deployOutcome(result, steps));
+    const result = runPreflightSteps(
+      cwd,
+      steps,
+      input.preflightTimeoutMs,
+      token,
+      gameserver
+        ? () => {
+            uploadTarget = readUploadTarget(cwd);
+            serverUpload = prepareServerUpload(cwd, uploadTarget);
+          }
+        : undefined,
+    );
+    if (gameserver) recordServerUpload(cwd, uploadTarget, deployOutcome(result, steps));
+    const deployVerse = uploadTarget.verse;
     if (!result.ok) {
       const failed = resolved?.ok
         ? failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep, { createdVerse })
@@ -1171,7 +1251,7 @@ export async function runPreview(
         ? {
             serverUploadHint:
               `server.js was uploaded to ${deployVerse}-preview only if it changed since this folder's last preview upload there. ` +
-              "If the web editor or another clone may have deployed different server code to that verse, re-run with serverOnly: true.",
+              "If the web editor or another clone may have deployed different server code to that verse, or another deploy in this folder (e.g. verse8_deploy in another session) ran at the same time, re-run with serverOnly: true.",
           }
         : {}),
     };

@@ -7,10 +7,10 @@ import { rejectedTokenHint } from "../context/token.js";
 import { redactHead, safeErrorHint } from "../util/redact.js";
 import {
   PREVIEW_VERSE_ID_DESCRIPTION,
+  previewVerseIdField,
   projectDirField,
   resolvePreviewVerse,
   resolveVerseContext,
-  verseIdField,
 } from "./verseContext.js";
 
 /**
@@ -23,7 +23,7 @@ import {
 export const deployStatusInputSchema = z
   .object({
     projectDir: projectDirField,
-    verseId: verseIdField.describe(PREVIEW_VERSE_ID_DESCRIPTION),
+    verseId: previewVerseIdField.describe(PREVIEW_VERSE_ID_DESCRIPTION),
   })
   .strict();
 

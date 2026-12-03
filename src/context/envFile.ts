@@ -66,7 +66,7 @@ export interface EnsureVerse8EnvOptions {
 export function parseDotenv(raw: string): Map<string, string> {
   const out = new Map<string, string>();
   if (!raw) return out;
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of raw.split(/\r\n?|\n/)) {
     const trimmed = line.trim().replace(/^export\s+/, "");
     if (!trimmed || trimmed.startsWith("#")) continue;
     const eq = trimmed.indexOf("=");

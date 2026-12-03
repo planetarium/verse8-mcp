@@ -30,6 +30,22 @@ export const verseIdField = z
   .optional()
   .describe("Verse id to act on. Defaults to VITE_AGENT8_VERSE in <projectDir>/.env.");
 
+/**
+ * `verseId` for the tools that also look up the preview server
+ * (verse8_gameserver, verse8_deploy_status): the same values the preview
+ * deploy accepts from the env files (`isSafeCliValue`, so `.` too), at most
+ * 128 characters, and never `.` or `..` alone (the gateway puts the verse into
+ * one URL path segment). An explicit verse and the one read from the files
+ * then follow one rule.
+ */
+export const previewVerseIdField = z
+  .string()
+  .max(128)
+  .refine((v) => isSafeCliValue(v) && v !== "." && v !== "..", {
+    message: 'verseId must be letters, digits, "_", "." or "-", not starting with "-"',
+  })
+  .optional();
+
 /** Description of `verseId` for the tools that also look up the preview server. */
 export const PREVIEW_VERSE_ID_DESCRIPTION =
   "Verse id to act on. Defaults to VITE_AGENT8_VERSE in <projectDir>/.env. A preview lookup uses the verse verse8_preview deploys to: the verse the client reads (.env.development.local > .env.development > .env.local > .env), else .agent8.lock, else .env — so it works without a .env verse.";
@@ -73,7 +89,9 @@ export function resolveVerseContext(
       hint: `No verseId given and VITE_AGENT8_VERSE is absent from ${path.join(projectDir, ".env")}. Pass verseId, or projectDir of an attached verse8 project.`,
     };
   }
-  if (!VERSE_ID.test(verseId)) {
+  // An explicit verseId was checked by the tool's own schema (verseIdField, or
+  // previewVerseIdField on the preview lookups); the `.env` value is checked here.
+  if (!input.verseId && !VERSE_ID.test(verseId)) {
     return { ok: false, error: "invalid_input", hint: "VITE_AGENT8_VERSE in .env contains unexpected characters." };
   }
   return { ok: true, projectDir, verseId, token, tokenWhere };

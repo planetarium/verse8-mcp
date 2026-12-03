@@ -90,6 +90,13 @@ test("parseDotenv: a quoted value counts as quoted only when the closing quote e
   assert.equal(m.get("E"), "live");
 });
 
+test("parseDotenv: a lone CR ends a line, as in dotenv — a quoted value before it stays quoted and the next key is read", () => {
+  const m = parseDotenv('VITE_AGENT8_VERSE="live"\rOTHER=keep\r\nLAST=1');
+  assert.equal(m.get("VITE_AGENT8_VERSE"), "live");
+  assert.equal(m.get("OTHER"), "keep");
+  assert.equal(m.get("LAST"), "1");
+});
+
 test("readEnvVerse / readEnvAccount: a trailing comment and `export ` are not part of the value", () => {
   const dir = tmpProject();
   try {
