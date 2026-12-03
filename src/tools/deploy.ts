@@ -1078,9 +1078,9 @@ export async function runDeploy(
   }
   // `@agent8/deploy` reads `.agent8.lock` before `.env`; the upload step
   // passes the `.env` values as flags, which win over both, so the lock
-  // cannot redirect a publish. Report it when the two files disagree. An
-  // update deploys without a dryRun, so outside dryRun this warning is read
-  // after the publish: it reports what happened rather than asking first.
+  // cannot redirect a publish. Report it when the two files disagree. If the
+  // caller skipped the dryRun, this warning is read after the publish, so
+  // outside dryRun it reports what happened rather than asking first.
   const lockDiffers = verseSourceDifferences(cwd, [".env"]);
   if (lockDiffers.length > 0) {
     const listed = lockDiffers.map((d) => `${d.key}: .agent8.lock ${d.lock}, .env ${d.env ?? "(not set)"}`).join("; ");

@@ -53,8 +53,10 @@ export interface EnsureVerse8EnvOptions {
 /**
  * Parse a .env-style string into a key→value map, reading single-line
  * entries the way dotenv 16 does (Vite and `@agent8/deploy` both parse with
- * it; `@agent8/deploy` 1.5.6 depends on dotenv ^16.4.7 and reads `.env` and
- * `.agent8.lock` with `dotenv.parse`): blank / `#` lines are skipped, an `export ` prefix is dropped, a
+ * it — checked against `@agent8/deploy` 1.5.6, which depends on dotenv
+ * ^16.4.7 and reads `.env` and `.agent8.lock` with `dotenv.parse`; the deploy
+ * pin is `latest`, so a later release may differ): blank / `#` lines are
+ * skipped, an `export ` prefix is dropped, a
  * quoted value ends at its closing quote when only blanks or a `#` comment
  * follow it, and any other value ends at the first `#` — so
  * `"live"-staging` is read whole, quotes included, as dotenv reads it. Only
@@ -269,16 +271,19 @@ export function isSafeCliValue(value: string): boolean {
   return /^[A-Za-z0-9_.-]+$/.test(value) && !value.startsWith("-");
 }
 
-/** Shown instead of an `.agent8.lock` value that fails `isSafeCliValue`. */
-export const UNUSABLE_LOCK_VALUE = "(unusable value)";
+/** Shown instead of an `.agent8.lock` or env-file value that fails `isSafeCliValue`. */
+export const UNUSABLE_VALUE = "(unusable value)";
 
 /**
- * An `.agent8.lock` value as it may appear in a hint: other tooling writes
- * that file, so a value that is not a plain id is not echoed (it would end up
- * in text the agent reads as advice).
+ * A verse / account value as it may appear in a result or hint. Other tooling
+ * (or a cloned repository) can write `.agent8.lock` and the env files, so a
+ * value that is not a plain id is not echoed: it would end up in text the
+ * agent reads as advice.
  */
-export function shownLockValue(value: string): string {
-  return isSafeCliValue(value) ? value : UNUSABLE_LOCK_VALUE;
+export function shownValue(value: string): string;
+export function shownValue(value: string | null): string | null;
+export function shownValue(value: string | null): string | null {
+  return value === null || isSafeCliValue(value) ? value : UNUSABLE_VALUE;
 }
 
 /**
@@ -332,25 +337,25 @@ export function readPreviewVerse(projectDir: string): EnvValue {
 
 /**
  * What `@agent8/deploy` uses for `key` when it gets no flag: `.agent8.lock`,
- * else `.env` (its resolve-config). A lock value that is not a plain id comes
- * back as `UNUSABLE_LOCK_VALUE`.
+ * else `.env` (its resolve-config). A value that is not a plain id comes
+ * back as `UNUSABLE_VALUE`.
  */
 export function readCliFallback(projectDir: string, key: typeof VERSE_KEY | typeof ACCOUNT_KEY): EnvValue {
   const lockValue = parseDotenv(readAgent8Lock(projectDir) ?? "").get(key);
-  if (lockValue) return { value: shownLockValue(lockValue), file: AGENT8_LOCK_FILE };
+  if (lockValue) return { value: shownValue(lockValue), file: AGENT8_LOCK_FILE };
   const env = readEnvValue(projectDir, key, [".env"]);
-  return env.value ? env : { value: null, file: null };
+  return env.value ? { value: shownValue(env.value), file: env.file } : { value: null, file: null };
 }
 
 export interface VerseSourceDifference {
   key: typeof VERSE_KEY | typeof ACCOUNT_KEY;
-  /** The env-file value; null when the key is absent or empty there. */
+  /** The env-file value; null when the key is absent or empty there; `UNUSABLE_VALUE` when it is not a plain id. */
   env: string | null;
   /** The env file `env` came from; null when no file sets the key. */
   envFile: string | null;
   /**
    * `.agent8.lock` value (always set — an absent lock value is no
-   * difference); `UNUSABLE_LOCK_VALUE` when it is not a plain id.
+   * difference); `UNUSABLE_VALUE` when it is not a plain id.
    */
   lock: string;
 }
@@ -377,7 +382,9 @@ export function verseSourceDifferences(
     const lockValue = lock.get(key);
     if (!lockValue) continue;
     const env = readEnvValue(projectDir, key, files);
-    if (env.value !== lockValue) out.push({ key, env: env.value, envFile: env.file, lock: shownLockValue(lockValue) });
+    if (env.value !== lockValue) {
+      out.push({ key, env: shownValue(env.value), envFile: env.file, lock: shownValue(lockValue) });
+    }
   }
   return out;
 }

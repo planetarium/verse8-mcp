@@ -96,19 +96,29 @@ export function relateLocalToPublished(cwd: string, sha: string | null): LocalRe
   };
 }
 
-async function serverState(verse: string, token: string): Promise<Record<string, unknown>> {
+/** A game server's state, plus the gateway's HTTP status when it refused. */
+async function serverStateWithStatus(
+  verse: string,
+  token: string,
+): Promise<{ state: Record<string, unknown>; status?: number }> {
   try {
     const view = await gatewayGet<{ version?: string | null }>(verse, "/server-view", token);
-    if (!view.ok) return { verse, error: `HTTP ${view.status}: ${view.error}` };
+    if (!view.ok) return { state: { verse, error: `HTTP ${view.status}: ${view.error}` }, status: view.status };
     const overview = await gatewayGet<{ state?: string }>(verse, "/overview", token);
     return {
-      verse,
-      version: view.data.version ?? null,
-      state: overview.ok ? overview.data.state ?? null : null,
+      state: {
+        verse,
+        version: view.data.version ?? null,
+        state: overview.ok ? overview.data.state ?? null : null,
+      },
     };
   } catch (e) {
-    return { verse, error: safeErrorHint(e) };
+    return { state: { verse, error: safeErrorHint(e) } };
   }
+}
+
+async function serverState(verse: string, token: string): Promise<Record<string, unknown>> {
+  return (await serverStateWithStatus(verse, token)).state;
 }
 
 export type DeployStatusResult =
@@ -128,9 +138,23 @@ export async function runDeployStatus(
   if (!ctx.ok) {
     // No `.env` verse, so nothing is published from here (verse8_deploy
     // publishes the `.env` verse), but a preview may still be deployed.
-    if (ctx.error !== "missing_verse_env" || !pv.ok) return ctx;
+    if (ctx.error !== "missing_verse_env") return ctx;
+    // The preview verse is the one to fix (e.g. an unusable `.env.local`
+    // value), so its hint goes back, as verse8_gameserver's preview does.
+    if (!pv.ok) return pv.error === "invalid_input" ? pv : ctx;
     const pctx = resolveVerseContext(input, serverCwd, undefined, { preview: true });
     if (!pctx.ok) return pctx;
+    // The only upstream call here is the gateway: a refused login has to end
+    // as it does on the getVerse path, not as an odd preview error.
+    const preview = await serverStateWithStatus(`${pv.verseId}-preview`, pctx.token);
+    if (preview.status === 401 || preview.status === 403) {
+      return {
+        ok: false,
+        error: preview.status === 401 ? "unauthorized" : "forbidden",
+        status: preview.status,
+        hint: `The game server gateway refused the preview lookup (${String(preview.state.error)})${preview.status === 401 ? `. ${rejectedTokenHint(pctx.tokenWhere)}.` : ""}`,
+      };
+    }
     return {
       ok: true,
       verseId: null,
@@ -140,7 +164,7 @@ export async function runDeployStatus(
       local: relateLocalToPublished(pctx.projectDir, null),
       gameServer: {
         prod: { verse: null, error: ctx.hint },
-        preview: await serverState(`${pv.verseId}-preview`, pctx.token),
+        preview: preview.state,
         serverCodeUploadedAt: null,
         serverCodeUploadedAtNote: SERVER_UPLOAD_TIME_NOTE,
       },
