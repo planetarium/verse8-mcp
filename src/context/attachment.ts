@@ -9,7 +9,9 @@ import { resolveHooksDir } from "./hooks.js";
  *   - `<hooksDir>/pre-commit`  is the verse8-mcp dispatcher
  *   - `<hooksDir>/commit-msg`  is the verse8-mcp dispatcher
  *   - `AGENTS.md` (or `CLAUDE.md`) exists at the project root with a
- *     verse8-mcp signature
+ *     verse8-mcp signature — the verse8 template, or the marked verse8-mcp
+ *     section attach adds to a doc it did not write (a web template's own
+ *     AGENTS.md, #74)
  *
  * `<hooksDir>` is `.git/hooks` by default, OR the value of
  * `git config --get core.hooksPath` when configured (husky / lefthook /

@@ -116,7 +116,9 @@ test("AGENTS_MD_TEMPLATE: install specs with `^` are double-quoted", () => {
 });
 
 test("AGENTS_MD_TEMPLATE: spells out the R3F steps, no Incanto install", () => {
-  assert.match(AGENTS_MD_TEMPLATE, /verse8_attach` with `overwriteAgentsDoc: true`/);
+  // A plain re-attach refreshes the skills section (#74); overwriting the doc is not needed.
+  assert.match(AGENTS_MD_TEMPLATE, /Re-run `verse8_attach` \(it refreshes the skills section below\)/);
+  assert.doesNotMatch(AGENTS_MD_TEMPLATE, /overwriteAgentsDoc/);
   assert.match(AGENTS_MD_TEMPLATE, /React 18\? Type-check and run it after/);
   assert.match(AGENTS_MD_TEMPLATE, /2D game stays on the 2D stack \(Phaser\)/);
   assert.doesNotMatch(AGENTS_MD_TEMPLATE, /bun add incanto/);

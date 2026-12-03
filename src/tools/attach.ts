@@ -43,6 +43,11 @@ import {
   AGENTS_MD_TEMPLATE,
   AGENTS_MD_TEMPLATE_HAS_CATALOG_MARKER,
 } from "../prompts/agentsMdTemplate.js";
+import {
+  renderTemplateDoc,
+  upsertManagedBlock,
+  type ManagedBlockAction,
+} from "../prompts/agentsDocBlock.js";
 import { resolveHooksDir, writeHook } from "../context/hooks.js";
 import {
   renderPluginInstructions,
@@ -60,6 +65,8 @@ import { RollbackJournal } from "../util/rollback.js";
  *
  * Idempotent: running on an already-attached project re-verifies files
  * without clobbering existing content (unless `overwriteAgentsDoc` is true).
+ * An existing AGENTS.md / CLAUDE.md keeps its text; only the marked
+ * verse8-mcp section (skills catalog) is added or refreshed (#74).
  */
 
 export const attachInputSchema = z
@@ -79,7 +86,7 @@ export const attachInputSchema = z
       .boolean()
       .default(false)
       .describe(
-        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost. Default false preserves user edits.",
+        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost. Default false keeps their text and only adds or refreshes the verse8-mcp section (between its marker comments) with the skills catalog.",
       ),
     overwriteAllSkills: z
       .boolean()
@@ -111,7 +118,8 @@ export type AttachResult =
       installed: {
         preCommitHook: "created" | "already-present";
         commitMsgHook: "created" | "already-present";
-        agentsDoc: "created" | "skipped-existing" | "overwritten";
+        agentsDoc: AgentsDocStatus;
+        agentsDocFiles: AgentsDocFiles;
         projectMarker: "created" | "already-present";
         skills: SkillWriteResult;
         skillPlugins: SkillPluginsReport;
@@ -217,7 +225,8 @@ export interface ApplyAttachmentArtifactsOptions {
 export interface ApplyAttachmentArtifactsResult {
   preCommitHook: "created" | "already-present";
   commitMsgHook: "created" | "already-present";
-  agentsDoc: "created" | "skipped-existing" | "overwritten";
+  agentsDoc: AgentsDocStatus;
+  agentsDocFiles: AgentsDocFiles;
   projectMarker: "created" | "already-present";
   skills: SkillWriteResult;
   skillPlugins: SkillPluginsReport;
@@ -225,6 +234,30 @@ export interface ApplyAttachmentArtifactsResult {
   gitIgnore: EnsureGitIgnoreResult;
   claudeGitIgnore: EnsureGitIgnoreResult;
 }
+
+/**
+ * `created` / `overwritten`: both docs are the verse8 template.
+ * `updated`: an existing doc kept its text and got the verse8-mcp section
+ * added or refreshed, or a missing counterpart was copied (#74).
+ * `skipped-existing`: nothing changed.
+ */
+export type AgentsDocStatus = "created" | "skipped-existing" | "overwritten" | "updated";
+export type AgentsDocName = "AGENTS.md" | "CLAUDE.md";
+/**
+ * Per file: `section-added` / `section-updated` — only the marked section
+ * changed; `copied` — the file was missing and is now a copy of the other;
+ * `malformed-section` — more than one marker pair, or an end before the
+ * start, so the file was left as is.
+ */
+export type AgentsDocFileStatus =
+  | "created"
+  | "overwritten"
+  | "copied"
+  | "section-added"
+  | "section-updated"
+  | "unchanged"
+  | "malformed-section";
+export type AgentsDocFiles = Record<AgentsDocName, AgentsDocFileStatus>;
 
 /**
  * Which vendored plugins this project gets, and why — read from the
@@ -294,7 +327,12 @@ export function applyAttachmentArtifacts(
 
     // Step 2 — AGENTS.md / CLAUDE.md.
     const agentsSnapshot = snapshotAgentsDocs(projectDir);
-    const agentsDoc = writeAgentsDoc(writer, projectDir, opts.overwrite, selection);
+    const { status: agentsDoc, files: agentsDocFiles } = writeAgentsDoc(
+      writer,
+      projectDir,
+      opts.overwrite,
+      selection,
+    );
     if (agentsDoc !== "skipped-existing") {
       journal.record(() => restoreAgentsDocs(writer, projectDir, agentsSnapshot));
     }
@@ -367,6 +405,7 @@ export function applyAttachmentArtifacts(
       preCommitHook,
       commitMsgHook,
       agentsDoc,
+      agentsDocFiles,
       projectMarker,
       skills: result,
       skillPlugins: reportSkillPlugins(selection),
@@ -540,40 +579,89 @@ function reverseSkillWrites(
   if (createdDirs.claude) writer.removeDirIfEmpty(path.dirname(skillsRoot));
 }
 
+const AGENTS_DOC_NAMES = ["AGENTS.md", "CLAUDE.md"] as const;
+
+function readDocIfFile(p: string): string | null {
+  try {
+    if (!fs.statSync(p).isFile()) return null;
+    return fs.readFileSync(p, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+const BLOCK_STATUS: Record<ManagedBlockAction, AgentsDocFileStatus> = {
+  added: "section-added",
+  updated: "section-updated",
+  unchanged: "unchanged",
+  malformed: "malformed-section",
+};
+
 function writeAgentsDoc(
   writer: ProjectWriter,
   projectDir: string,
   overwrite: boolean,
   selection: ProjectSkillSelection,
-): "created" | "skipped-existing" | "overwritten" {
+): { status: AgentsDocStatus; files: AgentsDocFiles } {
   // Dual-write: AGENTS.md (OMC/OpenAI) + CLAUDE.md (Claude Code native).
-  const agentsPath = path.join(projectDir, "AGENTS.md");
-  const claudePath = path.join(projectDir, "CLAUDE.md");
-  const existsAny = (() => {
-    for (const p of [agentsPath, claudePath]) {
-      try {
-        if (fs.statSync(p).isFile()) return true;
-      } catch {
-        /* missing */
-      }
-    }
-    return false;
-  })();
-  if (existsAny && !overwrite) return "skipped-existing";
+  const paths = {
+    "AGENTS.md": path.join(projectDir, "AGENTS.md"),
+    "CLAUDE.md": path.join(projectDir, "CLAUDE.md"),
+  };
+  const current = {
+    "AGENTS.md": readDocIfFile(paths["AGENTS.md"]),
+    "CLAUDE.md": readDocIfFile(paths["CLAUDE.md"]),
+  };
+  const existsAny = current["AGENTS.md"] !== null || current["CLAUDE.md"] !== null;
   // Active plugins' instructions follow the catalog, as the container
   // appends them after its base instructions.
-  const catalog = renderSkillsCatalog(selection.active);
-  const instructions = renderPluginInstructions(selection.plugins);
-  const rendered = AGENTS_MD_TEMPLATE.replace("{{SKILLS_CATALOG}}", () =>
-    instructions ? `${catalog}\n${instructions}` : catalog,
-  );
-  // Both checked before either is written, so a refused CLAUDE.md does not
+  const parts = {
+    catalog: renderSkillsCatalog(selection.active),
+    instructions: renderPluginInstructions(selection.plugins),
+  };
+
+  const next: Record<AgentsDocName, string> = { "AGENTS.md": "", "CLAUDE.md": "" };
+  const files = {} as AgentsDocFiles;
+  if (!existsAny || overwrite) {
+    const rendered = renderTemplateDoc(AGENTS_MD_TEMPLATE, parts);
+    for (const name of AGENTS_DOC_NAMES) {
+      next[name] = rendered;
+      files[name] = existsAny ? "overwritten" : "created";
+    }
+  } else {
+    // #74: an existing doc (a web template's AGENTS.md, or the user's own)
+    // keeps its text; only the marked verse8-mcp section is added or
+    // refreshed. A missing counterpart becomes a copy, as both are written
+    // together everywhere else — Claude Code reads only CLAUDE.md.
+    for (const name of AGENTS_DOC_NAMES) {
+      const text = current[name];
+      if (text === null) continue;
+      const r = upsertManagedBlock(text, parts);
+      next[name] = r.content;
+      files[name] = BLOCK_STATUS[r.action];
+    }
+    for (const name of AGENTS_DOC_NAMES) {
+      if (current[name] !== null) continue;
+      const other = name === "AGENTS.md" ? "CLAUDE.md" : "AGENTS.md";
+      next[name] = next[other];
+      files[name] = "copied";
+    }
+  }
+
+  const toWrite = AGENTS_DOC_NAMES.filter((name) => next[name] !== current[name]);
+  // All checked before any is written, so a refused CLAUDE.md does not
   // leave a half-updated pair behind.
-  writer.assertInside(agentsPath);
-  writer.assertInside(claudePath);
-  writer.writeFile(agentsPath, rendered);
-  writer.writeFile(claudePath, rendered);
-  return existsAny ? "overwritten" : "created";
+  for (const name of toWrite) writer.assertInside(paths[name]);
+  for (const name of toWrite) writer.writeFile(paths[name], next[name]);
+
+  const status: AgentsDocStatus = !existsAny
+    ? "created"
+    : overwrite
+      ? "overwritten"
+      : toWrite.length > 0
+        ? "updated"
+        : "skipped-existing";
+  return { status, files };
 }
 
 // Back-compat re-exports — skillWriter.test.mjs imports these names from

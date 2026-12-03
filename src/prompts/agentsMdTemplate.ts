@@ -344,7 +344,7 @@ A **3D** game with none of those (nor \`three\`) uses React Three Fiber
 1. \`bun add react@~19.3.1 react-dom@~19.3.1 "three@^0.187.0" "@react-three/fiber@^9.8.2" "@react-three/drei@^10.7.9" "@react-three/rapier@^2.2.0"\`
    and \`bun add -d @types/react@~19.3.0 @types/react-dom@~19.3.0 "@types/three@^0.187.0"\`.
    Had React 18? Type-check and run it after.
-2. Re-run \`verse8_attach\` with \`overwriteAgentsDoc: true\`.
+2. Re-run \`verse8_attach\` (it refreshes the skills section below).
 3. Read \`verse8://skill/r3f-rapier-essentials/SKILL.md\` before physics.
 
 A 2D game stays on the 2D stack (Phaser).
