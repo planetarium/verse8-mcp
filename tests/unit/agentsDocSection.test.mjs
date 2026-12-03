@@ -13,6 +13,9 @@ import {
   AGENTS_BLOCK_END,
   AGENTS_BLOCK_RULES,
   AGENTS_BLOCK_START,
+  TEMPLATE_ANCHOR_HEADING,
+  isVerse8Template,
+  renderManagedBlock,
   renderTemplateDoc,
   upsertManagedBlock,
 } from "../../dist/prompts/agentsDocBlock.js";
@@ -29,22 +32,27 @@ import { selectProjectSkills } from "../../dist/resources/pluginGate.js";
  */
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-// agent8-templates main 2fcae55, basic-3d/AGENTS.md — the file the backend
-// puts in a new basic-3d project's first commit.
-const BASIC_3D_AGENTS = fs.readFileSync(
-  path.resolve(here, "..", "fixtures", "templates", "basic-3d", "AGENTS.md"),
-  "utf8",
-);
-// Same dependencies as that template's package.json (2fcae55).
-const BASIC_3D_DEPS = {
-  "@agent8/gameserver": "^2.0.1",
-  "@react-three/drei": "^10.7.9",
-  "@react-three/fiber": "^9.8.2",
-  "@react-three/rapier": "^2.2.0",
-  react: "~19.3.1",
-  "react-dom": "~19.3.1",
-  three: "^0.187.0",
-};
+const fixtures = path.resolve(here, "..", "fixtures");
+// agent8-templates main 2fcae55: each web 3D template's AGENTS.md (the file
+// the backend puts in a new project's first commit) and its package.json.
+const TEMPLATES = [
+  "basic-3d",
+  "basic-3d-freeview",
+  "basic-3d-sideview",
+  "basic-3d-quarterview",
+  "basic-3d-firstpersonview",
+  "basic-3d-flightview",
+  "basic-3d-minecraft",
+];
+const templateDoc = (t) => fs.readFileSync(path.join(fixtures, "templates", t, "AGENTS.md"), "utf8");
+const templateDeps = (t) =>
+  JSON.parse(fs.readFileSync(path.join(fixtures, "templates", t, "package.json"), "utf8")).dependencies;
+const BASIC_3D_AGENTS = templateDoc("basic-3d");
+const BASIC_3D_DEPS = templateDeps("basic-3d");
+// AGENTS.md that upstream/main (24b34f2) wrote on a fresh attach of a
+// project with no dependencies — the catalog unmarked.
+const PRE_74_DOC = fs.readFileSync(path.join(fixtures, "agents-docs", "pre-74-template.AGENTS.md"), "utf8");
+
 const USER_AGENTS = "# My game\r\n\r\nUse tabs. Never touch `legacy/`.\r\n";
 const OPTS = { overwrite: false, projectId: "test", walletAddress: null };
 
@@ -53,21 +61,33 @@ function project(files, deps = {}) {
   execFileSync("git", ["init", "-q"], { cwd: root });
   fs.mkdirSync(path.join(root, ".verse8"));
   fs.writeFileSync(path.join(root, ".verse8", "project.json"), '{"version":1,"projectId":"test"}\n');
-  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ dependencies: deps }));
+  setDeps(root, deps);
   for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(root, name), body);
   return root;
 }
-
+const setDeps = (root, deps) =>
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ dependencies: deps }));
 const read = (root, name) => fs.readFileSync(path.join(root, name), "utf8");
+const write = (root, name, body) => fs.writeFileSync(path.join(root, name), body);
 const count = (text, needle) => text.split(needle).length - 1;
+const crlf = (s) => s.replace(/\n/g, "\r\n");
 
-/** Text outside the section, for the byte-for-byte check. */
+function withProject(files, deps, fn) {
+  const root = project(files, deps);
+  try {
+    return fn(root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** Text outside the section (marker lines included in the section). */
 function outside(text) {
   const s = text.indexOf(AGENTS_BLOCK_START);
   const e = text.indexOf(AGENTS_BLOCK_END);
   assert.ok(s >= 0 && e > s, "section markers present and in order");
-  const afterEnd = text.indexOf("\n", e) + 1;
-  return text.slice(0, s) + text.slice(afterEnd);
+  const nl = text.indexOf("\n", e);
+  return text.slice(0, s) + (nl === -1 ? "" : text.slice(nl + 1));
 }
 
 function section(text) {
@@ -75,37 +95,38 @@ function section(text) {
 }
 
 function partsFor(deps) {
-  const root = project({}, deps);
-  try {
+  return withProject({}, deps, (root) => {
     const sel = selectProjectSkills(listSkillResources(), root, vendorPluginsRoot());
     return { catalog: renderSkillsCatalog(sel.active), instructions: renderPluginInstructions(sel.plugins) };
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+  });
 }
+const blockFor = (deps, withRules = true) => renderManagedBlock({ ...partsFor(deps), withRules });
+
+// ---------------------------------------------------------------- web templates
 
 test("attach on the basic-3d template: AGENTS.md gets the section, its own text is unchanged, CLAUDE.md is a copy, project counts as attached", () => {
-  const root = project({ "AGENTS.md": BASIC_3D_AGENTS }, BASIC_3D_DEPS);
-  try {
+  withProject({ "AGENTS.md": BASIC_3D_AGENTS }, BASIC_3D_DEPS, (root) => {
     assert.equal(detectAttachment(root).checks.agentsDoc, false, "the template's AGENTS.md alone carries no verse8 signature");
     const r = applyAttachmentArtifacts(root, OPTS);
     assert.equal(r.agentsDoc, "updated");
     assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "copied" });
+    assert.equal(r.agentsDocWarning, undefined);
 
+    // Template text kept byte for byte; attach adds one blank line, then the section.
     const agents = read(root, "AGENTS.md");
-    // Template text kept byte for byte; attach adds one blank line, then the section, at the end.
-    assert.equal(agents, `${BASIC_3D_AGENTS}\n${agents.slice(agents.indexOf(AGENTS_BLOCK_START))}`);
-    assert.ok(agents.endsWith(`${AGENTS_BLOCK_END}\n`));
+    assert.equal(agents, `${BASIC_3D_AGENTS}\n${blockFor(BASIC_3D_DEPS)}`);
     assert.equal(read(root, "CLAUDE.md"), agents);
 
+    // The template's stack installs the r3f plugin: its skill and rules are in the section.
+    assert.ok(fs.existsSync(path.join(root, ".claude", "skills", "r3f-rapier-essentials", "SKILL.md")));
     const s = section(agents);
-    assert.match(s, /## Available Verse8 skills/);
-    // Every installed skill has a catalog row.
-    for (const name of fs.readdirSync(path.join(root, ".claude", "skills"))) {
-      if (fs.existsSync(path.join(root, ".claude", "skills", name, "SKILL.md"))) {
-        assert.ok(s.includes(`| \`${name}\` |`), `catalog row for installed skill ${name}`);
-      }
-    }
+    assert.ok(s.includes("| `r3f-rapier-essentials` |"));
+    const installed = fs
+      .readdirSync(path.join(root, ".claude", "skills"))
+      .filter((n) => fs.existsSync(path.join(root, ".claude", "skills", n, "SKILL.md")));
+    assert.ok(installed.length > 0);
+    for (const name of installed) assert.ok(s.includes(`| \`${name}\` |`), `catalog row for installed skill ${name}`);
+    assert.ok(s.includes(partsFor(BASIC_3D_DEPS).instructions.trim()), "plugin instructions in the section");
     // The template says `bun run dev`; the section's rules override it, and come first.
     assert.match(s, /never\s+`bun run dev`/);
     assert.ok(s.indexOf("## Verse8 rules") < s.indexOf("## Available Verse8 skills"));
@@ -113,39 +134,83 @@ test("attach on the basic-3d template: AGENTS.md gets the section, its own text 
     const state = detectAttachment(root);
     assert.equal(state.checks.agentsDoc, true);
     assert.equal(state.attached, true);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+  });
+});
+
+// Codex reads only the first 32 KiB of AGENTS.md (`project_doc_max_bytes`).
+test("size: on every web 3D template, the rules and the whole doc stay within the first 32 KiB", () => {
+  assert.ok(Buffer.byteLength(AGENTS_BLOCK_RULES) <= 900, `rules are ${Buffer.byteLength(AGENTS_BLOCK_RULES)} bytes`);
+  for (const t of TEMPLATES) {
+    const doc = upsertManagedBlock(templateDoc(t), partsFor(templateDeps(t))).content;
+    const rulesEnd = doc.indexOf("## Available Verse8 skills");
+    assert.ok(doc.indexOf("## Verse8 rules") < rulesEnd);
+    assert.ok(Buffer.byteLength(doc.slice(0, rulesEnd)) <= 32 * 1024, `${t}: rules end past 32 KiB`);
+    assert.ok(Buffer.byteLength(doc) <= 32 * 1024, `${t}: AGENTS.md with the section is ${Buffer.byteLength(doc)} bytes`);
   }
 });
+
+test("size: the markers and catalog intro do not grow the full template past its pre-#74 size", () => {
+  // Pre-#74: the catalog intro (heading through the table header) plus the
+  // newline before the plugin instructions was 687 bytes, with no markers.
+  const parts = partsFor({});
+  const rows = parts.catalog.slice(parts.catalog.indexOf("|-------|---------|---------|\n") + 30);
+  const overhead =
+    Buffer.byteLength(renderTemplateDoc("{{SKILLS_CATALOG}}", parts)) -
+    Buffer.byteLength(rows) -
+    Buffer.byteLength(parts.instructions);
+  assert.ok(overhead <= 687, `section overhead is ${overhead} bytes`);
+  // Same vendored skills as the fixture: the doc a fresh attach writes now is not bigger.
+  const now = renderTemplateDoc(AGENTS_MD_TEMPLATE, parts);
+  assert.ok(Buffer.byteLength(now) <= Buffer.byteLength(PRE_74_DOC), `${Buffer.byteLength(now)} > ${Buffer.byteLength(PRE_74_DOC)}`);
+});
+
+// ---------------------------------------------------------------- user docs
 
 test("attach on a user-written AGENTS.md (CRLF) and CLAUDE.md: each keeps every byte outside the section", () => {
   const userClaude = "# Claude notes\n\nPrefer small commits.";
-  const root = project({ "AGENTS.md": USER_AGENTS, "CLAUDE.md": userClaude });
-  try {
+  withProject({ "AGENTS.md": USER_AGENTS, "CLAUDE.md": userClaude }, {}, (root) => {
     const r = applyAttachmentArtifacts(root, OPTS);
     assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "section-added" });
-    const agents = read(root, "AGENTS.md");
-    const claude = read(root, "CLAUDE.md");
-    assert.ok(agents.startsWith(`${USER_AGENTS}\r\n${AGENTS_BLOCK_START}\r\n`));
-    assert.equal(agents.replace(/\r\n/g, "").includes("\n"), false, "section follows the file's CRLF line ends");
-    // No trailing newline in the user's file: a blank line is added before the section, nothing else.
-    assert.ok(claude.startsWith(`${userClaude}\n\n${AGENTS_BLOCK_START}\n`));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+    assert.equal(read(root, "AGENTS.md"), `${USER_AGENTS}\r\n${crlf(blockFor({}))}`);
+    // No final newline in the user's file: a blank line is added before the section, nothing else.
+    assert.equal(read(root, "CLAUDE.md"), `${userClaude}\n\n${blockFor({})}`);
+  });
 });
 
+test("a user doc that only mentions verse8_checkpoint still gets the rules (it is not the verse8 template)", () => {
+  const doc = "# Mine\n\nWe use verse8_checkpoint.\n";
+  assert.equal(isVerse8Template(doc), false);
+  assert.match(upsertManagedBlock(doc, partsFor({})).content, /## Verse8 rules/);
+  // The template carries the anchor the check relies on.
+  assert.ok(AGENTS_MD_TEMPLATE.includes(`\n${TEMPLATE_ANCHOR_HEADING}\n`));
+  assert.ok(isVerse8Template(renderTemplateDoc(AGENTS_MD_TEMPLATE, partsFor({}))));
+});
+
+test("separator: a doc ending in a blank line gets no extra one; an empty doc gets the section alone, rules included", () => {
+  const parts = partsFor({});
+  const block = renderManagedBlock({ ...parts, withRules: true });
+  assert.deepEqual(upsertManagedBlock("# x\n\n", parts), { content: `# x\n\n${block}`, action: "added" });
+  assert.deepEqual(upsertManagedBlock("# x\n", parts), { content: `# x\n\n${block}`, action: "added" });
+  assert.deepEqual(upsertManagedBlock("", parts), { content: block, action: "added" });
+  withProject({ "AGENTS.md": "" }, {}, (root) => {
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "copied" });
+    assert.equal(read(root, "AGENTS.md"), block);
+  });
+});
+
+// ---------------------------------------------------------------- re-attach
+
 test("re-attach refreshes the section in place: one section, outside text unchanged, nothing written when current", () => {
-  const root = project({ "AGENTS.md": BASIC_3D_AGENTS });
-  try {
+  withProject({ "AGENTS.md": BASIC_3D_AGENTS }, {}, (root) => {
     applyAttachmentArtifacts(root, OPTS);
     const first = read(root, "AGENTS.md");
     // The user edits around the section and inside it.
     const edited = `Intro line\n${first.replace("## Available Verse8 skills", "## stale")}Footer\n`;
-    fs.writeFileSync(path.join(root, "AGENTS.md"), edited);
+    write(root, "AGENTS.md", edited);
 
     // A dependency added since: the r3f plugin's skills must now be listed.
-    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ dependencies: BASIC_3D_DEPS }));
+    setDeps(root, BASIC_3D_DEPS);
     const r2 = applyAttachmentArtifacts(root, OPTS);
     assert.equal(r2.agentsDocFiles["AGENTS.md"], "section-updated");
     const second = read(root, "AGENTS.md");
@@ -157,91 +222,205 @@ test("re-attach refreshes the section in place: one section, outside text unchan
     // Everything outside the markers — the user's lines and the blank line
     // the first attach put before the section — is as it was.
     assert.equal(outside(second), `Intro line\n${BASIC_3D_AGENTS}\nFooter\n`);
-    assert.equal(outside(second), outside(edited));
 
     const r3 = applyAttachmentArtifacts(root, OPTS);
     assert.equal(r3.agentsDoc, "skipped-existing");
     assert.deepEqual(r3.agentsDocFiles, { "AGENTS.md": "unchanged", "CLAUDE.md": "unchanged" });
     assert.equal(read(root, "AGENTS.md"), second);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
-test("a doc with two start markers is left exactly as is", () => {
-  const broken = `# Mine\n${AGENTS_BLOCK_START}\nold\n${AGENTS_BLOCK_START}\n${AGENTS_BLOCK_END}\n`;
-  const root = project({ "AGENTS.md": broken, "CLAUDE.md": "# other\n" });
-  try {
-    const r = applyAttachmentArtifacts(root, OPTS);
-    assert.equal(r.agentsDocFiles["AGENTS.md"], "malformed-section");
-    assert.equal(read(root, "AGENTS.md"), broken);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+test("re-attach: an end marker with no final newline after it stays that way, and a current section is unchanged", () => {
+  withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
+    applyAttachmentArtifacts(root, OPTS);
+    const trimmed = read(root, "AGENTS.md").replace(/\n$/, "");
+    write(root, "AGENTS.md", trimmed);
+    write(root, "CLAUDE.md", trimmed);
+    const r2 = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r2.agentsDocFiles, { "AGENTS.md": "unchanged", "CLAUDE.md": "unchanged" });
+    assert.equal(read(root, "AGENTS.md"), trimmed);
+
+    setDeps(root, BASIC_3D_DEPS);
+    const r3 = applyAttachmentArtifacts(root, OPTS);
+    assert.equal(r3.agentsDocFiles["AGENTS.md"], "section-updated");
+    const after = read(root, "AGENTS.md");
+    assert.ok(after.endsWith(AGENTS_BLOCK_END), "still no final newline");
+    assert.match(after, /`r3f-rapier-essentials`/);
+  });
 });
 
-test("only CLAUDE.md present: AGENTS.md is created as its copy", () => {
-  const root = project({ "CLAUDE.md": "# Claude only\n" });
-  try {
-    const r = applyAttachmentArtifacts(root, OPTS);
-    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "copied", "CLAUDE.md": "section-added" });
-    assert.equal(read(root, "AGENTS.md"), read(root, "CLAUDE.md"));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("a doc written before #74 (unmarked catalog in the full template) is migrated, not given a second catalog", () => {
-  const parts = partsFor({});
-  const catalogAndInstr = `${parts.catalog}\n${parts.instructions}`;
-  const legacy = AGENTS_MD_TEMPLATE.replace("{{SKILLS_CATALOG}}", () => catalogAndInstr);
-  const root = project({ "AGENTS.md": legacy, "CLAUDE.md": legacy });
-  try {
-    const r = applyAttachmentArtifacts(root, OPTS);
-    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-updated", "CLAUDE.md": "section-updated" });
-    const agents = read(root, "AGENTS.md");
-    // Same bytes a fresh attach writes, so it stays put on the next run.
-    assert.equal(agents, renderTemplateDoc(AGENTS_MD_TEMPLATE, parts));
-    assert.equal(count(agents, "## Available Verse8 skills"), 1);
-    // The full template has its own rules: no second copy in the section.
-    assert.doesNotMatch(section(agents), /## Verse8 rules/);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+test("re-attach on a CRLF doc: the section is refreshed in CRLF, outside text unchanged, then unchanged", () => {
+  withProject({ "AGENTS.md": USER_AGENTS }, {}, (root) => {
+    applyAttachmentArtifacts(root, OPTS);
+    setDeps(root, BASIC_3D_DEPS);
+    const r2 = applyAttachmentArtifacts(root, OPTS);
+    assert.equal(r2.agentsDocFiles["AGENTS.md"], "section-updated");
+    const doc = read(root, "AGENTS.md");
+    assert.equal(doc.replace(/\r\n/g, "").includes("\n"), false, "no bare LF");
+    assert.equal(doc, `${USER_AGENTS}\r\n${crlf(blockFor(BASIC_3D_DEPS))}`);
+    const r3 = applyAttachmentArtifacts(root, OPTS);
+    assert.equal(r3.agentsDocFiles["AGENTS.md"], "unchanged");
+    assert.equal(read(root, "AGENTS.md"), doc);
+  });
 });
 
 test("a fresh attach writes the template with the section; the next attach changes nothing", () => {
-  const root = project({});
-  try {
+  withProject({}, {}, (root) => {
     const r1 = applyAttachmentArtifacts(root, OPTS);
     assert.equal(r1.agentsDoc, "created");
+    assert.deepEqual(r1.agentsDocFiles, { "AGENTS.md": "created", "CLAUDE.md": "created" });
     const agents = read(root, "AGENTS.md");
     assert.equal(count(agents, AGENTS_BLOCK_START), 1);
+    assert.doesNotMatch(section(agents), /## Verse8 rules/, "the template has its own rules");
     const r2 = applyAttachmentArtifacts(root, OPTS);
     assert.equal(r2.agentsDoc, "skipped-existing");
     assert.equal(read(root, "AGENTS.md"), agents);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+  });
+});
+
+// ---------------------------------------------------------------- docs written before #74
+
+test("a doc written before #74 is migrated: its unmarked catalog becomes the section, every other byte is kept", () => {
+  const heading = PRE_74_DOC.indexOf("## Available Verse8 skills\n");
+  const anchor = PRE_74_DOC.indexOf(`${TEMPLATE_ANCHOR_HEADING}\n`);
+  assert.ok(heading > 0 && anchor > heading);
+  for (const eol of ["\n", "\r\n"]) {
+    // A Windows checkout (core.autocrlf=true) turns the committed LF file into CRLF.
+    const legacy = eol === "\n" ? PRE_74_DOC : crlf(PRE_74_DOC);
+    withProject({ "AGENTS.md": legacy, "CLAUDE.md": legacy }, {}, (root) => {
+      const r = applyAttachmentArtifacts(root, OPTS);
+      assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-updated", "CLAUDE.md": "section-updated" });
+      const doc = read(root, "AGENTS.md");
+      const lf = doc.replace(/\r\n/g, "\n");
+      assert.equal(lf.length === doc.length, eol === "\n", "line ends kept");
+      assert.equal(count(doc, "## Available Verse8 skills"), 1);
+      assert.equal(lf, `${PRE_74_DOC.slice(0, heading)}${blockFor({}, false)}\n${PRE_74_DOC.slice(anchor)}`);
+      const r2 = applyAttachmentArtifacts(root, OPTS);
+      assert.equal(r2.agentsDocFiles["AGENTS.md"], "unchanged");
+    });
   }
 });
 
-// Codex reads only the first 32 KiB of AGENTS.md (`project_doc_max_bytes`).
-test("size: the rules on a template doc stay small and inside the first 32 KiB, ahead of the catalog", () => {
-  assert.ok(Buffer.byteLength(AGENTS_BLOCK_RULES) <= 900, `rules are ${Buffer.byteLength(AGENTS_BLOCK_RULES)} bytes`);
-  const doc = upsertManagedBlock(BASIC_3D_AGENTS, partsFor(BASIC_3D_DEPS)).content;
-  // basic-3d on its own stack: the whole doc, catalog and plugin rules included, fits.
-  assert.ok(Buffer.byteLength(doc) <= 32 * 1024, `basic-3d AGENTS.md with the section is ${Buffer.byteLength(doc)} bytes`);
+test("legacy migration guards: without the template's anchor heading or rules, the section is appended instead", () => {
+  const parts = partsFor({});
+  const noAnchor = PRE_74_DOC.replace(`${TEMPLATE_ANCHOR_HEADING}\n`, "## Something else\n");
+  const r1 = upsertManagedBlock(noAnchor, parts);
+  assert.equal(r1.action, "added");
+  assert.ok(r1.content.startsWith(noAnchor), "nothing replaced");
+  const userDoc = "## Available Verse8 skills\n\nmy own list\n\n## If you are not sure this project is attached\n";
+  const r2 = upsertManagedBlock(userDoc, parts);
+  assert.equal(r2.action, "added");
+  assert.ok(r2.content.startsWith(userDoc), "a doc without verse8 rules is not treated as the template");
 });
 
-test("size: the markers and catalog intro do not grow the full template past its pre-#74 size", () => {
-  // Pre-#74: the catalog intro (heading through the table header) plus the
-  // newline before the plugin instructions was 687 bytes, with no markers.
-  // Now the markers + intro must fit in that.
-  const parts = partsFor({});
-  const rows = parts.catalog.slice(parts.catalog.indexOf("|-------|---------|---------|\n") + 30);
-  const overhead =
-    Buffer.byteLength(renderTemplateDoc("{{SKILLS_CATALOG}}", parts)) -
-    Buffer.byteLength(rows) -
-    Buffer.byteLength(parts.instructions);
-  assert.ok(overhead <= 687, `section overhead is ${overhead} bytes`);
+// ---------------------------------------------------------------- malformed and odd docs
+
+test("a doc without exactly one start and one end marker, or with the end first, is left exactly as is", () => {
+  const S = AGENTS_BLOCK_START;
+  const E = AGENTS_BLOCK_END;
+  const cases = {
+    "two starts": `# Mine\n${S}\nold\n${S}\n${E}\n`,
+    "two ends": `# Mine\n${S}\nold\n${E}\nmine\n${E}\n`,
+    "start only": `# Mine\n${S}\nold\n`,
+    "end only": `# Mine\nold\n${E}\nmine\n`,
+    "end before start": `# Mine\n${E}\nmy text between\n${S}\n`,
+  };
+  for (const [label, doc] of Object.entries(cases)) {
+    assert.deepEqual(upsertManagedBlock(doc, partsFor({})), { content: doc, action: "malformed" }, label);
+    withProject({ "AGENTS.md": doc, "CLAUDE.md": "# other\n" }, {}, (root) => {
+      const r = applyAttachmentArtifacts(root, OPTS);
+      assert.equal(r.agentsDocFiles["AGENTS.md"], "malformed-section", label);
+      assert.equal(read(root, "AGENTS.md"), doc, label);
+      assert.match(r.agentsDocWarning, /AGENTS\.md: its verse8-mcp section markers are broken/, label);
+    });
+  }
+});
+
+test("a malformed AGENTS.md is not copied into a missing CLAUDE.md, and the result says why", () => {
+  const doc = `# Mine\n${AGENTS_BLOCK_END}\n${AGENTS_BLOCK_START}\n`;
+  withProject({ "AGENTS.md": doc }, {}, (root) => {
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "malformed-section", "CLAUDE.md": "not-created" });
+    assert.equal(r.agentsDoc, "skipped-existing");
+    assert.equal(fs.existsSync(path.join(root, "CLAUDE.md")), false);
+    assert.match(r.agentsDocWarning, /CLAUDE\.md: it is missing and was not created/);
+  });
+});
+
+test("a marker shown inside a fenced code block is not a marker", () => {
+  const doc = `# Mine\n\n\`\`\`md\n${AGENTS_BLOCK_START}\n\`\`\`\n`;
+  const r = upsertManagedBlock(doc, partsFor({}));
+  assert.equal(r.action, "added");
+  assert.ok(r.content.startsWith(doc));
+  assert.equal(upsertManagedBlock(r.content, partsFor({})).action, "unchanged");
+});
+
+test("only CLAUDE.md present: AGENTS.md is created as its copy", () => {
+  withProject({ "CLAUDE.md": "# Claude only\n" }, {}, (root) => {
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "copied", "CLAUDE.md": "section-added" });
+    assert.equal(read(root, "CLAUDE.md"), `# Claude only\n\n${blockFor({})}`);
+    assert.equal(read(root, "AGENTS.md"), read(root, "CLAUDE.md"));
+  });
+});
+
+test("a CLAUDE.md that only imports @AGENTS.md is left alone; the section goes into AGENTS.md once", () => {
+  withProject({ "AGENTS.md": "# Mine\n", "CLAUDE.md": "@AGENTS.md\n" }, {}, (root) => {
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "imports-agents" });
+    assert.equal(read(root, "CLAUDE.md"), "@AGENTS.md\n");
+    assert.equal(r.agentsDocWarning, undefined);
+  });
+  withProject({ "CLAUDE.md": "@AGENTS.md\n" }, {}, (root) => {
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "created", "CLAUDE.md": "imports-agents" });
+    assert.equal(read(root, "AGENTS.md"), renderTemplateDoc(AGENTS_MD_TEMPLATE, partsFor({})));
+  });
+});
+
+test("overwriteAgentsDoc with only AGENTS.md: AGENTS.md is overwritten, CLAUDE.md is created", () => {
+  withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
+    const r = applyAttachmentArtifacts(root, { ...OPTS, overwrite: true });
+    assert.equal(r.agentsDoc, "overwritten");
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "overwritten", "CLAUDE.md": "created" });
+  });
+});
+
+// ---------------------------------------------------------------- docs that cannot be written
+
+test("a read-only CLAUDE.md is left as is and attach still succeeds", (t) => {
+  if (process.getuid?.() === 0) return t.skip("root ignores file permissions");
+  withProject({ "AGENTS.md": "# Mine\n", "CLAUDE.md": "# Locked\n" }, {}, (root) => {
+    fs.chmodSync(path.join(root, "CLAUDE.md"), 0o444);
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "section-added", "CLAUDE.md": "unwritable" });
+    assert.equal(read(root, "CLAUDE.md"), "# Locked\n");
+    assert.match(r.agentsDocWarning, /CLAUDE\.md: it is read-only/);
+  });
+});
+
+test("an AGENTS.md that is a folder is left alone and not used as a copy source", () => {
+  withProject({}, {}, (root) => {
+    fs.mkdirSync(path.join(root, "AGENTS.md"));
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "unreadable", "CLAUDE.md": "not-created" });
+    assert.ok(fs.statSync(path.join(root, "AGENTS.md")).isDirectory());
+    assert.equal(fs.existsSync(path.join(root, "CLAUDE.md")), false);
+  });
+});
+
+test("rollback: when the second doc's write fails, the first doc gets its bytes and mode back", (t) => {
+  withProject({ "AGENTS.md": "# Mine\n" }, {}, (root) => {
+    fs.chmodSync(path.join(root, "AGENTS.md"), 0o600);
+    // CLAUDE.md links to a file in a folder that does not exist: the write
+    // through it fails after AGENTS.md was already written.
+    try {
+      fs.symlinkSync(path.join("no-such-dir", "CLAUDE.md"), path.join(root, "CLAUDE.md"));
+    } catch {
+      return t.skip("file symlinks need privilege on this host");
+    }
+    assert.throws(() => applyAttachmentArtifacts(root, OPTS), /ENOENT/);
+    assert.equal(read(root, "AGENTS.md"), "# Mine\n");
+    assert.equal(fs.statSync(path.join(root, "AGENTS.md")).mode & 0o777, 0o600);
+  });
 });

@@ -64,7 +64,7 @@ export function getAttachPrompt(): GetPromptResult {
           type: "text",
           text:
             "Call `verse8_attach({})` on the current directory. It installs git hooks, writes AGENTS.md / CLAUDE.md, and materializes bundled skills.\n\n" +
-            "After it returns, summarize `installed.{preCommitHook, commitMsgHook, agentsDoc, projectMarker, skills, env, gitIgnore}` so I can see what changed, and **commit the resulting files to the repo** via `verse8_checkpoint({userPrompt: \"verse8_attach setup\", problemStatement: \"Attach this clone to verse8-mcp so AGENTS.md/CLAUDE.md/.claude/skills/ propagate on future clones\", workSummary: \"Ran verse8_attach\"})` so the attach artifacts are tracked in git.\n\n" +
+            "After it returns, summarize `installed.{preCommitHook, commitMsgHook, agentsDoc, agentsDocFiles, projectMarker, skills, env, gitIgnore}` so I can see what changed (relay `installed.agentsDocWarning` if present), and **commit the resulting files to the repo** via `verse8_checkpoint({userPrompt: \"verse8_attach setup\", problemStatement: \"Attach this clone to verse8-mcp so AGENTS.md/CLAUDE.md/.claude/skills/ propagate on future clones\", workSummary: \"Ran verse8_attach\"})` so the attach artifacts are tracked in git.\n\n" +
             "If attach fails, show me the error and the hint.",
         },
       },

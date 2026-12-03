@@ -49,7 +49,7 @@ Once you are signed in, the server lists its tools at the start of every session
 
 **Changes in your project**
 
-`verse8_attach`, `verse8_new_project_confirm` and `verse8_open_project` install `pre-commit` and `commit-msg` git hooks that keep Verse8's commit format — an existing hook of the same name that is not Verse8's is replaced, not backed up — and write `AGENTS.md`, `CLAUDE.md`, `.claude/skills/*`, `.verse8/project.json`, `.verse8/.gitignore` and `.env` (your wallet address as `VITE_AGENT8_ACCOUNT` and the game's `VITE_AGENT8_VERSE` id; Verse8 projects commit `.env`). Files you edited are kept unless you ask to overwrite them.
+`verse8_attach`, `verse8_new_project_confirm` and `verse8_open_project` install `pre-commit` and `commit-msg` git hooks that keep Verse8's commit format — an existing hook of the same name that is not Verse8's is replaced, not backed up — and write `AGENTS.md`, `CLAUDE.md`, `.claude/skills/*`, `.verse8/project.json`, `.verse8/.gitignore` and `.env` (your wallet address as `VITE_AGENT8_ACCOUNT` and the game's `VITE_AGENT8_VERSE` id; Verse8 projects commit `.env`). Files you edited are kept unless you ask to overwrite them; in an `AGENTS.md` / `CLAUDE.md` you already had, attach adds and refreshes only a marked verse8-mcp section (the skills list), and creates a missing one of the two as a copy of the other.
 
 A new project is cloned with a 30-day GitLab access token embedded in the `origin` URL in `.git/config`, so pushes work without a credential prompt.
 

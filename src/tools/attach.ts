@@ -44,6 +44,7 @@ import {
   AGENTS_MD_TEMPLATE_HAS_CATALOG_MARKER,
 } from "../prompts/agentsMdTemplate.js";
 import {
+  onlyImportsAgentsDoc,
   renderTemplateDoc,
   upsertManagedBlock,
   type ManagedBlockAction,
@@ -86,7 +87,7 @@ export const attachInputSchema = z
       .boolean()
       .default(false)
       .describe(
-        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost. Default false keeps their text and only adds or refreshes the verse8-mcp section (between its marker comments) with the skills catalog.",
+        "When true, overwrite both AGENTS.md and CLAUDE.md with the current verse8-mcp template — edits in either file are lost. Default false keeps their text and only adds or refreshes the verse8-mcp section (between its marker comments) with the skills catalog; a missing one is created as a copy of the other.",
       ),
     overwriteAllSkills: z
       .boolean()
@@ -120,6 +121,7 @@ export type AttachResult =
         commitMsgHook: "created" | "already-present";
         agentsDoc: AgentsDocStatus;
         agentsDocFiles: AgentsDocFiles;
+        agentsDocWarning?: string;
         projectMarker: "created" | "already-present";
         skills: SkillWriteResult;
         skillPlugins: SkillPluginsReport;
@@ -227,6 +229,8 @@ export interface ApplyAttachmentArtifactsResult {
   commitMsgHook: "created" | "already-present";
   agentsDoc: AgentsDocStatus;
   agentsDocFiles: AgentsDocFiles;
+  /** Set when a doc was left as is because of a problem the user can fix. */
+  agentsDocWarning?: string;
   projectMarker: "created" | "already-present";
   skills: SkillWriteResult;
   skillPlugins: SkillPluginsReport;
@@ -236,18 +240,29 @@ export interface ApplyAttachmentArtifactsResult {
 }
 
 /**
- * `created` / `overwritten`: both docs are the verse8 template.
+ * `created`: neither doc existed; both are now the verse8 template.
+ * `overwritten`: `overwriteAgentsDoc: true` — both are the template.
  * `updated`: an existing doc kept its text and got the verse8-mcp section
- * added or refreshed, or a missing counterpart was copied (#74).
- * `skipped-existing`: nothing changed.
+ * added or refreshed, or a missing counterpart was created (#74).
+ * `skipped-existing`: nothing was written.
  */
 export type AgentsDocStatus = "created" | "skipped-existing" | "overwritten" | "updated";
 export type AgentsDocName = "AGENTS.md" | "CLAUDE.md";
 /**
- * Per file: `section-added` / `section-updated` — only the marked section
- * changed; `copied` — the file was missing and is now a copy of the other;
- * `malformed-section` — more than one marker pair, or an end before the
- * start, so the file was left as is.
+ * Per file:
+ * - `created` / `overwritten` — the file is now the verse8 template (it
+ *   was missing / it existed);
+ * - `section-added` / `section-updated` — only the marked section changed;
+ * - `copied` — the file was missing and is now a copy of the other;
+ * - `unchanged` — already current;
+ * - `malformed-section` — not exactly one start and one end marker
+ *   (missing, or more than one), or the end before the start: left as is;
+ * - `imports-agents` — a CLAUDE.md that only imports `@AGENTS.md`: left
+ *   as is, the agent reads the section through AGENTS.md;
+ * - `unreadable` — exists but is not a readable regular file: left as is;
+ * - `unwritable` — not writable (read-only): left as is;
+ * - `not-created` — missing, and the other doc could not be used as its
+ *   source (malformed, unreadable or unwritable).
  */
 export type AgentsDocFileStatus =
   | "created"
@@ -256,7 +271,11 @@ export type AgentsDocFileStatus =
   | "section-added"
   | "section-updated"
   | "unchanged"
-  | "malformed-section";
+  | "malformed-section"
+  | "imports-agents"
+  | "unreadable"
+  | "unwritable"
+  | "not-created";
 export type AgentsDocFiles = Record<AgentsDocName, AgentsDocFileStatus>;
 
 /**
@@ -326,16 +345,13 @@ export function applyAttachmentArtifacts(
     maybeFail(opts.__failAfter, "hooks");
 
     // Step 2 — AGENTS.md / CLAUDE.md.
-    const agentsSnapshot = snapshotAgentsDocs(projectDir);
-    const { status: agentsDoc, files: agentsDocFiles } = writeAgentsDoc(
-      writer,
-      projectDir,
-      opts.overwrite,
-      selection,
-    );
-    if (agentsDoc !== "skipped-existing") {
-      journal.record(() => restoreAgentsDocs(writer, projectDir, agentsSnapshot));
-    }
+    // Each doc's undo is recorded before that doc is written, so a failed
+    // second write still puts the first one back.
+    const {
+      status: agentsDoc,
+      files: agentsDocFiles,
+      warning: agentsDocWarning,
+    } = writeAgentsDoc(writer, projectDir, opts.overwrite, selection, journal);
     maybeFail(opts.__failAfter, "agentsDoc");
 
     // Step 3 — project marker.
@@ -406,6 +422,7 @@ export function applyAttachmentArtifacts(
       commitMsgHook,
       agentsDoc,
       agentsDocFiles,
+      ...(agentsDocWarning ? { agentsDocWarning } : {}),
       projectMarker,
       skills: result,
       skillPlugins: reportSkillPlugins(selection),
@@ -494,27 +511,6 @@ function restoreFile(writer: ProjectWriter, p: string, snap: FileSnapshot): void
   }
 }
 
-interface AgentsSnapshot {
-  agents: FileSnapshot;
-  claude: FileSnapshot;
-}
-
-function snapshotAgentsDocs(projectDir: string): AgentsSnapshot {
-  return {
-    agents: snapshotFile(path.join(projectDir, "AGENTS.md")),
-    claude: snapshotFile(path.join(projectDir, "CLAUDE.md")),
-  };
-}
-
-function restoreAgentsDocs(
-  writer: ProjectWriter,
-  projectDir: string,
-  snap: AgentsSnapshot,
-): void {
-  restoreFile(writer, path.join(projectDir, "AGENTS.md"), snap.agents);
-  restoreFile(writer, path.join(projectDir, "CLAUDE.md"), snap.claude);
-}
-
 interface MarkerSnapshot {
   file: FileSnapshot;
   dirExistedBefore: boolean;
@@ -581,12 +577,46 @@ function reverseSkillWrites(
 
 const AGENTS_DOC_NAMES = ["AGENTS.md", "CLAUDE.md"] as const;
 
-function readDocIfFile(p: string): string | null {
+type AgentsDocState =
+  | { kind: "missing" }
+  | { kind: "unreadable" }
+  | { kind: "file"; text: string; mode: number; real: string; writable: boolean };
+
+function isNotFound(e: unknown): boolean {
+  return (e as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
+/**
+ * Read one agents doc. Only a path that does not exist counts as missing
+ * (a dangling link inside the project too: writing through it is checked
+ * later). A link out of the project is refused before it is read, so
+ * outside content is never copied in (INV-14).
+ */
+function readAgentsDoc(writer: ProjectWriter, p: string): AgentsDocState {
   try {
-    if (!fs.statSync(p).isFile()) return null;
-    return fs.readFileSync(p, "utf8");
-  } catch {
-    return null;
+    fs.lstatSync(p);
+  } catch (e) {
+    return isNotFound(e) ? { kind: "missing" } : { kind: "unreadable" };
+  }
+  writer.assertInside(p);
+  try {
+    const stat = fs.statSync(p);
+    if (!stat.isFile()) return { kind: "unreadable" };
+    const text = fs.readFileSync(p, "utf8");
+    // The file the path ends at, spelled under the project folder the writer
+    // checks against (assertInside above proved it is inside).
+    const real = fs.lstatSync(p).isSymbolicLink()
+      ? path.join(writer.root, path.relative(fs.realpathSync(writer.root), fs.realpathSync(p)))
+      : p;
+    let writable = true;
+    try {
+      fs.accessSync(real, fs.constants.W_OK);
+    } catch {
+      writable = false;
+    }
+    return { kind: "file", text, mode: stat.mode & 0o777, real, writable };
+  } catch (e) {
+    return isNotFound(e) ? { kind: "missing" } : { kind: "unreadable" };
   }
 }
 
@@ -597,36 +627,56 @@ const BLOCK_STATUS: Record<ManagedBlockAction, AgentsDocFileStatus> = {
   malformed: "malformed-section",
 };
 
+const WARNING_TEXT: Partial<Record<AgentsDocFileStatus, string>> = {
+  "malformed-section":
+    "its verse8-mcp section markers are broken, so the skills list was not refreshed — keep exactly one `<!-- verse8-mcp:start` line and one `<!-- verse8-mcp:end -->` line after it (or delete both), then re-run verse8_attach",
+  unreadable: "it exists but is not a readable file, so it was left as is",
+  unwritable: "it is read-only, so the skills list in it was not refreshed — make it writable and re-run verse8_attach",
+  "not-created": "it is missing and was not created, because the other doc could not be used as its source",
+};
+
 function writeAgentsDoc(
   writer: ProjectWriter,
   projectDir: string,
   overwrite: boolean,
   selection: ProjectSkillSelection,
-): { status: AgentsDocStatus; files: AgentsDocFiles } {
+  journal: RollbackJournal,
+): { status: AgentsDocStatus; files: AgentsDocFiles; warning?: string } {
   // Dual-write: AGENTS.md (OMC/OpenAI) + CLAUDE.md (Claude Code native).
-  const paths = {
+  const paths: Record<AgentsDocName, string> = {
     "AGENTS.md": path.join(projectDir, "AGENTS.md"),
     "CLAUDE.md": path.join(projectDir, "CLAUDE.md"),
   };
-  const current = {
-    "AGENTS.md": readDocIfFile(paths["AGENTS.md"]),
-    "CLAUDE.md": readDocIfFile(paths["CLAUDE.md"]),
+  const state: Record<AgentsDocName, AgentsDocState> = {
+    "AGENTS.md": readAgentsDoc(writer, paths["AGENTS.md"]),
+    "CLAUDE.md": readAgentsDoc(writer, paths["CLAUDE.md"]),
   };
-  const existsAny = current["AGENTS.md"] !== null || current["CLAUDE.md"] !== null;
+  const existsAny = AGENTS_DOC_NAMES.some((n) => state[n].kind !== "missing");
   // Active plugins' instructions follow the catalog, as the container
   // appends them after its base instructions.
   const parts = {
     catalog: renderSkillsCatalog(selection.active),
     instructions: renderPluginInstructions(selection.plugins),
   };
+  const template = () => renderTemplateDoc(AGENTS_MD_TEMPLATE, parts);
 
-  const next: Record<AgentsDocName, string> = { "AGENTS.md": "", "CLAUDE.md": "" };
+  /** Content to write, per doc; absent = leave the file as it is. */
+  const next: Partial<Record<AgentsDocName, string>> = {};
   const files = {} as AgentsDocFiles;
+  const settle = (name: AgentsDocName, s: AgentsDocState, content: string, ok: AgentsDocFileStatus) => {
+    if (s.kind === "file" && content === s.text) files[name] = "unchanged";
+    else if (s.kind === "file" && !s.writable) files[name] = "unwritable";
+    else {
+      next[name] = content;
+      files[name] = ok;
+    }
+  };
+
   if (!existsAny || overwrite) {
-    const rendered = renderTemplateDoc(AGENTS_MD_TEMPLATE, parts);
     for (const name of AGENTS_DOC_NAMES) {
-      next[name] = rendered;
-      files[name] = existsAny ? "overwritten" : "created";
+      const s = state[name];
+      if (s.kind === "unreadable") files[name] = "unreadable";
+      else settle(name, s, template(), s.kind === "missing" ? "created" : "overwritten");
     }
   } else {
     // #74: an existing doc (a web template's AGENTS.md, or the user's own)
@@ -634,34 +684,69 @@ function writeAgentsDoc(
     // refreshed. A missing counterpart becomes a copy, as both are written
     // together everywhere else — Claude Code reads only CLAUDE.md.
     for (const name of AGENTS_DOC_NAMES) {
-      const text = current[name];
-      if (text === null) continue;
-      const r = upsertManagedBlock(text, parts);
-      next[name] = r.content;
-      files[name] = BLOCK_STATUS[r.action];
+      const s = state[name];
+      if (s.kind === "missing") continue;
+      if (s.kind === "unreadable") {
+        files[name] = "unreadable";
+      } else if (name === "CLAUDE.md" && onlyImportsAgentsDoc(s.text)) {
+        files[name] = "imports-agents";
+      } else {
+        const r = upsertManagedBlock(s.text, parts);
+        if (r.action === "malformed") files[name] = "malformed-section";
+        else settle(name, s, r.content, BLOCK_STATUS[r.action]);
+      }
     }
+    const usable: AgentsDocFileStatus[] = ["section-added", "section-updated", "unchanged"];
     for (const name of AGENTS_DOC_NAMES) {
-      if (current[name] !== null) continue;
-      const other = name === "AGENTS.md" ? "CLAUDE.md" : "AGENTS.md";
-      next[name] = next[other];
-      files[name] = "copied";
+      if (state[name].kind !== "missing") continue;
+      const other: AgentsDocName = name === "AGENTS.md" ? "CLAUDE.md" : "AGENTS.md";
+      const os = state[other];
+      if (os.kind === "file" && usable.includes(files[other])) {
+        next[name] = next[other] ?? os.text;
+        files[name] = "copied";
+      } else if (files[other] === "imports-agents") {
+        // CLAUDE.md imports an AGENTS.md that is not there yet.
+        next[name] = template();
+        files[name] = "created";
+      } else {
+        files[name] = "not-created";
+      }
     }
   }
 
-  const toWrite = AGENTS_DOC_NAMES.filter((name) => next[name] !== current[name]);
-  // All checked before any is written, so a refused CLAUDE.md does not
-  // leave a half-updated pair behind.
-  for (const name of toWrite) writer.assertInside(paths[name]);
-  for (const name of toWrite) writer.writeFile(paths[name], next[name]);
+  // CLAUDE.md may be a link to AGENTS.md: write that file once.
+  const writtenReals = new Set<string>();
+  let wrote = false;
+  for (const name of AGENTS_DOC_NAMES) {
+    const content = next[name];
+    if (content === undefined) continue;
+    const s = state[name];
+    const p = paths[name];
+    if (s.kind === "file") {
+      if (writtenReals.has(s.real)) continue;
+      writtenReals.add(s.real);
+      journal.record(() => writer.writeFileAtomic(s.real, s.text, s.mode));
+      // Temp file + rename on the link's target: a failed write leaves the
+      // user's text whole, and a link stays a link.
+      writer.writeFileAtomic(s.real, content, s.mode);
+    } else {
+      journal.record(() => writer.removeFile(p));
+      writer.writeFile(p, content);
+    }
+    wrote = true;
+  }
 
+  const problems = AGENTS_DOC_NAMES.filter((n) => WARNING_TEXT[files[n]]).map(
+    (n) => `${n}: ${WARNING_TEXT[files[n]]}.`,
+  );
   const status: AgentsDocStatus = !existsAny
     ? "created"
     : overwrite
       ? "overwritten"
-      : toWrite.length > 0
+      : wrote
         ? "updated"
         : "skipped-existing";
-  return { status, files };
+  return { status, files, ...(problems.length > 0 ? { warning: problems.join(" ") } : {}) };
 }
 
 // Back-compat re-exports — skillWriter.test.mjs imports these names from

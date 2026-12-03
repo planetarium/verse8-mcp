@@ -286,6 +286,28 @@ test("attach: .env linked to an outside file is refused and the outside content 
 });
 
 // INV-14: Attach writes never leave the project folder
+test("attach: CLAUDE.md linked to an outside file is refused before it is read, and its content is not copied into AGENTS.md", (t) => {
+  const { base, project, outside } = setup();
+  try {
+    const target = path.join(outside, "CLAUDE.md");
+    // Malformed markers: the section would be left as is, so no write would
+    // check the link — only the read-time check stands between this file
+    // and an AGENTS.md copy inside the project.
+    const body = "# shared\n<!-- verse8-mcp:end -->\n<!-- verse8-mcp:start -->\n";
+    fs.writeFileSync(target, body);
+    if (!tryLinkFile(target, path.join(project, "CLAUDE.md"))) {
+      t.skip("file symlinks need privilege on this Windows host");
+      return;
+    }
+    assert.throws(() => attach(project), /CLAUDE\.md is a link to .*, which is outside the project folder/);
+    assert.equal(fs.existsSync(path.join(project, "AGENTS.md")), false);
+    assert.equal(fs.readFileSync(target, "utf8"), body);
+  } finally {
+    cleanup(base);
+  }
+});
+
+// INV-14: Attach writes never leave the project folder
 test("attach: .env linked outside that already holds both keys is left alone (already-present)", (t) => {
   const { base, project, outside } = setup();
   try {
