@@ -7,8 +7,10 @@ import { detectAttachment } from "../context/attachment.js";
 import { loadToken, PROJECT_TOKEN_REL_PATH } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
 import {
+  UNUSABLE_LOCK_VALUE,
   VERSE_KEY,
   ensureVerse8EnvFile,
+  isSafeCliValue,
   parseDotenv,
   readAgent8Lock,
   readEnvAccount,
@@ -464,7 +466,7 @@ function resolveMessage(
 
 /**
  * Set when this call's `.env` self-heal wrote a VITE_AGENT8_VERSE that was
- * not there before (a new `<account>-<ms>` verse). `hint` names a different
+ * not there before (a new `<account>-<ms>` verse). `envCreatedVerseHint` names a different
  * verse `.agent8.lock` holds, which the self-heal does not copy.
  */
 export interface EnvCreatedVerse {
@@ -562,9 +564,12 @@ async function runCheckpointSteps(
       heal.envCreatedVerse = envResult.verse;
       const lockVerse = parseDotenv(readAgent8Lock(cwd) ?? "").get(VERSE_KEY);
       if (lockVerse && lockVerse !== envResult.verse) {
-        heal.envCreatedVerseHint =
-          `.env had no VITE_AGENT8_VERSE, so this call created ${envResult.verse} in .env; .agent8.lock names ${lockVerse}, which was not copied. ` +
-          "Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into .env.";
+        // A lock value that is not a plain id is neither echoed nor offered
+        // for copying (other tooling writes that file).
+        heal.envCreatedVerseHint = isSafeCliValue(lockVerse)
+          ? `.env had no VITE_AGENT8_VERSE, so this call created ${envResult.verse} in .env; .agent8.lock names ${lockVerse}, which was not copied. ` +
+            "Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into .env."
+          : `.env had no VITE_AGENT8_VERSE, so this call created ${envResult.verse} in .env; .agent8.lock has a VITE_AGENT8_VERSE that is not a valid verse id (${UNUSABLE_LOCK_VALUE}), which was not copied. Tell the user.`;
       }
     }
   } catch (e) {

@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { z } from "zod";
-import { readEnvVerse, readPreviewVerse } from "../context/envFile.js";
+import { isSafeCliValue, readEnvVerse, readPreviewVerse } from "../context/envFile.js";
 import { resolveToken, type TokenResolution, type TokenWhere } from "../context/token.js";
 import { isSafeAbsPath } from "../util/safePath.js";
 import { LOGIN_HINT } from "../util/hints.js";
@@ -32,7 +32,7 @@ export const verseIdField = z
 
 /** Description of `verseId` for the tools that also look up the preview server. */
 export const PREVIEW_VERSE_ID_DESCRIPTION =
-  "Verse id to act on. Defaults to VITE_AGENT8_VERSE in <projectDir>/.env; a preview lookup uses the verse the client reads (.env.local / .env.development[.local] win over .env), where verse8_preview deploys.";
+  "Verse id to act on. Defaults to VITE_AGENT8_VERSE in <projectDir>/.env. A preview lookup uses the verse verse8_preview deploys to: the verse the client reads (.env.development.local > .env.development > .env.local > .env), else .agent8.lock, else .env — so it works without a .env verse.";
 
 export type VerseContext =
   | {
@@ -101,7 +101,9 @@ export function resolvePreviewVerse(
       hint: `No verseId given and no VITE_AGENT8_VERSE in the env files (.env.development.local, .env.development, .env.local, .env) or .agent8.lock of ${projectDir}. Pass verseId, or projectDir of an attached verse8 project.`,
     };
   }
-  if (!VERSE_ID.test(pv.value)) {
+  // The preview deploy's value rule, so the lookup refuses exactly what the
+  // deploy refuses (a leading "-" too, which VERSE_ID alone accepts).
+  if (!isSafeCliValue(pv.value)) {
     return { ok: false, error: "invalid_input", hint: `VITE_AGENT8_VERSE in ${pv.file} contains unexpected characters.` };
   }
   return { ok: true, verseId: pv.value, file: pv.file };

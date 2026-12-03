@@ -31,7 +31,7 @@ export type DeployStatusInput = z.infer<typeof deployStatusInputSchema>;
 
 /** Not served by any API today — said in every answer so nobody guesses. */
 export const SERVER_UPLOAD_TIME_NOTE =
-  "Not available: the game-server gateway exposes no upload time for server.js (that needs a backend endpoint). verse8_deploy and the web editor upload server.js to prod on every publish, so publishedAt is the last prod server upload as long as publishes only go through them. Preview uploads are not recorded anywhere.";
+  "Not available: the game-server gateway exposes no upload time for server.js (that needs a backend endpoint). verse8_deploy and the web editor upload server.js to prod on every publish, so publishedAt is the last prod server upload as long as publishes only go through them. Preview uploads keep no upload time.";
 
 export interface PlayUrlInfo {
   sha: string | null;
@@ -112,8 +112,8 @@ async function serverState(verse: string, token: string): Promise<Record<string,
 }
 
 export type DeployStatusResult =
-  /** `verseId` is null when `.env` has no verse and only the preview was looked up. */
-  | { ok: true; verseId: string | null; published: boolean; [k: string]: unknown }
+  /** `verseId` and `published` are null when `.env` has no verse and only the preview was looked up. */
+  | { ok: true; verseId: string | null; published: boolean | null; [k: string]: unknown }
   | { ok: false; error: string; hint: string; status?: number };
 
 export async function runDeployStatus(
@@ -134,8 +134,9 @@ export async function runDeployStatus(
     return {
       ok: true,
       verseId: null,
-      published: false,
-      hint: `${ctx.hint} Only the preview server (${pv.verseId}-preview, from ${pv.file}) is looked up; verse8_deploy publishes the .env verse.`,
+      // Not looked up: there is no .env verse to ask about.
+      published: null,
+      hint: `${ctx.hint} Only the preview server (${pv.verseId}-preview, from ${pv.file}) is looked up; whether any verse is published was not checked (verse8_deploy publishes the .env verse).`,
       local: relateLocalToPublished(pctx.projectDir, null),
       gameServer: {
         prod: { verse: null, error: ctx.hint },

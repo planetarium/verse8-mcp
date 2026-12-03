@@ -8,7 +8,9 @@ import {
   ACCOUNT_KEY,
   AGENT8_LOCK_FILE,
   VERSE_KEY,
+  UNUSABLE_LOCK_VALUE,
   isSafeCliValue,
+  readCliFallback,
   readEnvValue,
   readPreviewVerse,
   verseSourceDifferences,
@@ -27,6 +29,7 @@ import {
 import { isSafeAbsPath } from "../util/safePath.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import { isLoopbackPortInUse } from "../util/loopback.js";
+import { safeErrorHint } from "../util/redact.js";
 
 export const previewInputSchema = z
   .object({
@@ -170,6 +173,14 @@ export interface PreflightSummary {
   skipReason?: "skipPreflight_flag";
   /** Set on a gameserver project whose `.agent8.lock` and env files disagree. */
   verseMismatch?: VerseMismatchNotice;
+  /**
+   * Gameserver preview deploy: `always` when server.js was uploaded, or
+   * `if_changed` when this folder's last preview upload went to the same
+   * verse with the same hash, so the deploy uploaded only changed code.
+   */
+  serverUpload?: ServerUploadMode;
+  /** With `serverUpload: "if_changed"`: what that leaves unchecked. */
+  serverUploadHint?: string;
 }
 
 export interface VerseMismatchNotice {
@@ -518,10 +529,11 @@ export function forgetDeployedServerHash(cwd: string): boolean {
 }
 
 /**
- * Where the full preview records its last server.js upload: inside the git
- * dir, so `verse8_checkpoint`'s `git add -A` never commits it (a file under
+ * Where the preview records its last server.js upload: inside the git dir,
+ * so `verse8_checkpoint`'s `git add -A` never commits it (a file under
  * `.verse8/` would be committed in projects attached before its `.gitignore`
- * listed it).
+ * listed it). One entry per project folder (its path in the repo, `.` for
+ * the root), since `.deployed` is per folder and one repo may hold several.
  */
 export const PREVIEW_UPLOAD_RECORD = "verse8-preview-upload.json";
 
@@ -531,16 +543,27 @@ interface PreviewUploadRecord {
   serverHash: string;
 }
 
-function gitDirOf(cwd: string): string | null {
+/** The git dir holding the record, and this project's key in it. */
+function recordLocation(cwd: string): { file: string; key: string } | null {
   try {
-    const out = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+    const [gitDir, prefix = ""] = execFileSync("git", ["rev-parse", "--absolute-git-dir", "--show-prefix"], {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    return out || null;
+    }).split(/\r?\n/);
+    if (!gitDir) return null;
+    return { file: path.join(gitDir, PREVIEW_UPLOAD_RECORD), key: prefix.replace(/\/$/, "") || "." };
   } catch {
     return null;
+  }
+}
+
+function readRecordFile(file: string): Record<string, unknown> {
+  try {
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  } catch {
+    return {};
   }
 }
 
@@ -554,48 +577,74 @@ function readDeployedServerHash(cwd: string): string | null {
   }
 }
 
-function readUploadRecord(gitDir: string): PreviewUploadRecord | null {
-  try {
-    const data = JSON.parse(fs.readFileSync(path.join(gitDir, PREVIEW_UPLOAD_RECORD), "utf8"));
-    return typeof data?.verse === "string" && typeof data?.serverHash === "string" ? data : null;
-  } catch {
-    return null;
-  }
+function readUploadRecord(cwd: string): PreviewUploadRecord | null {
+  const at = recordLocation(cwd);
+  if (!at) return null;
+  const entry = readRecordFile(at.file)[at.key] as Partial<PreviewUploadRecord> | undefined;
+  return typeof entry?.verse === "string" && typeof entry?.serverHash === "string"
+    ? { verse: entry.verse, serverHash: entry.serverHash }
+    : null;
 }
+
+/**
+ * How this call's preview deploy treats server.js: `if_changed` when the
+ * hash was kept (the CLI uploads only changed code), `always` when it was
+ * dropped (or there was none) so the CLI uploads.
+ */
+export type ServerUploadMode = "if_changed" | "always";
 
 /**
  * Before a full preview deploy: keep `.deployed`'s server.js hash only when
- * the last preview upload went to this same `verse` and `.deployed` still
- * holds the hash that upload recorded. The CLI then uploads only if the code
- * changed, so re-running the preview with the same server code does not make
- * the game server reload the verse (dropping connections and room state).
- * Any other case — another verse, a hash a prod deploy rewrote, no record,
- * no git dir — drops the hash so the upload happens. Returns true when it
- * dropped one.
+ * the last preview upload from this folder went to this same `verse` and
+ * `.deployed` still holds the hash that upload recorded. The CLI then uploads
+ * only if the code changed, so re-running the preview with the same server
+ * code does not make the game server reload the verse (dropping connections
+ * and room state). Any other case — another verse, a hash a prod deploy
+ * rewrote, no record, no git dir — drops the hash so the upload happens.
+ * Throws when `.deployed` cannot be rewritten.
  */
-export function prepareServerUpload(cwd: string, verse: string | null): boolean {
-  const gitDir = gitDirOf(cwd);
-  const record = gitDir ? readUploadRecord(gitDir) : null;
+export function prepareServerUpload(cwd: string, verse: string | null): ServerUploadMode {
+  const record = readUploadRecord(cwd);
   const hash = readDeployedServerHash(cwd);
-  if (verse && record && hash && record.verse === verse && record.serverHash === hash) return false;
-  return forgetDeployedServerHash(cwd);
+  if (verse && record && hash && record.verse === verse && record.serverHash === hash) return "if_changed";
+  forgetDeployedServerHash(cwd);
+  return "always";
 }
 
 /**
- * After a preview deploy step: record the verse it went to with the hash the
- * CLI left in `.deployed`, or clear the record when the step failed or there
- * is nothing to pair (the next preview then uploads).
+ * Whether the preview deploy step ran: `uploaded` when every step passed,
+ * `deploy_failed` when the deploy step (always the last) failed, `not_run`
+ * when an earlier step (install, gameserver build) failed.
  */
-export function recordServerUpload(cwd: string, verse: string | null, ok: boolean): void {
-  const gitDir = gitDirOf(cwd);
-  if (!gitDir) return;
-  const file = path.join(gitDir, PREVIEW_UPLOAD_RECORD);
-  const hash = ok ? readDeployedServerHash(cwd) : null;
+export type DeployOutcome = "uploaded" | "deploy_failed" | "not_run";
+
+export function deployOutcome(
+  result: { ok: true } | { ok: false; failedStep: PreflightStepResult },
+  steps: PreflightSpec[],
+): DeployOutcome {
+  if (result.ok) return "uploaded";
+  return result.failedStep.command === steps[steps.length - 1]?.command ? "deploy_failed" : "not_run";
+}
+
+/**
+ * After a preview: record the verse the deploy step went to with the hash the
+ * CLI left in `.deployed`; clear this folder's entry when the deploy step
+ * failed or there is nothing to pair (the next preview then uploads). When the
+ * deploy step did not run, the server still has what the entry says, so the
+ * entry is left alone.
+ */
+export function recordServerUpload(cwd: string, verse: string | null, outcome: DeployOutcome): void {
+  if (outcome === "not_run") return;
+  const at = recordLocation(cwd);
+  if (!at) return;
+  const hash = outcome === "uploaded" ? readDeployedServerHash(cwd) : null;
   try {
-    if (verse && hash) fs.writeFileSync(file, JSON.stringify({ verse, serverHash: hash } satisfies PreviewUploadRecord));
-    else fs.rmSync(file, { force: true });
+    const all = readRecordFile(at.file);
+    if (verse && hash) all[at.key] = { verse, serverHash: hash } satisfies PreviewUploadRecord;
+    else delete all[at.key];
+    fs.writeFileSync(at.file, JSON.stringify(all, null, 2));
   } catch {
-    /* best effort: a missing record only costs one more upload */
+    /* best effort: a missing entry only costs one more upload */
   }
 }
 
@@ -620,6 +669,12 @@ export interface VerseSources {
   verse: EnvValue;
   account: EnvValue;
   differences: VerseSourceDifference[];
+  /**
+   * What the deploy CLI uses for a value it gets no flag for (`.agent8.lock`,
+   * else `.env`) — also when a higher env file sets the key empty, which
+   * hides `.env` from the client but not from the CLI.
+   */
+  cliFallback: { verse: EnvValue; account: EnvValue };
 }
 
 export function readVerseSources(cwd: string): VerseSources {
@@ -627,6 +682,7 @@ export function readVerseSources(cwd: string): VerseSources {
     verse: readEnvValue(cwd, VERSE_KEY),
     account: readEnvValue(cwd, ACCOUNT_KEY),
     differences: verseSourceDifferences(cwd),
+    cliFallback: { verse: readCliFallback(cwd, VERSE_KEY), account: readCliFallback(cwd, ACCOUNT_KEY) },
   };
 }
 
@@ -644,7 +700,7 @@ export function readPreviewDeployTarget(
     if (v.value && !isSafeCliValue(v.value)) {
       return {
         ok: false,
-        hint: `VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in ${v.file} contain unexpected characters (only letters, digits, "_", "." and "-", not leading "-"), so the preview deploy cannot be pointed at the verse the client connects to. Fix the value in ${v.file}, then re-run.`,
+        hint: `VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in ${v.file} contain unexpected characters (only letters, digits, "_" and "-", up to 128, not leading "-"), so the preview deploy cannot be pointed at the verse the client connects to. Fix the value in ${v.file}, then re-run.`,
       };
     }
   }
@@ -671,19 +727,19 @@ export function verseMismatchNotice(
     .map((d) => `${d.key}: .agent8.lock ${d.lock}, ${d.envFile ?? "env files"} ${d.env ?? "(not set)"}`)
     .join("; ");
   // What the deploy step was given, per value: the flag this call passed
-  // (from the env file it was read from), else the lock value the CLI falls
-  // back to (a lock value with no env counterpart is always in `differences`).
-  const used = (key: VerseSourceDifference["key"], flag: string | null | undefined, from: EnvValue): DeployedValue => {
-    if (flag) return { value: flag, source: from.file };
-    const lockOnly = differences.find((d) => d.key === key && d.env === null);
-    return lockOnly ? { value: lockOnly.lock, source: AGENT8_LOCK_FILE } : { value: null, source: null };
-  };
+  // (from the env file it was read from), else what the CLI falls back to
+  // without a flag (`.agent8.lock`, else `.env`).
+  const used = (flag: string | null | undefined, from: EnvValue, fallback: EnvValue): DeployedValue =>
+    flag ? { value: flag, source: from.file } : { value: fallback.value, source: fallback.value ? fallback.file : null };
   const deployedWith = target
     ? {
-        verse: used(VERSE_KEY, target.verse, sources.verse),
-        account: used(ACCOUNT_KEY, target.account, sources.account),
+        verse: used(target.verse, sources.verse, sources.cliFallback.verse),
+        account: used(target.account, sources.account, sources.cliFallback.account),
       }
     : null;
+  // Why the client has no value: no env file sets it, or the winning one sets it empty.
+  const noClientValue = (key: string, from: EnvValue) =>
+    from.file ? `${from.file} sets ${key} empty` : `No env file sets ${key}`;
   const parts: string[] = [];
   if (!deployedWith) {
     parts.push(
@@ -693,30 +749,38 @@ export function verseMismatchNotice(
     const { verse, account } = deployedWith;
     const say = (v: DeployedValue, suffix = "") => (v.value ? `${v.value}${suffix} (from ${v.source})` : "none");
     parts.push(`The preview deploy ran with verse ${say(verse, "-preview")} and account ${say(account)}.`);
-    if (verse.source === AGENT8_LOCK_FILE) {
-      parts.push("No env file sets VITE_AGENT8_VERSE, so the client has no verse to connect to while the server followed .agent8.lock.");
+    if (!target?.verse && verse.source) {
+      parts.push(
+        `${noClientValue(VERSE_KEY, sources.verse)}, so the client has no verse to connect to while the server followed ${verse.source}.`,
+      );
     } else if (verse.source) {
       parts.push("That verse is the one the client connects to.");
     }
-    if (account.source === AGENT8_LOCK_FILE) {
-      parts.push("No env file sets VITE_AGENT8_ACCOUNT, so the account came from .agent8.lock.");
+    if (!target?.account && account.source) {
+      parts.push(`${noClientValue(ACCOUNT_KEY, sources.account)}, so the account came from ${account.source}.`);
     }
   }
+  // The file a copied verse has to go into for the client to read it: the
+  // one that wins in Vite's order (even when it sets the key empty).
+  const clientFile = sources.verse.file ?? ".env";
   // A verse only the lock holds: verse8_attach would not copy it but mint a
   // new verse, moving client and server off a verse that may already be
   // published. A missing account alone is not that case — attach then keeps
   // the verse and only adds the account.
+  // A lock value that is not a plain id is masked and never offered for copying.
   const lockVerse = differences.find((d) => d.key === VERSE_KEY);
+  const copyable = lockVerse !== undefined && lockVerse.lock !== UNUSABLE_LOCK_VALUE;
+  const ask = (after: string) =>
+    copyable
+      ? `Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into ${clientFile}${after}.`
+      : "The .agent8.lock verse is not a valid verse id; tell the user.";
   if (lockVerse && opts.createdVerse) {
     parts.push(
       `verse8_checkpoint created VITE_AGENT8_VERSE=${opts.createdVerse} in .env during this call because .env had none, while .agent8.lock names ${lockVerse.lock}. ` +
-        "Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into .env and re-run.",
+        ask(" and re-run"),
     );
   } else if (lockVerse && lockVerse.env === null) {
-    parts.push(
-      "verse8_attach does not copy the .agent8.lock verse: it creates a new one. " +
-        "Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into .env instead of running verse8_attach.",
-    );
+    parts.push("verse8_attach does not copy the .agent8.lock verse: it creates a new one. " + ask(" instead of running verse8_attach"));
   }
   return {
     differences,
@@ -726,25 +790,38 @@ export function verseMismatchNotice(
   };
 }
 
-function preflightTargetFailure(
+/**
+ * A gameserver preflight that stops before any step runs (no login, an
+ * unsafe env value, `.deployed` not writable). It carries the verseMismatch
+ * notice like a failed step does (no deploy ran, so `deployedWith` is null)
+ * and, on the full preview, the checkpoint this call made.
+ */
+function preflightSetupFailure(
+  cwd: string,
   hint: string,
-  gameserver: boolean,
-  extra: { commit?: CheckpointResult | null } = {},
+  stderrTail: string,
+  opts: { commit?: CheckpointResult | null; createdVerse?: string | null } = {},
 ): PreviewResult {
+  const verseMismatch = verseMismatchNotice(readVerseSources(cwd), null, { createdVerse: opts.createdVerse });
   return {
-    ...extra,
     ok: false,
     stage: "preflight_failed",
-    hint,
-    failedStep: {
-      command: previewDeployCommand(),
-      durationMs: 0,
-      exitCode: -1,
-      stderrTail: "unexpected characters in the env-file verse / account",
-    },
+    hint: verseMismatch ? `${hint} See verseMismatch: .agent8.lock and the env files disagree.` : hint,
+    failedStep: { command: previewDeployCommand(), durationMs: 0, exitCode: -1, stderrTail },
     stepsCompleted: [],
-    gameserver,
+    gameserver: true,
+    ...(verseMismatch ? { verseMismatch } : {}),
+    ...("commit" in opts ? { commit: opts.commit } : {}),
   };
+}
+
+const UNSAFE_VALUE_TAIL = "unexpected characters in the env-file verse / account";
+
+function deployedWriteHint(cwd: string, e: unknown): string {
+  return (
+    `Could not update ${path.join(cwd, ".deployed")} (${safeErrorHint(e)}), which the preview deploy needs to decide whether to upload server.js. ` +
+    "Make the file writable (or delete it), then re-run."
+  );
 }
 
 /**
@@ -883,14 +960,19 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
     };
   }
   const resolved = readPreviewDeployTarget(cwd);
-  if (!resolved.ok) return preflightTargetFailure(resolved.hint, true);
+  if (!resolved.ok) return preflightSetupFailure(cwd, resolved.hint, UNSAFE_VALUE_TAIL);
   // serverOnly is the explicit "deploy my server" call: it always uploads.
   // It still records the upload, so the next full preview knows it is there.
-  const forcedServerUpload = forgetDeployedServerHash(cwd);
+  let forcedServerUpload: boolean;
+  try {
+    forcedServerUpload = forgetDeployedServerHash(cwd);
+  } catch (e) {
+    return preflightSetupFailure(cwd, deployedWriteHint(cwd, e), safeErrorHint(e));
+  }
   const deployVerse = readPreviewVerse(cwd).value;
   const steps = buildPreflightSteps(input.installCommand, true, { token, skipInstall: true, target: resolved.target });
   const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
-  recordServerUpload(cwd, deployVerse, result.ok);
+  recordServerUpload(cwd, deployVerse, deployOutcome(result, steps));
   if (!result.ok) {
     const { notice: verseMismatch, hintSuffix } = failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep);
     return {
@@ -906,14 +988,20 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
       ...(verseMismatch ? { verseMismatch } : {}),
     };
   }
-  const verse = resolved.sources.verse.value;
   const verseMismatch = verseMismatchNotice(resolved.sources, resolved.target);
   return {
     ok: true,
     serverOnly: true,
-    preflight: { ran: true, gameserver: true, steps: result.results, ...(verseMismatch ? { verseMismatch } : {}) },
+    preflight: {
+      ran: true,
+      gameserver: true,
+      steps: result.results,
+      ...(verseMismatch ? { verseMismatch } : {}),
+      serverUpload: "always",
+    },
     forcedServerUpload,
-    verse: verse ? `${verse}-preview` : null,
+    // Where the deploy went: the flag, or the CLI's fallback without one.
+    verse: deployVerse && deployVerse !== UNUSABLE_LOCK_VALUE ? `${deployVerse}-preview` : null,
   };
 }
 
@@ -992,27 +1080,18 @@ export async function runPreview(
     // gates on it, but startOnly skips the checkpoint — fail here rather
     // than after a full install + gameserver build.
     const token = gameserver ? loadToken(cwd) : null;
+    const failedEarly = { commit: checkpoint, createdVerse };
     if (gameserver && !token) {
-      return {
-        ok: false,
-        stage: "preflight_failed",
-        hint:
-          "Not logged in to Verse8, and the gameserver preview deploy needs the login: " +
-          `${LOGIN_HINT}, then re-run verse8_preview.`,
-        failedStep: {
-          command: previewDeployCommand(),
-          durationMs: 0,
-          exitCode: -1,
-          stderrTail: "not logged in to Verse8",
-        },
-        stepsCompleted: [],
-        gameserver,
-        commit: checkpoint,
-      };
+      return preflightSetupFailure(
+        cwd,
+        `Not logged in to Verse8, and the gameserver preview deploy needs the login: ${LOGIN_HINT}, then re-run verse8_preview.`,
+        "not logged in to Verse8",
+        failedEarly,
+      );
     }
     // Read after the checkpoint: its self-heal may have just written .env.
     const resolved = gameserver ? readPreviewDeployTarget(cwd) : null;
-    if (resolved && !resolved.ok) return preflightTargetFailure(resolved.hint, gameserver, { commit: checkpoint });
+    if (resolved && !resolved.ok) return preflightSetupFailure(cwd, resolved.hint, UNSAFE_VALUE_TAIL, failedEarly);
     // `.deployed` keeps one server.js hash for every verse, and the deploy
     // CLI skips the upload when it matches — so after the target verse
     // changed (an `.env` edit, or the flags replacing the lock's verse) the
@@ -1020,10 +1099,17 @@ export async function runPreview(
     // The hash is dropped unless the last preview upload went to this verse
     // with this hash (then the CLI's own check skips unchanged code).
     const deployVerse = gameserver ? readPreviewVerse(cwd).value : null;
-    if (gameserver) prepareServerUpload(cwd, deployVerse);
+    let serverUpload: ServerUploadMode | undefined;
+    if (gameserver) {
+      try {
+        serverUpload = prepareServerUpload(cwd, deployVerse);
+      } catch (e) {
+        return preflightSetupFailure(cwd, deployedWriteHint(cwd, e), safeErrorHint(e), failedEarly);
+      }
+    }
     const steps = buildPreflightSteps(input.installCommand, gameserver, { token, target: resolved?.target });
     const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token);
-    if (gameserver) recordServerUpload(cwd, deployVerse, result.ok);
+    if (gameserver) recordServerUpload(cwd, deployVerse, deployOutcome(result, steps));
     if (!result.ok) {
       const failed = resolved?.ok
         ? failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep, { createdVerse })
@@ -1054,6 +1140,14 @@ export async function runPreview(
       gameserver,
       steps: result.results,
       ...(verseMismatch ? { verseMismatch } : {}),
+      ...(serverUpload ? { serverUpload } : {}),
+      ...(serverUpload === "if_changed"
+        ? {
+            serverUploadHint:
+              `server.js was uploaded to ${deployVerse}-preview only if it changed since this folder's last preview upload there. ` +
+              "If the web editor or another clone may have deployed different server code to that verse, re-run with serverOnly: true.",
+          }
+        : {}),
     };
   }
 

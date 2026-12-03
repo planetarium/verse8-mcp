@@ -1073,7 +1073,7 @@ export async function runDeploy(
     return fail(
       "preflight",
       "invalid_input",
-      'VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters (only letters, digits, "_", "." and "-", not leading "-").',
+      'VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters (only letters, digits, "_" and "-", up to 128, not leading "-").',
     );
   }
   // `@agent8/deploy` reads `.agent8.lock` before `.env`; the upload step

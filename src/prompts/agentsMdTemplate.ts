@@ -356,7 +356,10 @@ A 2D game stays on the 2D stack (Phaser).
 Call \`verse8_status\`. If \`project.attached\` is false, call
 \`verse8_attach\` — it is idempotent.
 
-If a \`verse8_preview\` result has \`verseMismatch\`, relay its hint to the user.
+## Preview verse mismatch
+
+If a \`verse8_preview\` result has \`verseMismatch\` (\`preflight.verseMismatch\`
+on success, top-level on \`preflight_failed\`), relay its hint to the user.
 
 ## VX Shop items (only when the game sells something for VX)
 
