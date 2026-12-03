@@ -173,7 +173,7 @@ export function deployEndpointProblem(dir: string, shown: CheckedFolder = {}): s
  * What `<dir>/.deployed` is, when it is not a file the deploy step may
  * rewrite: null when it is absent or a regular file with a single name.
  */
-function deployedKind(dir: string): string | null {
+export function deployedKind(dir: string): string | null {
   let st: fs.Stats;
   try {
     st = fs.lstatSync(path.join(dir, DEPLOYED_FILE));
@@ -204,7 +204,10 @@ export function deployedFileProblem(dir: string, shown: CheckedFolder = {}): str
       `.deployed in the clean checkout of the deployed commit (buildFrom: "head") ${kind}, ${why} ` +
       // The file itself has to go: untracking alone (`git rm --cached`)
       // leaves it in the folder, and the next checkpoint commits it again.
-      `Tell the user; when git tracks ${file}, delete the file itself and commit that (\`git rm .deployed\`, not \`git rm --cached\`, which leaves it in the folder for the next checkpoint to commit again), and list .deployed in .gitignore if it is not there; otherwise the install or build step made it. Then re-run.`
+      // `-f`: git refuses to remove a file whose working-tree copy differs
+      // from the commit. The checkpoint commits a staged deletion of
+      // `.deployed` (it only keeps the file from being added or changed).
+      `Tell the user; when git tracks ${file}, delete the file itself and commit that with verse8_checkpoint (\`git rm -f .deployed\`, not \`git rm --cached\`, which leaves it in the folder and tracked), and list .deployed in .gitignore if it is not there; otherwise the install or build step made it. Then re-run.`
     );
   }
   return `${file} ${kind}, ${why} Tell the user; delete it (the next deploy creates a regular .deployed), then re-run.`;

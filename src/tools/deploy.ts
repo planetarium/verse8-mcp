@@ -33,7 +33,7 @@ import {
 } from "./preview.js";
 import { confirmGate, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
-import { deployInputProblem, readDeployedFile, writeDeployedFile, type CheckedFolder } from "./deployGuard.js";
+import { deployInputProblem, deployedKind, readDeployedFile, writeDeployedFile, type CheckedFolder } from "./deployGuard.js";
 
 /**
  * verse8_deploy — publish the project to Verse8 (first deploy or update),
@@ -760,9 +760,15 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
     copiedIn,
     syncBack() {
       // Throws when either `.deployed` is not a regular file; nothing is
-      // read or copied then.
+      // read or copied then. This runs after the upload step, so the error
+      // says what was skipped and carries no "re-run" advice (the refusal
+      // texts of `deployedFileProblem` are for a deploy that has not run).
       // INV-18: .deployed is a regular file before a deploy rewrites it
-      const now = readDeployedFile(buildDir, { cleanCheckoutOf: projectDir });
+      const inCheckout = deployedKind(buildDir);
+      if (inCheckout) throw new Error(`.deployed in the clean checkout ${inCheckout}, so it was not read`);
+      const inProject = deployedKind(projectDir);
+      if (inProject) throw new Error(`${path.join(projectDir, ".deployed")} ${inProject}, so it was not written`);
+      const now = readDeployedFile(buildDir);
       if (now !== null && now !== deployedBefore) {
         writeDeployedFile(projectDir, now, "verse8_deploy");
       }
@@ -1397,7 +1403,13 @@ export async function runDeploy(
       try {
         checkout.syncBack();
       } catch (e) {
-        warnings.push(`could not copy .deployed back from the clean checkout: ${safeErrorHint(e)}`);
+        // Read after a deploy that went through: nothing here may tell the
+        // agent to deploy again.
+        warnings.push(
+          `could not copy .deployed back from the clean checkout: ${safeErrorHint(e)}. ` +
+            "The upload itself is not affected: only the project's record of uploaded file hashes was left as it was. " +
+            "Tell the user to delete that file before the next deploy; do not deploy again because of this warning.",
+        );
       }
       checkout.cleanup();
     }

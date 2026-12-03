@@ -270,10 +270,11 @@ linkTest('deployedFileProblem (clean checkout): the hint says to delete the trac
   fs.symlinkSync(outsideFile(), path.join(checkout, ".deployed"));
   const hint = guard.deployedFileProblem(checkout, { cleanCheckoutOf: project_ });
   assert.ok(hint.includes(path.join(project_, ".deployed")), hint);
-  // `git rm .deployed` deletes the link; untracking alone would leave it in
-  // the folder for the next checkpoint to commit again.
-  assert.match(hint, /delete the file itself and commit/);
-  assert.match(hint, /`git rm \.deployed`, not `git rm --cached`/);
+  // `git rm -f .deployed` deletes the link; untracking alone would leave it
+  // in the folder, still tracked. A raw `git commit` is blocked in a game
+  // project, so the commit is the checkpoint's.
+  assert.match(hint, /delete the file itself and commit that with verse8_checkpoint/);
+  assert.match(hint, /`git rm -f \.deployed`, not `git rm --cached`/);
   assert.match(hint, /\.gitignore/);
   assert.doesNotMatch(hint, /remove it from the repository/);
 });
@@ -578,9 +579,65 @@ linkTest("createCleanCheckout syncBack: a .deployed that became a link in the pr
     const outside = outsideFile();
     fs.rmSync(path.join(dir, ".deployed"));
     fs.symlinkSync(outside, path.join(dir, ".deployed"));
-    assert.throws(() => co.syncBack(), /\.deployed is a link/);
+    // It runs after the upload: the error says what was skipped, with no
+    // advice to run the deploy again.
+    assert.throws(() => co.syncBack(), (e) => /\.deployed is a link, so it was not written/.test(e.message) && !/re-run/.test(e.message));
     assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
   } finally {
     co.cleanup();
   }
+});
+
+// INV-18: .deployed is a regular file before a deploy rewrites it
+linkTest('runDeploy buildFrom:head: a .deployed link in the deployed commit stops at the upload step, and following the hint lets the next deploy through', async () => {
+  const dir = deployableProject();
+  const outside = outsideFile();
+  // The commit tracks .deployed as a link; the folder holds a regular file
+  // (a checkpoint never stages a change to .deployed, so it stays a link in
+  // git), and the preflight, which looks at the folder, passes.
+  fs.symlinkSync(outside, path.join(dir, ".deployed"));
+  git(dir, "add", "-f", ".deployed");
+  git(dir, "commit", "-q", "-m", "track a .deployed link");
+  fs.rmSync(path.join(dir, ".deployed"));
+  const LOCAL = JSON.stringify({ "index.html": "local" });
+  fs.writeFileSync(path.join(dir, ".deployed"), LOCAL);
+  fs.writeFileSync(path.join(dir, "game.js"), "edit\n");
+
+  const first = await withFakeTools(() => deploy(dir, { buildFrom: "head", files: ["game.js"] }));
+  assert.equal(first.result.ok, false, JSON.stringify(first.result));
+  assert.equal(first.result.stage, "upload");
+  assert.equal(first.result.error, "invalid_input");
+  assertNamesProjectFile(first.result.hint, dir, ".deployed", "head");
+  assert.match(first.result.hint, /commit that with verse8_checkpoint \(`git rm -f \.deployed`, not `git rm --cached`/);
+  assert.equal(first.deployRan, false);
+  assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+  assert.equal(fs.readFileSync(path.join(dir, ".deployed"), "utf8"), LOCAL, "nothing was copied back");
+
+  // What the hint says: delete the file itself, and let the checkpoint commit that.
+  git(dir, "rm", "-f", "-q", ".deployed");
+  const second = await withFakeTools(() => deploy(dir, { buildFrom: "head" }));
+  assert.equal(second.result.ok, true, JSON.stringify(second.result));
+  assert.equal(second.deployRan, true);
+  assert.equal(git(dir, "ls-files", ".deployed"), "", "no longer tracked");
+  assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+});
+
+// INV-18: .deployed is a regular file before a deploy rewrites it
+linkTest("runDeploy buildFrom:head: when the copy back is skipped after a finished upload, the warning does not ask for another deploy", async () => {
+  const dir = deployableProject();
+  const outside = outsideFile();
+  // The project's .deployed becomes a link while the build runs; the upload
+  // step runs in the clean checkout and writes a regular .deployed there.
+  const { result, deployRan } = await withFakeTools(() => deploy(dir, { buildFrom: "head" }), {
+    bunBuild: `fs.symlinkSync(${JSON.stringify(outside)}, ${JSON.stringify(path.join(dir, ".deployed"))});`,
+    deploy: 'fs.writeFileSync(".deployed", JSON.stringify({ "index.html": "new" }));',
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(deployRan, true);
+  const warning = result.warnings.find((w) => w.includes("could not copy .deployed back"));
+  assert.ok(warning, JSON.stringify(result.warnings));
+  assert.ok(warning.includes(`${path.join(dir, ".deployed")} is a link, so it was not written`), warning);
+  assert.match(warning, /do not deploy again because of this warning/);
+  assert.doesNotMatch(warning, /re-run/);
+  assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
 });
