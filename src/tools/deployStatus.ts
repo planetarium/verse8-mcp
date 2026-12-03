@@ -138,7 +138,7 @@ export async function runDeployStatus(
       hint: `${ctx.hint} Only the preview server (${pv.verseId}-preview, from ${pv.file}) is looked up; verse8_deploy publishes the .env verse.`,
       local: relateLocalToPublished(pctx.projectDir, null),
       gameServer: {
-        prod: { verse: null, error: "no VITE_AGENT8_VERSE in .env" },
+        prod: { verse: null, error: ctx.hint },
         preview: await serverState(`${pv.verseId}-preview`, pctx.token),
         serverCodeUploadedAt: null,
         serverCodeUploadedAtNote: SERVER_UPLOAD_TIME_NOTE,
