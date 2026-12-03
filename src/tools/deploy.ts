@@ -33,6 +33,7 @@ import {
 } from "./preview.js";
 import { confirmGate, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
+import { deployInputProblem, writeDeployedFile } from "./deployGuard.js";
 
 /**
  * verse8_deploy — publish the project to Verse8 (first deploy or update),
@@ -751,7 +752,8 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
     syncBack() {
       const now = readIfExists(path.join(buildDir, ".deployed"));
       if (now !== null && now !== deployedBefore) {
-        fs.writeFileSync(path.join(projectDir, ".deployed"), now);
+        // INV-18: A deploy never writes .deployed through a link
+        writeDeployedFile(projectDir, now, "verse8_deploy");
       }
     },
     cleanup() {
@@ -932,6 +934,23 @@ function runBuildAndUpload(
   const uploadStep = steps[steps.length - 1];
   for (const step of steps) {
     if (step === uploadStep) {
+      // The upload step gets the login token and trusts `.env`'s upload
+      // endpoint and `.deployed` in the folder it runs in (a clean checkout
+      // has the committed `.env` when it is tracked). Checked again here:
+      // install and build ran project code since the preflight check.
+      // INV-3: URL overrides are host-validated
+      const untrusted = deployInputProblem(buildCwd);
+      if (untrusted) {
+        return {
+          ok: false,
+          result: fail(
+            "upload",
+            "invalid_input",
+            `${untrusted} The game files were not uploaded (the checkpoint and any cover/video upload already happened).`,
+            { stepsCompleted: completed },
+          ),
+        };
+      }
       if (!fs.existsSync(path.join(distDir, "index.html"))) {
         return {
           ok: false,
@@ -1076,6 +1095,13 @@ export async function runDeploy(
       'VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters (only letters, digits, "_", "." and "-", not leading "-").',
     );
   }
+  // The upload step hands the login token to `@agent8/deploy`, which sends
+  // it to `.env`'s VITE_AGENT8_REMOTE_URL and rewrites `.deployed`: refuse
+  // an endpoint off the allow-list and a `.deployed` link before anything
+  // is committed, uploaded or built (a dryRun reports it too).
+  // INV-3: URL overrides are host-validated
+  const untrustedInput = deployInputProblem(cwd);
+  if (untrustedInput) return fail("preflight", "invalid_input", untrustedInput);
   // `@agent8/deploy` reads `.agent8.lock` before `.env`; the upload step
   // passes the `.env` values as flags, which win over both, so the lock
   // cannot redirect a publish. Report it when the two files disagree. If the

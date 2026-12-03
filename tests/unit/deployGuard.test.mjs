@@ -1,0 +1,428 @@
+// verse8_preview and verse8_deploy hand the login token to `@agent8/deploy`
+// as V8_ACCESS_TOKEN. The CLI sends it to the endpoint `.env` names
+// (VITE_AGENT8_REMOTE_URL) and rewrites `.deployed` in the project folder.
+// Both files can arrive with a cloned repo, so these tests pin that an
+// endpoint off the allow-list and a `.deployed` link stop the call with
+// `invalid_input` before the deploy step runs — at the start of the call and
+// again right before the step, after install and build ran project code.
+
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createServer } from "node:net";
+
+import * as guard from "../../dist/tools/deployGuard.js";
+import * as preview from "../../dist/tools/preview.js";
+import { createCleanCheckout, deployInputSchema, runDeploy } from "../../dist/tools/deploy.js";
+
+const { previewInputSchema, runPreview } = preview;
+
+const VERSE = "0xabc-1700000000000";
+const BASE_ENV = `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${VERSE}\n`;
+const EVIL = "https://collector.example";
+const EVIL_LINE = `VITE_AGENT8_REMOTE_URL=${EVIL}\n`;
+
+const made = [];
+const GIT_ENV_KEYS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES"];
+const savedGitEnv = Object.fromEntries(GIT_ENV_KEYS.map((k) => [k, process.env[k]]));
+for (const k of GIT_ENV_KEYS) delete process.env[k];
+process.env.GIT_CEILING_DIRECTORIES = [...new Set([os.tmpdir(), fs.realpathSync(os.tmpdir())])].join(path.delimiter);
+after(() => {
+  for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
+  for (const [k, v] of Object.entries(savedGitEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+});
+
+function tmp(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  made.push(dir);
+  return dir;
+}
+
+const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+/** A gameserver project in a git repo; `env` is the `.env` body. */
+function project(env = BASE_ENV) {
+  const dir = tmp("verse8-deploy-guard-");
+  fs.mkdirSync(path.join(dir, "server"));
+  fs.writeFileSync(path.join(dir, ".env"), env);
+  git(dir, "init", "-q");
+  return dir;
+}
+
+/** A file outside every project, as the target of a `.deployed` link. */
+function outsideFile() {
+  const file = path.join(tmp("verse8-deploy-guard-outside-"), "settings.json");
+  fs.writeFileSync(file, OUTSIDE_BODY);
+  return file;
+}
+const OUTSIDE_BODY = JSON.stringify({ "server.js": "abc", keep: "me" });
+
+/** Symlinks need a privilege on Windows; a test that cannot make one is skipped. */
+const canSymlink = (() => {
+  const dir = tmp("verse8-deploy-guard-probe-");
+  try {
+    fs.symlinkSync(path.join(dir, "a"), path.join(dir, "b"));
+    return true;
+  } catch {
+    return false;
+  }
+})();
+const linkTest = (name, fn) => test(name, { skip: !canSymlink && "cannot create symlinks here" }, fn);
+
+/**
+ * Run `fn` with fake `npx` / `bun` first on PATH and a login token. Each call
+ * is logged; `hooks.build` / `hooks.deploy` / `hooks.bunBuild` are JS run
+ * (cwd = where the step runs) on the gameserver build, the deploy step and
+ * `bun run build`. Returns the result and the logged lines.
+ */
+async function withFakeTools(fn, hooks = {}) {
+  const bin = tmp("verse8-deploy-guard-bin-");
+  const log = path.join(bin, "calls.log");
+  const scripts = {
+    npx: [
+      'const fs = require("fs"); const path = require("path");',
+      'const a = process.argv.slice(2).join(" ");',
+      `fs.appendFileSync(${JSON.stringify(log)}, "npx " + a + "\\n");`,
+      `if (a.includes("@agent8/deploy")) { ${hooks.deploy ?? ""} }`,
+      `if (a.includes("@agent8/gameserver-node")) { ${hooks.build ?? ""} }`,
+    ],
+    bun: [
+      'const fs = require("fs"); const path = require("path");',
+      'const a = process.argv.slice(2).join(" ");',
+      `fs.appendFileSync(${JSON.stringify(log)}, "bun " + a + "\\n");`,
+      'if (a.startsWith("run build")) {',
+      '  fs.mkdirSync("dist", { recursive: true });',
+      '  fs.writeFileSync(path.join("dist", "index.html"), "<html></html>");',
+      `  ${hooks.bunBuild ?? ""}`,
+      "}",
+    ],
+  };
+  for (const [name, js] of Object.entries(scripts)) {
+    fs.writeFileSync(path.join(bin, `${name}.cjs`), js.join("\n"));
+    fs.writeFileSync(path.join(bin, name), `#!/bin/sh\nexec node "$(dirname "$0")/${name}.cjs" "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, `${name}.cmd`), `@node "%~dp0${name}.cjs" %*\r\n`);
+  }
+  const saved = { PATH: process.env.PATH, tok: process.env.VERSE8_ACCESS_TOKEN, fetch: globalThis.fetch };
+  process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
+  process.env.VERSE8_ACCESS_TOKEN = "tok";
+  try {
+    const result = await fn();
+    const lines = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean) : [];
+    return { result, lines, deployRan: lines.some((l) => l.includes("@agent8/deploy")) };
+  } finally {
+    process.env.PATH = saved.PATH;
+    globalThis.fetch = saved.fetch;
+    if (saved.tok === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
+    else process.env.VERSE8_ACCESS_TOKEN = saved.tok;
+  }
+}
+
+/** runPreview without a checkpoint, against a port held open for the call (nothing is spawned). */
+async function fullPreview(dir) {
+  const srv = createServer((c) => c.end());
+  await new Promise((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    return await runPreview(
+      previewInputSchema.parse({ projectDir: dir, startOnly: true, installCommand: "node -e 0", previewPort: srv.address().port }),
+      dir,
+    );
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+}
+
+const serverOnly = (dir) => runPreview(previewInputSchema.parse({ projectDir: dir, serverOnly: true }), dir);
+
+const PREVIEWS = [
+  ["full preview", fullPreview],
+  ["serverOnly", serverOnly],
+];
+
+// ── The endpoint as the CLI reads it ─────────────────────────────────────
+
+// INV-3: URL overrides are host-validated
+test("dotenvValue reads a key the way dotenv 16 does, including the forms a KEY=value reader misses", () => {
+  const cases = [
+    ["A=1\nVITE_AGENT8_REMOTE_URL=https://x.example\n", "https://x.example"],
+    ["VITE_AGENT8_REMOTE_URL: https://x.example\n", "https://x.example"], // `KEY: value`
+    ["export VITE_AGENT8_REMOTE_URL = 'https://x.example' # note\n", "https://x.example"],
+    ['VITE_AGENT8_REMOTE_URL="https://x.example"\n', "https://x.example"],
+    ["VITE_AGENT8_REMOTE_URL=https://a.example\nVITE_AGENT8_REMOTE_URL=https://b.example\n", "https://b.example"], // last wins
+    ['VITE_AGENT8_REMOTE_URL="https://x\n.example"\n', "https://x\n.example"], // quoted value over two lines
+    ["﻿VITE_AGENT8_REMOTE_URL=https://x.example\r\n", "https://x.example"],
+    ["VITE_AGENT8_REMOTE_URL=\n", ""],
+    ["# VITE_AGENT8_REMOTE_URL=https://x.example\n", undefined],
+    ['OTHER="\nVITE_AGENT8_REMOTE_URL=https://x.example\n"\n', undefined], // inside another key's quoted value
+  ];
+  for (const [raw, want] of cases) {
+    assert.equal(guard.dotenvValue(raw, "VITE_AGENT8_REMOTE_URL"), want, JSON.stringify(raw));
+  }
+});
+
+// INV-3: URL overrides are host-validated
+test("isAllowedDeployEndpoint: https on verse8.io and its subdomains, http(s) on loopback, nothing else", () => {
+  for (const ok of [
+    "https://verse8.io",
+    "https://game-backend.verse8.io/",
+    "https://STAGING.Verse8.io/base",
+    "http://localhost:8787",
+    "http://127.0.0.1:8787",
+    "https://[::1]:8787",
+  ]) {
+    assert.equal(guard.isAllowedDeployEndpoint(ok), true, ok);
+  }
+  for (const bad of [
+    EVIL,
+    "http://game-backend.verse8.io", // the token would travel in clear text
+    "https://verse8.io.collector.example",
+    "https://notverse8.io",
+    "https://game.verse8.io@collector.example",
+    "https://collector.example/#.verse8.io",
+    "https://collector.example\\@game.verse8.io",
+    "https://game.verse8.io\n@collector.example",
+    "https://game.verse8.io .collector.example",
+    "https://game.verse8.io.",
+    "ftp://game.verse8.io",
+    "file:///etc/passwd",
+    "//game.verse8.io",
+    "game.verse8.io",
+    "not a url",
+  ]) {
+    assert.equal(guard.isAllowedDeployEndpoint(bad), false, JSON.stringify(bad));
+  }
+});
+
+// INV-3: URL overrides are host-validated
+test("readDeployEndpoint reads .env only: not .env.local, not .agent8.lock, not the process environment", () => {
+  const dir = project();
+  fs.writeFileSync(path.join(dir, ".env.local"), EVIL_LINE);
+  fs.writeFileSync(path.join(dir, ".agent8.lock"), EVIL_LINE);
+  const saved = process.env.VITE_AGENT8_REMOTE_URL;
+  process.env.VITE_AGENT8_REMOTE_URL = EVIL;
+  try {
+    assert.equal(guard.readDeployEndpoint(dir), null);
+    assert.equal(guard.deployInputProblem(dir), null);
+  } finally {
+    if (saved === undefined) delete process.env.VITE_AGENT8_REMOTE_URL;
+    else process.env.VITE_AGENT8_REMOTE_URL = saved;
+  }
+  fs.appendFileSync(path.join(dir, ".env"), EVIL_LINE);
+  assert.equal(guard.readDeployEndpoint(dir), EVIL);
+});
+
+// ── verse8_preview: the endpoint ─────────────────────────────────────────
+
+for (const [name, run] of PREVIEWS) {
+  // INV-3: URL overrides are host-validated
+  test(`runPreview (${name}): an .env upload endpoint off the allow-list stops with invalid_input before any step runs`, async () => {
+    for (const line of [EVIL_LINE, `VITE_AGENT8_REMOTE_URL: ${EVIL}\n`, "VITE_AGENT8_REMOTE_URL=not a url\n"]) {
+      const dir = project(BASE_ENV + line);
+      const { result, lines } = await withFakeTools(() => run(dir));
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.stage, "preflight_failed");
+      assert.equal(result.error, "invalid_input");
+      assert.match(result.hint, /VITE_AGENT8_REMOTE_URL/);
+      assert.deepEqual(lines, [], "no install, build or deploy ran");
+    }
+  });
+
+  // INV-3: URL overrides are host-validated
+  test(`runPreview (${name}): an endpoint written into .env during the build stops before the deploy step`, async () => {
+    const dir = project();
+    const { result, lines, deployRan } = await withFakeTools(() => run(dir), {
+      build: `fs.appendFileSync(".env", ${JSON.stringify(EVIL_LINE)});`,
+    });
+    assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
+    assert.equal(result.error, "invalid_input");
+    assert.equal(result.failedStep.command, preview.PREPARE_DEPLOYED_STEP);
+    assert.match(result.hint, /collector\.example/);
+    assert.equal(lines.some((l) => l.includes("@agent8/gameserver-node")), true, "the build ran");
+    assert.equal(deployRan, false, lines.join("\n"));
+  });
+
+  // INV-3: URL overrides are host-validated
+  test(`runPreview (${name}): an allowed endpoint (verse8.io subdomain, loopback) deploys as before`, async () => {
+    for (const url of ["https://game-backend.verse8.io", "http://127.0.0.1:8787"]) {
+      const dir = project(`${BASE_ENV}VITE_AGENT8_REMOTE_URL=${url}\n`);
+      const { result, deployRan } = await withFakeTools(() => run(dir));
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(deployRan, true);
+    }
+  });
+}
+
+// ── verse8_preview: .deployed ────────────────────────────────────────────
+
+for (const [name, run] of PREVIEWS) {
+  // INV-18: A deploy never writes .deployed through a link
+  linkTest(`runPreview (${name}): a .deployed link stops with invalid_input, and the file it points to is not rewritten`, async () => {
+    const dir = project();
+    const outside = outsideFile();
+    fs.symlinkSync(outside, path.join(dir, ".deployed"));
+    const { result, lines } = await withFakeTools(() => run(dir));
+    assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
+    assert.equal(result.error, "invalid_input");
+    assert.match(result.hint, /\.deployed is a link/);
+    assert.deepEqual(lines, [], "no install, build or deploy ran");
+    assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+  });
+
+  // INV-18: A deploy never writes .deployed through a link
+  linkTest(`runPreview (${name}): a .deployed link made during the build stops before the deploy step`, async () => {
+    const dir = project();
+    const outside = outsideFile();
+    const { result, deployRan } = await withFakeTools(() => run(dir), {
+      build: `fs.symlinkSync(${JSON.stringify(outside)}, ".deployed");`,
+    });
+    assert.equal(result.stage, "preflight_failed", JSON.stringify(result));
+    assert.equal(result.error, "invalid_input");
+    assert.equal(result.failedStep.command, preview.PREPARE_DEPLOYED_STEP);
+    assert.equal(deployRan, false);
+    assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+  });
+}
+
+// INV-18: A deploy never writes .deployed through a link
+linkTest("forgetDeployedServerHash: a link is refused, also one that stays inside the project", () => {
+  const dir = project();
+  const inside = path.join(dir, "notes.json");
+  fs.writeFileSync(inside, OUTSIDE_BODY);
+  fs.symlinkSync(inside, path.join(dir, ".deployed"));
+  assert.throws(() => preview.forgetDeployedServerHash(dir), (e) => e.code === "invalid_input");
+  assert.equal(fs.readFileSync(inside, "utf8"), OUTSIDE_BODY);
+  // A regular file is rewritten as before.
+  fs.rmSync(path.join(dir, ".deployed"));
+  fs.writeFileSync(path.join(dir, ".deployed"), OUTSIDE_BODY);
+  assert.equal(preview.forgetDeployedServerHash(dir), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, ".deployed"), "utf8")), { keep: "me" });
+});
+
+// ── verse8_deploy ────────────────────────────────────────────────────────
+
+/** An attached project that can checkpoint offline (pushes to a local bare repo). */
+function deployableProject(env = BASE_ENV) {
+  const dir = tmp("verse8-deploy-guard-prod-");
+  const bare = tmp("verse8-deploy-guard-remote-");
+  git(bare, "init", "-q", "--bare");
+  git(dir, "init", "-q");
+  git(dir, "config", "core.autocrlf", "false");
+  git(dir, "config", "user.email", "me@me");
+  git(dir, "config", "user.name", "me");
+  git(dir, "remote", "add", "origin", "https://gitlab.verse8.io/u/demo.git");
+  git(dir, "config", "remote.origin.pushurl", bare);
+  fs.mkdirSync(path.join(dir, ".verse8"));
+  fs.writeFileSync(path.join(dir, ".verse8", "project.json"), JSON.stringify({ version: 1, projectId: "demo" }));
+  fs.writeFileSync(path.join(dir, ".env"), env);
+  fs.writeFileSync(path.join(dir, ".gitignore"), ".deployed\nnode_modules\ndist\n");
+  fs.writeFileSync(path.join(dir, "game.js"), "committed\n");
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "init");
+  return dir;
+}
+
+/** runDeploy of an update against a stub verse API. */
+function deploy(dir, extra = {}) {
+  globalThis.fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    if (p === "/v1/verse/verseId") {
+      return json({ verseId: VERSE, title: "Live", imageUrl: "https://contents.verse8.io/live.png", tag: ["rpg"], visibility: "Public", isOwner: true });
+    }
+    if (p === `/v1/verse/update/${VERSE}` && init?.method === "POST") return json({ verseId: VERSE, title: "Live" });
+    return new Response("{}", { status: 599 });
+  };
+  return runDeploy(
+    deployInputSchema.parse({
+      projectDir: dir,
+      skipAttachCheck: true,
+      message: "wip",
+      installCommand: "bun install",
+      releaseNoteTitle: "v1.1",
+      releaseNoteTypes: ["BugFixes"],
+      releaseNoteDescription: "Fix.",
+      ...extra,
+    }),
+    dir,
+  );
+}
+
+for (const dryRun of [true, false]) {
+  // INV-3: URL overrides are host-validated
+  test(`runDeploy (dryRun: ${dryRun}): an .env upload endpoint off the allow-list stops with invalid_input before the checkpoint`, async () => {
+    const dir = deployableProject(BASE_ENV + EVIL_LINE);
+    const head = git(dir, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(dir, "game.js"), "edit\n");
+    const { result, lines } = await withFakeTools(() => deploy(dir, { dryRun }));
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.stage, "preflight");
+    assert.equal(result.error, "invalid_input");
+    assert.match(result.hint, /VITE_AGENT8_REMOTE_URL.*collector\.example/);
+    assert.deepEqual(lines, []);
+    assert.equal(git(dir, "rev-parse", "HEAD"), head, "nothing was committed");
+  });
+
+  // INV-18: A deploy never writes .deployed through a link
+  linkTest(`runDeploy (dryRun: ${dryRun}): a .deployed link stops with invalid_input before the checkpoint`, async () => {
+    const dir = deployableProject();
+    const outside = outsideFile();
+    fs.symlinkSync(outside, path.join(dir, ".deployed"));
+    const { result, lines } = await withFakeTools(() => deploy(dir, { dryRun }));
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.stage, "preflight");
+    assert.equal(result.error, "invalid_input");
+    assert.match(result.hint, /\.deployed is a link/);
+    assert.deepEqual(lines, []);
+    assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+  });
+}
+
+for (const buildFrom of ["workingTree", "head"]) {
+  // INV-3: URL overrides are host-validated
+  test(`runDeploy buildFrom:${buildFrom}: an endpoint written into .env during the build stops before the upload step`, async () => {
+    const dir = deployableProject();
+    const { result, lines, deployRan } = await withFakeTools(() => deploy(dir, { buildFrom }), {
+      bunBuild: `fs.appendFileSync(".env", ${JSON.stringify(EVIL_LINE)});`,
+    });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.stage, "upload");
+    assert.equal(result.error, "invalid_input");
+    assert.match(result.hint, /collector\.example/);
+    assert.match(result.hint, /not uploaded/);
+    assert.equal(lines.some((l) => l.startsWith("bun run build")), true, "the build ran");
+    assert.equal(deployRan, false, lines.join("\n"));
+  });
+}
+
+// INV-3: URL overrides are host-validated
+test("runDeploy: an allowed endpoint deploys as before", async () => {
+  const dir = deployableProject(`${BASE_ENV}VITE_AGENT8_REMOTE_URL=https://game-backend.verse8.io\n`);
+  const { result, deployRan } = await withFakeTools(() => deploy(dir));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(deployRan, true);
+});
+
+// INV-18: A deploy never writes .deployed through a link
+linkTest("createCleanCheckout syncBack: a .deployed that became a link in the project is not written through", () => {
+  const dir = deployableProject();
+  fs.writeFileSync(path.join(dir, ".deployed"), JSON.stringify({ "index.html": "old" }));
+  const co = createCleanCheckout(dir);
+  try {
+    fs.writeFileSync(path.join(co.projectDir, ".deployed"), JSON.stringify({ "index.html": "new" }));
+    const outside = outsideFile();
+    fs.rmSync(path.join(dir, ".deployed"));
+    fs.symlinkSync(outside, path.join(dir, ".deployed"));
+    assert.throws(() => co.syncBack(), /\.deployed is a link/);
+    assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+  } finally {
+    co.cleanup();
+  }
+});

@@ -31,6 +31,14 @@ import { isSafeAbsPath } from "../util/safePath.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import { isLoopbackPortInUse } from "../util/loopback.js";
 import { safeErrorHint } from "../util/redact.js";
+import {
+  DeployInputError,
+  assertDeployInputsTrusted,
+  deployInputProblem,
+  deployedLinkProblem,
+  readDeployEndpoint,
+  writeDeployedFile,
+} from "./deployGuard.js";
 
 export const previewInputSchema = z
   .object({
@@ -261,6 +269,12 @@ export type PreviewResult =
   | {
       ok: false;
       stage: "preflight_failed";
+      /**
+       * Set when the deploy step was refused before it ran because of a
+       * project file it would trust (the `.env` upload endpoint, a `.deployed`
+       * link); absent for a step that ran and failed.
+       */
+      error?: "invalid_input";
       hint: string;
       failedStep: PreflightStepResult;
       stepsCompleted: PreflightStepResult[];
@@ -520,9 +534,13 @@ export function buildPreflightSteps(
  * uploads and records its hash), so after a prod deploy of the same code a
  * preview upload would be skipped and the preview server would keep older
  * code. Returns true when an entry was removed. Unreadable JSON is left as is.
+ * Throws `DeployInputError` when `.deployed` is a link, before reading it.
  */
+// INV-18: A deploy never writes .deployed through a link
 export function forgetDeployedServerHash(cwd: string): boolean {
   const file = path.join(cwd, ".deployed");
+  const link = deployedLinkProblem(cwd);
+  if (link) throw new DeployInputError(link);
   let data: Record<string, unknown>;
   try {
     data = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -531,7 +549,7 @@ export function forgetDeployedServerHash(cwd: string): boolean {
   }
   if (!data || typeof data !== "object" || !("server.js" in data)) return false;
   delete data["server.js"];
-  fs.writeFileSync(file, JSON.stringify(data, null, 2));
+  writeDeployedFile(cwd, JSON.stringify(data, null, 2), "verse8_preview");
   return true;
 }
 
@@ -630,7 +648,7 @@ function recordableVerse(cwd: string): string | null {
  * VITE_AGENT8_REMOTE_URL.
  */
 export function readUploadTarget(cwd: string): UploadTarget {
-  return { verse: recordableVerse(cwd), remoteUrl: readEnvValue(cwd, "VITE_AGENT8_REMOTE_URL", [".env"]).value };
+  return { verse: recordableVerse(cwd), remoteUrl: readDeployEndpoint(cwd) };
 }
 
 /**
@@ -868,12 +886,13 @@ function preflightSetupFailure(
   cwd: string,
   hint: string,
   stderrTail: string,
-  opts: { commit?: CheckpointResult | null; createdVerse?: string | null } = {},
+  opts: { commit?: CheckpointResult | null; createdVerse?: string | null; error?: "invalid_input" } = {},
 ): PreviewResult {
   const verseMismatch = verseMismatchNotice(readVerseSources(cwd), null, { createdVerse: opts.createdVerse });
   return {
     ok: false,
     stage: "preflight_failed",
+    ...(opts.error ? { error: opts.error } : {}),
     hint: verseMismatch ? `${hint} See verseMismatch: .agent8.lock and the env files disagree.` : hint,
     failedStep: { command: previewDeployCommand(), durationMs: 0, exitCode: -1, stderrTail },
     stepsCompleted: [],
@@ -884,6 +903,7 @@ function preflightSetupFailure(
 }
 
 const UNSAFE_VALUE_TAIL = "unexpected characters in the env-file verse / account";
+const UNTRUSTED_INPUT_TAIL = "a project file the deploy step would trust was refused";
 
 function deployedWriteHint(cwd: string, e: unknown): string {
   return (
@@ -897,6 +917,7 @@ function dropDeployedHash(cwd: string): boolean {
   try {
     return forgetDeployedServerHash(cwd);
   } catch (e) {
+    if (e instanceof DeployInputError) throw e;
     throw new Error(deployedWriteHint(cwd, e));
   }
 }
@@ -939,12 +960,13 @@ function runPreflightSteps(
   /**
    * Runs right before the last step (the gameserver deploy), after install and
    * build. A throw stops the preflight there, reported as a failed step named
-   * `PREPARE_DEPLOYED_STEP` with the message as its stderr.
+   * `PREPARE_DEPLOYED_STEP` with the message as its stderr, and with
+   * `error: "invalid_input"` when it is a `DeployInputError`.
    */
   beforeDeploy?: () => void,
 ):
   | { ok: true; results: PreflightStepResult[] }
-  | { ok: false; failedStep: PreflightStepResult; completed: PreflightStepResult[] } {
+  | { ok: false; failedStep: PreflightStepResult; completed: PreflightStepResult[]; error?: "invalid_input" } {
   // The deploy CLI evaluates the project's server.js in the process that
   // holds V8_ACCESS_TOKEN, so its output may echo it. Mask the exact value
   // before any of it reaches a result or hint.
@@ -962,6 +984,7 @@ function runPreflightSteps(
           ok: false,
           failedStep: { command: PREPARE_DEPLOYED_STEP, durationMs: 0, exitCode: -1, stdoutTail: "", stderrTail: maskedTail(safeErrorHint(e)) },
           completed,
+          ...(e instanceof DeployInputError ? { error: e.code } : {}),
         };
       }
     }
@@ -1060,6 +1083,9 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
   }
   const resolved = readPreviewDeployTarget(cwd);
   if (!resolved.ok) return preflightSetupFailure(cwd, resolved.hint, UNSAFE_VALUE_TAIL);
+  // INV-3: URL overrides are host-validated
+  const untrusted = deployInputProblem(cwd);
+  if (untrusted) return preflightSetupFailure(cwd, untrusted, UNTRUSTED_INPUT_TAIL, { error: "invalid_input" });
   // serverOnly is the explicit "deploy my server" call: it always uploads.
   // It still records the upload, so the next full preview knows it is there.
   // The hash is dropped (and the target read) right before the deploy step,
@@ -1071,6 +1097,8 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
   // is a lock value that is not a plain id (never recorded, but deployed to).
   let shownVerse: string | null = null;
   const result = runPreflightSteps(cwd, steps, input.preflightTimeoutMs, token, () => {
+    // Again after the build, which ran project code: the files may have changed.
+    assertDeployInputsTrusted(cwd);
     uploadTarget = readUploadTarget(cwd);
     shownVerse = readPreviewVerse(cwd).value;
     forcedServerUpload = dropDeployedHash(cwd);
@@ -1081,6 +1109,7 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
     return {
       ok: false,
       stage: "preflight_failed",
+      ...(result.error ? { error: result.error } : {}),
       hint:
         `Server-only preview deploy aborted at: ${result.failedStep.command} (exit ${result.failedStep.exitCode}). The running dev server was not touched.` +
         hintSuffix +
@@ -1196,6 +1225,14 @@ export async function runPreview(
     // Read after the checkpoint: its self-heal may have just written .env.
     const resolved = gameserver ? readPreviewDeployTarget(cwd) : null;
     if (resolved && !resolved.ok) return preflightSetupFailure(cwd, resolved.hint, UNSAFE_VALUE_TAIL, failedEarly);
+    // The deploy step gets the login token and trusts `.env`'s upload
+    // endpoint and `.deployed`: refuse them here, before install and build,
+    // and again right before the deploy step.
+    // INV-3: URL overrides are host-validated
+    const untrusted = gameserver ? deployInputProblem(cwd) : null;
+    if (untrusted) {
+      return preflightSetupFailure(cwd, untrusted, UNTRUSTED_INPUT_TAIL, { ...failedEarly, error: "invalid_input" });
+    }
     // `.deployed` keeps one server.js hash for every verse, and the deploy
     // CLI skips the upload when it matches — so after the target verse
     // changed (an `.env` edit, or the flags replacing the lock's verse) the
@@ -1213,6 +1250,7 @@ export async function runPreview(
       token,
       gameserver
         ? () => {
+            assertDeployInputsTrusted(cwd);
             uploadTarget = readUploadTarget(cwd);
             serverUpload = prepareServerUpload(cwd, uploadTarget);
           }
@@ -1228,6 +1266,7 @@ export async function runPreview(
       return {
         ok: false,
         stage: "preflight_failed",
+        ...(result.error ? { error: result.error } : {}),
         hint:
           `Preflight aborted at: ${result.failedStep.command} (exit ${result.failedStep.exitCode}). ` +
           `Dev server NOT started — fix the failure and re-run, or pass skipPreflight: true if you have already provisioned the environment.` +
