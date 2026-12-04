@@ -557,6 +557,60 @@ for (const kind of ["listing", "probe"]) {
   });
 }
 
+test("a 401 is reported even when the current cache (same token) supplies that service's tools after a reset", async () => {
+  // Image refuses the first listing and answers the later one; audio always fails.
+  process.env.VERSE8_MCP_PROXIES = "image,audio";
+  const holdOld = gate();
+  const oldInits = gate();
+  let oldSeen = 0;
+  const svc = services({
+    tools: (req) => [req.host === IMAGE ? "sfx_generate" : "music_generate"],
+    seen: (req) => {
+      if (req.method === "initialize" && req.session <= 2 && ++oldSeen === 2) oldInits.open();
+    },
+    hold: (req) => (req.method === "initialize" && req.session <= 2 ? holdOld.promise : null),
+    answer: (req) => {
+      if (req.method !== "initialize") return null;
+      if (req.host === AUDIO) return "503";
+      return req.session <= 2 ? "401" : null; // sessions 1–2 are the old listing's
+
+    },
+  });
+  globalThis.fetch = svc.route;
+
+  const before = listProxiedTools(TOKEN);
+  await oldInits.promise;
+  resetProxyCaches();
+  await listProxiedTools(TOKEN); // fills image only (audio fails again)
+  holdOld.open();
+  const r = await before;
+  assert.deepEqual(r.tools.map((t) => t.name), ["sfx_generate"], "image's tools come from the current cache");
+  assert.equal(r.refused, true, "the 401 this listing got is still reported (the server then retries with the projectDir's token)");
+  assert.equal(r.failed, true, "audio still has no tools");
+});
+
+for (const kind of ["listing", "probe"]) {
+  test(`a ${kind} with the previous token that failed after a re-login never borrows the new login's cache`, async () => {
+    const holdOld = gate();
+    const oldInit = gate();
+    const svc = services({
+      seen: when((req) => req.method === "initialize" && req.token === "tok-old", oldInit),
+      hold: (req) => (req.method === "initialize" && req.token === "tok-old" ? holdOld.promise : null),
+      answer: (req) => (req.method === "initialize" && req.token === "tok-old" ? "503" : null),
+    });
+    globalThis.fetch = svc.route;
+
+    const before = kind === "listing" ? listProxiedTools("tok-old") : probeProxiedTools("tok-old");
+    await oldInit.promise;
+    resetProxyCaches(); // verse8_login with another account
+    assert.equal((await discoverAllProxiedTools("tok-new")).length, 1, "the new login fills the current record");
+    holdOld.open();
+    const r = await before;
+    assert.deepEqual(r.tools, [], "the old token finds nothing to call (and so no top-up follows)");
+    if (kind === "listing") assert.equal(r.failed, true);
+  });
+}
+
 // ── Lookup failures and cancellation ────────────────────────────────────
 
 for (const [answer, error, hint] of [

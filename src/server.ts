@@ -74,6 +74,7 @@ import {
   discoverImageTools,
   cachedProxiedTool,
   listProxiedTools,
+  staleTokenError,
   probeProxiedTools,
   type ProxiedTool,
   type UpstreamTool,
@@ -677,9 +678,11 @@ export function createServer(): Server {
       let rejected = "";
       if (!match) {
         // The name may be missing only because the asset services refused
-        // the token while listing their tools: then say which token. Taken
-        // from this listing's own answer, so neither a second listing that
-        // fills the cache nor a reset that drops the record hides it.
+        // the token while listing their tools: then say which token, and try
+        // the projectDir's token below. Taken from this listing's own answer,
+        // so neither a second listing that fills the cache, nor a reset that
+        // drops the record, nor tools the listing found in the current cache
+        // for another service hides it.
         const { token: listToken, ...listWhere } = listAuth;
         const listRefused = listing.refused;
         rejected = listRefused
@@ -730,6 +733,14 @@ export function createServer(): Server {
       if (!auth.token) return notLoggedIn(auth);
       const { token: authToken, ...tokenWhere } = auth;
       const token = authToken as string;
+      // The token was resolved before the listing wait: if a re-login, logout
+      // or token file change happened meanwhile, neither the top-up (for the
+      // previous login) nor the call goes out.
+      const currentToken = () => resolveTokenForCall(split.projectDir, cwd).token;
+      if (isAssetGenerationTool(name)) {
+        const stale = staleTokenError(token, currentToken());
+        if (stale) return { content: jsonContent({ error: stale.error, hint: stale.hint }), isError: true };
+      }
       const topupLine = isAssetGenerationTool(name)
         ? await topupJamCreditBeforeGeneration(split.projectDir ?? cwd, token, extra.signal)
         : null;
@@ -760,8 +771,8 @@ export function createServer(): Server {
         callImageTool(name, split.forwardArgs, token, {
           serviceUrl: match.serviceUrl,
           signal: extra.signal,
-          // Read afresh (not the cached resolution above) for the owner-lost case.
-          currentToken: () => resolveTokenForCall(split.projectDir, cwd).token,
+          // Read afresh (not the cached resolution above) before every send and listing for the call.
+          currentToken,
         }),
       );
       if (!resp.ok) {

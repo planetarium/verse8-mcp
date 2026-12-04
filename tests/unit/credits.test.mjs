@@ -1482,6 +1482,60 @@ test("a host cancellation during the lookup after a reset: call_cancelled, no to
   assert.equal(sentCalls.length, 0);
 });
 
+/**
+ * A jam project whose token file holds "tok-before"; the listing with that
+ * token is held until `whileListing(dir)` has run (it answers 503 when
+ * `oldListingFails`). Returns the call's result, the top-ups and tools/calls sent.
+ */
+async function duringListing(whileListing, { oldListingFails = false } = {}) {
+  const dir = verseProject("MSU");
+  fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-before");
+  const listingSeen = gate();
+  const release = gate();
+  const service = scriptedService({
+    answer: (token, method) => (oldListingFails && token === "tok-before" && method === "initialize" ? "503" : "ok"),
+  });
+  const route = async (c) => {
+    if (c.url.host !== "v8-meme-api.verse8.io" && JSON.parse(c.body).method === "initialize" && bearer(c) === "Bearer tok-before") {
+      listingSeen.open();
+      await release.promise;
+    }
+    return service(c);
+  };
+  return withFileTokens(route, async (calls) => {
+    const p = callTool("sfx_generate", { prompt: "a", projectDir: dir });
+    await listingSeen.promise;
+    await whileListing(dir);
+    release.open();
+    const r = await p;
+    const topups = calls.filter((c) => c.url.pathname.endsWith("/credit/topup"));
+    const sentCalls = calls.filter((c) => c.body && JSON.parse(c.body).method === "tools/call");
+    return { r, topups, sentCalls };
+  });
+}
+
+test("a re-login while the call is still listing: neither the jam top-up nor the call goes out for the previous login", GATED, async () => {
+  const { r, topups, sentCalls } = await duringListing((dir) => {
+    fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-after");
+    resetProxyCaches();
+  });
+  assert.equal(errorOf(r), "token_changed");
+  assert.deepEqual([topups.length, sentCalls.length], [0, 0]);
+});
+
+test("a re-login while the call is listing, the old listing then fails: the new login's cache is not borrowed, no top-up", GATED, async () => {
+  const { r, topups, sentCalls } = await duringListing(
+    async (dir) => {
+      fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-after");
+      resetProxyCaches();
+      await discoverAllProxiedTools("tok-after"); // the new login fills the cache
+    },
+    { oldListingFails: true },
+  );
+  assert.equal(errorOf(r), "unknown_tool", "the old token found no tools of its own");
+  assert.deepEqual([topups.length, sentCalls.length], [0, 0]);
+});
+
 test("a listing that fails (503, not 401) ends unknown_tool with a hint that calling again may work", async () => {
   await withApi(scriptedService({ answer: () => "503" }), async () => {
     const r = await callTool("sfx_generate", {});

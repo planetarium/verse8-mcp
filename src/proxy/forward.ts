@@ -31,6 +31,8 @@ interface ServiceCacheEntry {
   url: string;
   serviceKey: string;
   timeoutMs: number;
+  /** `tokenKey` (sha256) of the token whose listing filled this entry — a comparison key, never the token. */
+  filledBy: string;
 }
 
 /**
@@ -154,7 +156,7 @@ type ListingOutcome =
  * `probeProxiedTools`, which reaches this function only when the caller
  * commits.
  */
-function applyListing(state: ServiceState, service: ResolvedService, outcome: ListingOutcome): void {
+function applyListing(state: ServiceState, service: ResolvedService, token: string, outcome: ListingOutcome): void {
   if (outcome.kind !== "tools" || state.cache) return;
   state.cache = {
     tools: outcome.tools,
@@ -162,6 +164,7 @@ function applyListing(state: ServiceState, service: ResolvedService, outcome: Li
     url: service.url,
     serviceKey: service.key,
     timeoutMs: service.timeout,
+    filledBy: tokenKey(token),
   };
   if (services.get(service.url) === state) {
     for (const t of outcome.tools) {
@@ -258,7 +261,7 @@ async function discoverServiceRecord(
   if (inFlight) return { state, outcome: await inFlight };
   const task = listService(service, token)
     .then((outcome) => {
-      applyListing(state, service, outcome);
+      applyListing(state, service, token, outcome);
       return outcome.kind;
     })
     .finally(() => {
@@ -319,14 +322,14 @@ export async function probeProxiedTools(
     outcomes.map(({ service, state, outcome }) => ({
       service,
       tools:
-        state.cache?.tools ?? (outcome?.kind === "tools" ? outcome.tools : undefined) ?? cachedEntry(service.url)?.tools ?? [],
+        state.cache?.tools ?? (outcome?.kind === "tools" ? outcome.tools : undefined) ?? sameTokenCache(service.url, token)?.tools ?? [],
     })),
   );
   return {
     tools,
     refused: outcomes.some(({ outcome }) => outcome?.kind === "refused"),
     commit: () => {
-      for (const { service, state, outcome } of outcomes) if (outcome) applyListing(state, service, outcome);
+      for (const { service, state, outcome } of outcomes) if (outcome) applyListing(state, service, token, outcome);
     },
   };
 }
@@ -355,16 +358,26 @@ export async function listProxiedTools(
   // (another call may have filled it while this one waited for a slower
   // service; a record dropped meanwhile still answers this caller). If that
   // record has no tools — this listing failed — the current record's cache
-  // answers instead, so a listing that failed on a dropped record does not
-  // hide tools a newer listing already found. (Reading only, so rule 5
-  // holds; the call is still checked against its token before it is sent.)
-  const listed = results.map((r) => ({ ...r, tools: (r.state.cache ?? cachedEntry(r.service.url))?.tools }));
-  const unlisted = listed.filter(({ tools }) => !tools);
+  // answers instead, but only if the same token filled it: a listing that
+  // failed on a dropped record does not hide tools a newer listing with this
+  // token already found, and never borrows another login's cache (after a
+  // re-login the old token must not find tools and go on to a top-up).
+  // (Reading only, so rule 5 holds; the call is still checked against its
+  // token before anything is sent.)
+  const listed = results.map((r) => ({ ...r, tools: (r.state.cache ?? sameTokenCache(r.service.url, token))?.tools }));
   return {
     tools: annotate(listed.map(({ service, tools }) => ({ service, tools: tools ?? [] }))),
-    refused: unlisted.some(({ outcome }) => outcome === "refused"),
-    failed: unlisted.some(({ outcome }) => outcome === "failed"),
+    // A refusal is this listing's own answer: tools found through the
+    // fallback must not hide it (the caller may retry with another token).
+    refused: results.some(({ state, outcome }) => !state.cache && outcome === "refused"),
+    failed: listed.some(({ tools, outcome }) => !tools && outcome === "failed"),
   };
+}
+
+/** The current record's cache, only when `token` filled it (compared by `tokenKey`). */
+function sameTokenCache(url: string, token: string): ServiceCacheEntry | undefined {
+  const cache = cachedEntry(url);
+  return cache && cache.filledBy === tokenKey(token) ? cache : undefined;
 }
 
 /** `listProxiedTools` without the refusal and failure flags. */
@@ -474,8 +487,18 @@ function untilCancelled<T>(p: Promise<T>, signal?: AbortSignal): Promise<T | nul
 
 /** Why a call picked for `token` must not be sent now, or null when its token is still the one that resolves. */
 function tokenNoLongerCurrent(token: string, opts: ProxiedCallOptions): { ok: false; error: string; hint: string } | null {
-  if (!opts.currentToken) return null;
-  const now = opts.currentToken();
+  return opts.currentToken ? staleTokenError(token, opts.currentToken()) : null;
+}
+
+/**
+ * The result for a call picked for `token` when its token now resolves to
+ * `now` (re-login, logout, a token file change), or null when it is the same.
+ * Shared with the server's check before the jam top-up.
+ */
+export function staleTokenError(
+  token: string,
+  now: string | null | undefined,
+): { ok: false; error: string; hint: string } | null {
   if (now === token) return null;
   return now
     ? {
@@ -511,7 +534,14 @@ async function findToolPrivately(
   if (outcome.kind !== "tools") return outcome.kind === "refused" ? { refused: true } : { failed: true };
   if (!outcome.tools.some((t) => t.name === name)) return {};
   return {
-    entry: { tools: outcome.tools, sessionId: outcome.sessionId, url: service.url, serviceKey: service.key, timeoutMs: service.timeout },
+    entry: {
+      tools: outcome.tools,
+      sessionId: outcome.sessionId,
+      url: service.url,
+      serviceKey: service.key,
+      timeoutMs: service.timeout,
+      filledBy: tokenKey(token),
+    },
   };
 }
 
