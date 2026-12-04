@@ -5,6 +5,78 @@ loosely based on [Keep a Changelog](https://keepachangelog.com/), versioning
 follows [SemVer](https://semver.org/) — pre-1.0 minor bumps may include
 breaking changes when clearly documented.
 
+## [0.11.0] — 2026-12-04
+
+### Breaking changes
+
+- **`verse8_attach` result `installed.agentsDoc`** (#86, #74). It has a new
+  value, `updated`, and `skipped-existing` now means attach wrote nothing.
+  Before, a project that already had `AGENTS.md` or `CLAUDE.md` always got
+  `skipped-existing`. Now attach adds or refreshes a marked verse8-mcp section
+  (the installed-skills catalog) in such a file and reports `updated`; your own
+  text stays. Per-file results are in `installed.agentsDocFiles`, and
+  `installed.agentsDocWarning` explains what attach left alone. Code that read
+  `skipped-existing` as "the doc exists" must also accept `updated`.
+- **A doc that links out of the project** (#60, #86). `AGENTS.md` /
+  `CLAUDE.md` that is a link leaving the project folder, pointing into `.git`,
+  or pointing at a file that is not an agents doc (`.verse8/token`, `.env`,
+  `package.json`, …) is no longer read or written. Attach reports it as
+  `refused-link` and finishes the rest. Any other attach write that a link
+  would send outside the project (`.claude`, `.claude/skills`, `.verse8`, the
+  `.gitignore` files) fails with `attach_failed` naming the link.
+- **Default 3D engine** (#79). A 3D game without an engine now gets React
+  Three Fiber, like the web 3D templates; Incanto is no longer suggested for
+  new work. The installed AGENTS.md changes only for new projects, or with
+  `overwriteAgentsDoc: true`.
+- **Creator actions that need your answer** (#72, #77). Starting a sale and
+  repricing a live item in `verse8_vxshop`, making a game visible to more
+  people and deleting a comment in `verse8_verse` run only after you choose
+  "Run" in a prompt the host shows. A host without elicitation support gets
+  `confirm_unavailable` and the action is not run; a declined prompt returns
+  `user_cancelled`.
+- **`token_invalid` means a 401** (#70). A 5xx, an unreachable API or a 403
+  from the token check is now `auth_check_unavailable`.
+
+### Known issues
+
+- A project `.env` upload address and a `.deployed` link are not checked
+  before deploy yet. The check ships in the next patch, 0.11.1 (#85).
+
+### Added
+
+- `verse8_logout` and `tokenSource` in `verse8_status` (#70, #67): the status
+  check and rejected-token hints say whether the token came from the
+  environment, the project folder or the config folder, and what to clear.
+- `verse8_git_tokens` (#80, #65): list a project's Git access tokens and
+  revoke the unused ones (a preview first; "revoke all" needs your
+  confirmation in the host).
+- `verse8_credits` (#81, #68): credit balance and recent tool charges. Asset
+  tools that fail for lack of credits append the balance and the top-up link;
+  in jam projects each `*_generate` call first asks for the jam top-up.
+- `verse8_assets` (#78, #69): search the asset library, add picks to
+  `src/assets.json`, and upload and register up to 20 files at once.
+- `verse8-docs` skill (#73, #71): installed on every create, open or attach;
+  points agents at https://docs.verse8.io.
+- VX Shop items are created hidden and wired into the game by the agent; the
+  sale starts when you confirm (#77, #66).
+- `@verse8/mcp` is listed on the official MCP Registry (#75), with
+  `server.json` and `mcpName` in `package.json`.
+
+### Fixed
+
+- `verse8_deploy` deploys and records the checkpoint's own commit, not a
+  re-read `HEAD` (#57).
+- Failed tool results are scrubbed of known token shapes, and
+  `verse8_new_project_confirm` returns a git URL without credentials (#59,
+  #52, #53).
+- `verse8_preview` finds dev servers that listen only on the IPv6 loopback
+  (#62, #30).
+- `verse8_preview` deploys the game server to the verse the client reads, uploads
+  it only when the verse, endpoint or code changed (`serverOnly` forces it),
+  and says when the local env files disagree (#83, #76).
+- Tool docs, installed skills, hints and the commit-msg hook name only things
+  that exist in a game project (#61, #31, #56).
+
 ## [0.10.0] — 2026-11-23
 
 ### Added — open an existing Verse8 game (#32, #51)
