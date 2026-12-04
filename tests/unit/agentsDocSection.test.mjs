@@ -240,12 +240,16 @@ function allPluginDeps() {
   return deps;
 }
 
-// #74: the section grows with the stack, so it is the last thing in every
-// doc; a host that reads only the first 32 KiB (Codex
-// `project_doc_max_bytes`) cuts the end of the plugin rules, never a
-// template section or the verse8 rules.
-test("32 KiB: with every plugin on, nothing but the end of the section falls past the first 32 KiB", () => {
-  const LIMIT = 32 * 1024;
+const LIMIT = 32 * 1024;
+const PREVIEW_HEADING = "## Preview server upload and verse mismatch";
+const VX_HEADING = "## VX Shop items (only when the game sells something for VX)";
+
+// Codex reads only the first 32 KiB (`project_doc_max_bytes`). In the verse8
+// template only the rules go before the section, so as little as possible
+// pushes the plugin rules toward the cut; the two rare-case notes (preview
+// upload, VX Shop) go after it and are what a cut drops first (#77 / PR #86
+// review). Web template docs: their own text and the verse8 rules first.
+test("32 KiB: with every plugin on, the template rules and the verse8 rules stay within the first 32 KiB; only the rare-case notes follow the section", () => {
   const parts = bundledPartsFor(allPluginDeps());
   const head = (doc, upTo) => Buffer.byteLength(doc.slice(0, upTo));
 
@@ -255,16 +259,16 @@ test("32 KiB: with every plugin on, nothing but the end of the section falls pas
   assert.ok(Buffer.byteLength(fresh) > LIMIT, "the scenario: the whole doc is past 32 KiB");
   for (const [label, doc] of [["fresh template", fresh], ["migrated pre-#74 doc", migrated]]) {
     const sectionAt = doc.indexOf(AGENTS_BLOCK_START);
-    assert.ok(doc.slice(sectionAt).startsWith(AGENTS_BLOCK_START) && doc.endsWith(`${AGENTS_BLOCK_END}\n`), `${label}: section is last`);
-    for (const h of [
-      TEMPLATE_ANCHOR_HEADING,
-      "## Preview server upload and verse mismatch",
-      "## VX Shop items (only when the game sells something for VX)",
-    ]) {
-      const at = doc.indexOf(h);
-      assert.ok(at >= 0 && at < sectionAt, `${label}: ${h} before the section`);
+    const sectionEnd = doc.indexOf(AGENTS_BLOCK_END);
+    const anchor = doc.indexOf(TEMPLATE_ANCHOR_HEADING);
+    assert.ok(anchor >= 0 && anchor < sectionAt, `${label}: the last rule section comes before the section`);
+    // Nothing between that rule section and the section.
+    assert.equal(doc.slice(anchor, sectionAt).search(/\n## /), -1, `${label}: no other section before the catalog`);
+    for (const h of [PREVIEW_HEADING, VX_HEADING]) {
+      assert.ok(doc.indexOf(h) > sectionEnd, `${label}: ${h} after the section`);
     }
-    assert.ok(head(doc, sectionAt) <= LIMIT, `${label}: template text ends at ${head(doc, sectionAt)} B`);
+    assert.ok(doc.indexOf(VX_HEADING) > doc.indexOf(PREVIEW_HEADING), `${label}: VX Shop is last`);
+    assert.ok(head(doc, sectionAt) <= LIMIT, `${label}: template rules end at ${head(doc, sectionAt)} B`);
   }
 
   // The web 3D templates: their own text and the verse8 rules.
@@ -273,6 +277,35 @@ test("32 KiB: with every plugin on, nothing but the end of the section falls pas
     const rulesEnd = doc.indexOf("## Available Verse8 skills");
     assert.ok(doc.indexOf("## Verse8 rules") < rulesEnd && doc.indexOf(AGENTS_BLOCK_START) >= templateDoc(t).length);
     assert.ok(head(doc, rulesEnd) <= LIMIT, `${t}: rules end at ${head(doc, rulesEnd)} B`);
+  }
+});
+
+/** The P0 rule lines of a vendored plugin's instructions. */
+function p0Lines(plugin) {
+  const file = path.join(vendorPluginsRoot(), plugin, "instructions", "AGENTS.md");
+  return fs.readFileSync(file, "utf8").split("\n").filter((l) => l.includes("P0 (MANDATORY)"));
+}
+
+// PR #86 review: on the largest stacks — agent8-templates 2fcae55's
+// basic-3d-*-multiplay and incanto-* package.json — the doc passes 32 KiB.
+// Template text before the catalog pushes the plugins' P0 rules out; these
+// must stay within what Codex reads (as on main before #74).
+test("32 KiB: on the multiplay and incanto template stacks, the plugins' leading P0 rules stay within the first 32 KiB", () => {
+  const dir = path.join(fixtures, "template-deps");
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
+  assert.equal(files.length, 9);
+  for (const f of files) {
+    const deps = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")).dependencies;
+    const doc = renderTemplateDoc(AGENTS_MD_TEMPLATE, bundledPartsFor(deps));
+    assert.ok(Buffer.byteLength(doc) > LIMIT, `${f}: the scenario is past 32 KiB`);
+    const read = Buffer.from(doc).subarray(0, LIMIT).toString("utf8");
+    // gameserver's rules ("Read `gameserver-sdk` before…", "Do NOT write
+    // server code from assumptions…") come first in every one of them.
+    for (const line of p0Lines("gameserver")) assert.ok(read.includes(line), `${f}: ${line.slice(0, 60)}`);
+    if (f.includes("multiplay")) {
+      const kept = p0Lines("localization").filter((l) => read.includes(l)).length;
+      assert.ok(kept >= 3, `${f}: localization P0 rules within 32 KiB: ${kept}`);
+    }
   }
 });
 
@@ -426,7 +459,7 @@ test("re-attach after CLAUDE.md was deleted: it is recreated as a copy of the cu
 
 // ---------------------------------------------------------------- docs written before #74
 
-test("a doc written before #74 is migrated: its unmarked catalog is removed, the section goes to the end, every other byte is kept", () => {
+test("a doc written before #74 is migrated: its unmarked catalog is removed, the section goes where a fresh template has it, every other byte is kept", () => {
   const heading = PRE_74_DOC.indexOf("## Available Verse8 skills\n");
   const anchor = PRE_74_DOC.indexOf(`${TEMPLATE_ANCHOR_HEADING}\n`);
   assert.ok(heading > 0 && anchor > heading);
@@ -442,7 +475,14 @@ test("a doc written before #74 is migrated: its unmarked catalog is removed, the
       assert.equal(lf.length === doc.length, eol === "\n", "line ends kept");
       assert.equal(count(doc, "## Available Verse8 skills"), 1);
       // The template's last sections now come before the section, as in a fresh template.
-      assert.equal(lf, `${PRE_74_DOC.slice(0, heading)}${PRE_74_DOC.slice(anchor)}\n${blockFor({}, false)}`);
+      // After the "not sure this project is attached" section, before the
+      // preview and VX Shop notes — the order of a fresh template.
+      const preview = PRE_74_DOC.indexOf(PREVIEW_HEADING);
+      assert.ok(preview > anchor);
+      assert.equal(
+        lf,
+        `${PRE_74_DOC.slice(0, heading)}${PRE_74_DOC.slice(anchor, preview)}${blockFor({}, false)}\n${PRE_74_DOC.slice(preview)}`,
+      );
       const r2 = applyAttachmentArtifacts(root, OPTS);
       assert.equal(r2.agentsDocFiles["AGENTS.md"], "unchanged");
     });
@@ -461,11 +501,13 @@ test("a doc written before #74 with the user's notes after the old catalog: the 
     const doc = read(root, "AGENTS.md");
     assert.equal(count(doc, "## Available Verse8 skills"), 1, "the old table is gone");
     // The text after the old table (older plugin rules, then the note) now
-    // starts where the old catalog began; the section is last.
+    // starts where the old catalog began; the section follows the
+    // "not sure this project is attached" section.
     const kept = PRE_74_DOC.slice(PRE_74_DOC.indexOf("\n\n", PRE_74_DOC.lastIndexOf("| `", anchor)) + 2, anchor);
-    assert.ok(doc.startsWith(`${PRE_74_DOC.slice(0, heading)}${kept}${note}${PRE_74_DOC.slice(anchor)}`));
+    const preview = PRE_74_DOC.indexOf(PREVIEW_HEADING);
+    assert.ok(doc.startsWith(`${PRE_74_DOC.slice(0, heading)}${kept}${note}${PRE_74_DOC.slice(anchor, preview)}${AGENTS_BLOCK_START}`));
     assert.ok(doc.indexOf(note) < doc.indexOf(AGENTS_BLOCK_START), "before the section");
-    assert.ok(doc.endsWith(`${AGENTS_BLOCK_END}\n`));
+    assert.ok(doc.endsWith(PRE_74_DOC.slice(preview)), "the preview and VX notes after it");
     assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "unchanged");
   });
 });
@@ -512,8 +554,8 @@ test("legacy migration guards: without the anchor heading after the catalog, or 
   const r3 = upsertManagedBlock(atTop, parts);
   assert.equal(r3.action, "migrated");
   const anchorAt = atTop.indexOf(anchorLine);
-  assert.ok(r3.content.startsWith(atTop.slice(anchorAt)));
-  assert.ok(r3.content.endsWith(renderManagedBlock({ ...parts, withRules: false })));
+  const anchorSection = atTop.slice(anchorAt, atTop.indexOf(PREVIEW_HEADING));
+  assert.ok(r3.content.startsWith(`${anchorSection}${renderManagedBlock({ ...parts, withRules: false })}\n${PREVIEW_HEADING}`));
   assert.equal(count(r3.content, "## Available Verse8 skills"), 1);
 });
 

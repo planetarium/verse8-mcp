@@ -245,8 +245,9 @@ function findLegacyCatalog(
  * than guessed at.
  *
  * A doc written before #74 (the full template with an unmarked catalog) has
- * that catalog — heading, intro and table — removed, and the section
- * appended at the end of the doc, where a fresh template has it. The text
+ * that catalog — heading, intro and table — removed, and the section put
+ * where a fresh template has it: after the "not sure this project is
+ * attached" section, before the next heading (or at the end). The text
  * after the table up to the template's next heading goes too only when it
  * is today's plugin instructions; otherwise it stays where it was
  * (`migrated-kept-text`). A catalog without that shape is left alone.
@@ -288,16 +289,21 @@ export function upsertManagedBlock(
     const rest = existing.slice(legacy.tableEnd, legacy.end);
     const restNorm = rest.replace(/\r\n/g, "\n").trim();
     const matches = restNorm === "" || restNorm === parts.instructions.trim();
-    // The old catalog came before the template's last sections; the section
-    // goes to the end instead, as in a fresh template, so a host that reads
-    // only the first 32 KiB cuts the plugin rules, not those sections.
+    // The section goes where a fresh template has it: right after the
+    // "not sure this project is attached" section, ahead of the template's
+    // rare-case notes (preview upload, VX Shop) — or at the end of a doc
+    // from a template version that had none.
     const kept = matches ? "" : rest.replace(/^(\r?\n)+/, "");
     const remaining = `${before}${kept}${after}`;
     const block = render(remaining);
-    return {
-      content: `${remaining}${separatorBefore(remaining, eol)}${block}`,
-      action: matches ? "migrated" : "migrated-kept-text",
-    };
+    const anchorAt = remaining.indexOf(`${TEMPLATE_ANCHOR_HEADING}${eol}`);
+    const nextHeading = scanLines(remaining).lines.find(
+      (l) => l.start > anchorAt && !l.inFence && l.text.startsWith("## "),
+    );
+    const content = nextHeading
+      ? `${remaining.slice(0, nextHeading.start)}${block}${eol}${remaining.slice(nextHeading.start)}`
+      : `${remaining}${separatorBefore(remaining, eol)}${block}`;
+    return { content, action: matches ? "migrated" : "migrated-kept-text" };
   }
 
   // A skills list outside any section — a section whose marker lines were

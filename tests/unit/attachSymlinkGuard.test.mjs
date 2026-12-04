@@ -338,6 +338,64 @@ test("attach: AGENTS.md linked to a non-doc file inside the project (token, pack
 });
 
 // INV-14: Attach writes never leave the project folder
+// PR #86 review: the name check, the read and the write must resolve the
+// link the way the kernel does. Folding `sub/../CLAUDE.md` as text gives
+// the project's CLAUDE.md (allowed), while the kernel follows `sub` first
+// and lands on deep/CLAUDE.md → .verse8/token.
+test("attach: AGENTS.md → sub/../CLAUDE.md with sub → deep/a lands on the token, so it is refused and nothing changes", (t) => {
+  const { base, project } = setup();
+  try {
+    const token = "glpat-not-a-real-token\n";
+    fs.mkdirSync(path.join(project, ".verse8"), { recursive: true });
+    fs.writeFileSync(path.join(project, ".verse8", "token"), token);
+    fs.writeFileSync(path.join(project, "CLAUDE.md"), "# Mine\n");
+    // A first attach makes CLAUDE.md current (and copies it to AGENTS.md,
+    // which is then replaced by the link), so a correct second attach
+    // writes nothing at all.
+    attach(project);
+    fs.rmSync(path.join(project, "AGENTS.md"));
+    const claudeBefore = fs.readFileSync(path.join(project, "CLAUDE.md"));
+    fs.mkdirSync(path.join(project, "deep", "a"), { recursive: true });
+    if (
+      !tryLinkFile("deep/a", path.join(project, "sub"), "dir") ||
+      !tryLinkFile("../.verse8/token", path.join(project, "deep", "CLAUDE.md")) ||
+      !tryLinkFile("sub/../CLAUDE.md", path.join(project, "AGENTS.md"))
+    ) {
+      t.skip("file symlinks need privilege on this Windows host");
+      return;
+    }
+    const r = attach(project);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "refused-link", "CLAUDE.md": "unchanged" });
+    assert.equal(fs.readFileSync(path.join(project, ".verse8", "token"), "utf8"), token);
+    assert.ok(fs.readFileSync(path.join(project, "CLAUDE.md")).equals(claudeBefore), "CLAUDE.md bytes unchanged");
+    assert.ok(!fs.readFileSync(path.join(project, "CLAUDE.md"), "utf8").includes("glpat-"));
+  } finally {
+    cleanup(base);
+  }
+});
+
+// INV-14: Attach writes never leave the project folder
+test("attach: a dangling CLAUDE.md → sub/../AGENTS.md with sub → deep/a is judged where the kernel lands, not as the root AGENTS.md", (t) => {
+  const { base, project } = setup();
+  try {
+    fs.mkdirSync(path.join(project, "deep", "a"), { recursive: true });
+    if (
+      !tryLinkFile("deep/a", path.join(project, "sub"), "dir") ||
+      !tryLinkFile("sub/../AGENTS.md", path.join(project, "CLAUDE.md"))
+    ) {
+      t.skip("file symlinks need privilege on this Windows host");
+      return;
+    }
+    const r = attach(project);
+    // The kernel reads it as deep/AGENTS.md, which does not exist.
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "created", "CLAUDE.md": "dangling-link" });
+    assert.equal(fs.existsSync(path.join(project, "deep", "AGENTS.md")), false);
+  } finally {
+    cleanup(base);
+  }
+});
+
+// INV-14: Attach writes never leave the project folder
 test("attach: .env linked outside that already holds both keys is left alone (already-present)", (t) => {
   const { base, project, outside } = setup();
   try {

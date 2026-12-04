@@ -246,22 +246,18 @@ test("buildPreflightSteps: the preview deploy step carries the target verse and 
   assert.deepEqual(bare[bare.length - 1].args.slice(2), ["--preview"]);
 });
 
-test("AGENTS.md template: the preview notes sit after the existing rules and before the skills catalog; the preflight rule's deploy sentence is unchanged", () => {
-  // The existing rules end where the catalog used to be, before the
-  // "not sure this project is attached" section (#74 moved the catalog to
-  // the end of the template so the sections after it are never cut).
-  const rulesEnd = AGENTS_MD_TEMPLATE.indexOf("## If you are not sure this project is attached");
+test("AGENTS.md template: the preview notes sit after the skills catalog; the preflight rule's deploy sentence before it is unchanged", () => {
   const catalog = AGENTS_MD_TEMPLATE.indexOf("{{SKILLS_CATALOG}}");
-  assert.ok(rulesEnd > 0 && catalog > rulesEnd);
-  const before = AGENTS_MD_TEMPLATE.slice(0, rulesEnd);
+  assert.ok(catalog > 0);
+  const before = AGENTS_MD_TEMPLATE.slice(0, catalog);
   assert.equal(before.includes("verseMismatch"), false);
   assert.equal(before.includes("serverOnly"), false);
   assert.ok(before.includes("`npx -y @agent8/deploy --preview` so the local client has a freshly\n"));
-  // Under their own heading after the rules: when server.js is uploaded,
+  // Under their own heading after the catalog: when server.js is uploaded,
   // and every place verseMismatch appears.
   const heading = "## Preview server upload and verse mismatch";
   const at = AGENTS_MD_TEMPLATE.indexOf(heading);
-  assert.ok(at > rulesEnd && at < catalog, "after the rules, before the catalog");
+  assert.ok(at > catalog, "after the catalog");
   const note = AGENTS_MD_TEMPLATE.slice(at).split("\n## ")[0].replace(/\s+/g, " ");
   assert.match(note, /re-uploads `server\.js` only when the server code or the verse changed/);
   assert.match(note, /`serverOnly: true` always uploads/);

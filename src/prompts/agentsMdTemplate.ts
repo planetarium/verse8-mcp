@@ -8,14 +8,15 @@ import { NEW_PROJECT_CONFIRM_STEPS } from "./newProjectSteps.js";
 // Hosts that read only the first N bytes of AGENTS.md (Codex
 // `project_doc_max_bytes`, 32 KiB by default) cut the end of the file. The
 // template text is about 20 KiB; the skills catalog and plugin rules that
-// replace `{{SKILLS_CATALOG}}` grow with the project's stack (well past
-// 12 KiB on 3D stacks), so the placeholder is the LAST thing in the
-// template (#74): a cut falls on the end of the plugin rules, never on a
-// template section. The sections just before the placeholder are the ones
-// that matter least often — the VX Shop flow (#66 review; also in the
-// verse8_vxshop tool description) and the preview `verseMismatch` note. A
-// new rare-case note goes with them, just before `{{SKILLS_CATALOG}}`, not
-// into the rules earlier in the template; nothing goes after the
+// replace `{{SKILLS_CATALOG}}` grow with the project's stack (past 12 KiB
+// on 3D stacks), and on the largest stacks the doc passes 32 KiB. Every
+// byte of template text before the placeholder pushes the plugin rules —
+// their P0 rules included — further toward that cut, so only the rules go
+// before it. The sections that matter least often go AFTER the
+// placeholder and are the first to be cut: the preview `verseMismatch`
+// note, then the VX Shop flow, which stays the last section (#66 / #77
+// review; the same flow is in the verse8_vxshop tool description). A new
+// rare-case note goes there too, never into the rules before the
 // placeholder.
 
 export const AGENTS_MD_TEMPLATE = `# Verse8 Project — Agent Instructions
@@ -359,6 +360,8 @@ A 2D game stays on the 2D stack (Phaser).
 Call \`verse8_status\`. If \`project.attached\` is false, call
 \`verse8_attach\` — it is idempotent.
 
+{{SKILLS_CATALOG}}
+
 ## Preview server upload and verse mismatch
 
 The preflight's preview deploy re-uploads \`server.js\` only when the server
@@ -396,8 +399,6 @@ applies). Its tool description has the full flow:
    the user in a confirmation you cannot answer. If the game is published
    and the granting code is not live there yet, tell the user a deploy is
    needed and deploy only when they ask.
-
-{{SKILLS_CATALOG}}
 `;
 
 /**

@@ -263,7 +263,7 @@ export type AgentsDocName = "AGENTS.md" | "CLAUDE.md";
  *   was missing / it existed);
  * - `section-added` / `section-updated` — only the marked section changed;
  * - `section-migrated` — a doc written before #74: its unmarked catalog was
- *   removed and the section added at the end (text after the old table that
+ *   removed and the section added where a fresh template has it (text after the old table that
  *   is not today's plugin instructions is kept, with a warning);
  * - `copied` — the file was missing and is now a copy of the other;
  * - `unchanged` — already current;
@@ -701,17 +701,24 @@ function readAgentsDoc(writer: ProjectWriter, p: string, otherPath: string): Age
     stat = fs.statSync(p);
   } catch (e) {
     if (!isNotFound(e)) return { kind: "unreadable" };
-    if (lst.isSymbolicLink() && path.resolve(path.dirname(p), fs.readlinkSync(p)) === otherPath) {
-      return { kind: "alias" };
+    // Where the kernel would land, walked hop by hop as the writer's check
+    // does — never by folding the link text, which reads `sub/../x` as `x`
+    // even when `sub` is itself a link.
+    if (lst.isSymbolicLink()) {
+      const readings = resolveCandidates(p);
+      const other = resolveLoose(otherPath);
+      if (readings.every((r) => r === other)) return { kind: "alias" };
     }
     return { kind: "dangling" };
   }
   try {
     if (!stat.isFile()) return { kind: "unreadable" };
-    // The file the path ends at, spelled under the project folder the writer
-    // checks against (assertInside above proved it is inside).
+    // The file the path ends at, as the kernel resolves it (the same answer
+    // the writer's inside check uses), spelled under the project folder the
+    // writer checks against. The name check, the read, the write and the
+    // undo all use this one path, so they cannot see different files.
     const real = lst.isSymbolicLink()
-      ? path.join(writer.root, path.relative(fs.realpathSync(writer.root), fs.realpathSync(p)))
+      ? path.join(writer.root, path.relative(fs.realpathSync.native(writer.root), fs.realpathSync.native(p)))
       : p;
     // A link is followed only to an agents doc. One to any other file in
     // the project (`.verse8/token`, `.env`, `package.json`, …) is neither
@@ -720,7 +727,7 @@ function readAgentsDoc(writer: ProjectWriter, p: string, otherPath: string): Age
     if (real !== p && !AGENTS_DOC_NAMES.includes(path.basename(real) as AgentsDocName)) {
       return { kind: "refused-link" };
     }
-    const bytes = fs.readFileSync(p);
+    const bytes = fs.readFileSync(real);
     const text = decodeUtf8(bytes);
     let writable = true;
     try {
@@ -903,7 +910,7 @@ function writeAgentsDoc(
   );
   for (const n of keptText) {
     problems.push(
-      `${n}: its skills list from an older verse8-mcp was removed and the section added at the end, but the text after that list did not match today's plugin instructions and was kept where it was — review it (it may repeat older plugin instructions).`,
+      `${n}: its skills list from an older verse8-mcp was removed and the section added in its new place, but the text after that list did not match today's plugin instructions and was kept where it was — review it (it may repeat older plugin instructions).`,
     );
   }
   const status: AgentsDocStatus = !wrote
