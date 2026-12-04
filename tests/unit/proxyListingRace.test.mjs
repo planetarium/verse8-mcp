@@ -1,8 +1,8 @@
 // Asset tool listings that overlap a cache reset (re-login) or evict: a
 // listing writes only to the state record it started on, and a call whose
-// tool lost its owner meanwhile runs on a session of its own. Runs against
-// dist/ with globalThis.fetch stubbed; held answers are released by hand, not
-// by timers (issue #82).
+// tool lost its owner meanwhile never evicts or fills the shared record.
+// Runs against dist/ with globalThis.fetch stubbed; held answers are released
+// by hand, not by timers (issue #82).
 
 import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
@@ -11,7 +11,6 @@ import {
   cachedProxiedTool,
   callProxiedTool,
   discoverAllProxiedTools,
-  discoveryRejectedToken,
   listProxiedTools,
   probeProxiedTools,
   resetProxyCaches,
@@ -24,6 +23,8 @@ const IMAGE_URL = `https://${IMAGE}/mcp`;
 const AUDIO_URL = `https://${AUDIO}/mcp`;
 /** What the server passes for a tool its listing matched on the image service. */
 const ON_IMAGE = { serviceUrl: IMAGE_URL };
+/** A test that waits on an abort fails after this instead of hanging the run. */
+const BOUNDED = { timeout: 5000 };
 
 /** A promise with its resolve function. */
 function gate() {
@@ -37,9 +38,9 @@ function gate() {
  * across services; `opener[n]` is the token that opened it); a request
  * without a session is session 0. Each request `req` = { host, method,
  * session, token, name }:
+ *  - a request whose signal has already fired fails like fetch does;
  *  - `seen(req)` runs as it arrives, then `hold(req)` is awaited (a request
- *    whose signal aborts meanwhile fails like fetch does, and is marked
- *    `req.aborted`);
+ *    whose signal fires meanwhile fails like fetch does, marked `req.aborted`);
  *  - `answer(req)` may return "401", "503", "throw" or "expired" (a tools/call
  *    answered "session expired");
  *  - a listing lists `tools(req)` (default `s<n>_generate`);
@@ -49,6 +50,7 @@ function services({ seen = () => {}, hold = () => null, answer = () => null, too
   let inits = 0;
   const calls = [];
   const opener = {};
+  const abortError = () => new DOMException("The operation was aborted.", "AbortError");
   const route = async (url, init = {}) => {
     const msg = JSON.parse(init.body);
     const headers = new Headers(init.headers);
@@ -57,13 +59,17 @@ function services({ seen = () => {}, hold = () => null, answer = () => null, too
     if (msg.method === "initialize") opener[session] = token;
     const req = { host: new URL(String(url)).host, method: msg.method, session, token, name: msg.params?.name };
     calls.push(req);
+    if (init.signal?.aborted) {
+      req.aborted = true;
+      throw abortError();
+    }
     seen(req);
     const held = hold(req);
     if (held) {
       const aborted = new Promise((_, reject) =>
         init.signal?.addEventListener("abort", () => {
           req.aborted = true;
-          reject(new DOMException("The operation was aborted.", "AbortError"));
+          reject(abortError());
         }),
       );
       await Promise.race([held, aborted]);
@@ -112,6 +118,7 @@ afterEach(() => {
 const ranOn = (r) => (r.ok ? r.result.content[0].text : r.error);
 const listOn = (n) => (req) => req.method === "tools/list" && req.session === n;
 const isCall = (req) => req.method === "tools/call";
+const steps = (reqs) => reqs.map((c) => `${c.host} ${c.method}`);
 
 // ── Listings across a reset ─────────────────────────────────────────────
 
@@ -167,7 +174,7 @@ test("within one state record the first good listing is still kept", async () =>
   assert.equal(cachedProxiedTool("s2_generate"), undefined);
 });
 
-test("a 401 from before a reset records no refusal on the new state, but its caller is still told", async () => {
+test("a 401 from before a reset is told to its own caller and never to a later one", async () => {
   const holdOld = gate();
   const oldInit = gate();
   const svc = services({
@@ -182,9 +189,9 @@ test("a 401 from before a reset records no refusal on the new state, but its cal
   resetProxyCaches();
   holdOld.open();
   const r = await before;
-  assert.deepEqual(r.tools, []);
-  assert.equal(r.refused, true, "the caller whose listing was refused learns it");
-  assert.equal(discoveryRejectedToken(TOKEN), false, "the refusal belongs to the dropped state");
+  assert.deepEqual([r.tools.length, r.refused], [0, true], "the caller whose listing was refused learns it");
+  const later = await listProxiedTools(TOKEN);
+  assert.deepEqual([later.tools.map((t) => t.name), later.refused], [["s2_generate"], false]);
 });
 
 test("a listing that failed (not refused) says so, so the caller can tell it from a missing tool", async () => {
@@ -192,6 +199,23 @@ test("a listing that failed (not refused) says so, so the caller can tell it fro
   globalThis.fetch = svc.route;
   const r = await listProxiedTools(TOKEN);
   assert.deepEqual([r.tools.length, r.refused, r.failed], [0, false, true]);
+});
+
+test("a token refused while another token's listing fills the same record: the tools are there, no refusal is reported", async () => {
+  const holdRefused = gate();
+  const refusedInit = gate();
+  const svc = services({
+    seen: when((req) => req.method === "initialize" && req.token === "tok-refused", refusedInit),
+    hold: (req) => (req.method === "initialize" && req.token === "tok-refused" ? holdRefused.promise : null),
+    answer: (req) => (req.token === "tok-refused" ? "401" : null),
+  });
+  globalThis.fetch = svc.route;
+  const refused = listProxiedTools("tok-refused");
+  await refusedInit.promise;
+  await listProxiedTools(TOKEN); // fills the record
+  holdRefused.open();
+  const r = await refused;
+  assert.deepEqual([r.tools.length > 0, r.refused, r.failed], [true, false, false]);
 });
 
 test("probe.commit() of a probe started before a reset writes neither the new state nor the tool owners", async () => {
@@ -216,14 +240,14 @@ test("probe.commit() of a probe started before a reset writes neither the new st
   assert.equal(ranOn(await callProxiedTool("s1_generate", {}, TOKEN, ON_IMAGE)), "unknown_tool");
 });
 
-// ── A call whose tool lost its owner while it waited ────────────────────
+// ── A call whose tool lost its owner ────────────────────────────────────
 
-test("a reset while a call waits (e.g. for a jam top-up): the call runs on a listing of its own", async () => {
+test("a reset between the listing and the call: the call runs on a listing of its own", async () => {
   const svc = services({ tools: () => ["sfx_generate"] });
   globalThis.fetch = svc.route;
 
   await discoverAllProxiedTools(TOKEN);
-  resetProxyCaches(); // between the listing and the call
+  resetProxyCaches();
   assert.equal(ranOn(await callProxiedTool("sfx_generate", {}, TOKEN, ON_IMAGE)), "sfx_generate on s2");
   assert.equal(cachedProxiedTool("sfx_generate"), undefined, "that listing answered the call only");
 
@@ -232,6 +256,17 @@ test("a reset while a call waits (e.g. for a jam top-up): the call runs on a lis
   const sent = svc.calls.length;
   assert.equal(ranOn(await callProxiedTool("nope_generate", {}, TOKEN, ON_IMAGE)), "unknown_tool");
   assert.equal(svc.calls.length, sent, "no listing for a name the cached service does not list");
+});
+
+test("a lookup listing that answers without the name ends unknown_tool and sends no tools/call", async () => {
+  const svc = services({ tools: (req) => (req.session > 1 ? ["other_generate"] : ["sfx_generate"]) });
+  globalThis.fetch = svc.route;
+  await discoverAllProxiedTools(TOKEN);
+  resetProxyCaches();
+  const r = await callProxiedTool("sfx_generate", {}, TOKEN, ON_IMAGE);
+  assert.equal(r.error, "unknown_tool");
+  assert.match(r.hint, /not listed by the service it was matched to/);
+  assert.equal(svc.calls.filter(isCall).length, 0);
 });
 
 test("a reset with the call's token unchanged: the old token's session never reaches the new state", async () => {
@@ -250,45 +285,83 @@ test("a reset with the call's token unchanged: the old token's session never rea
   assert.equal(svc.opener[3], "tok-new");
 });
 
-test("a re-login or logout while a call waits: the call picked for the previous account is not sent", async () => {
+for (const [change, now, error, hint] of [
+  ["a re-login (new token)", "tok-new", "token_changed", /changed while it was waiting.*Call the tool again/],
+  ["a logout (no token)", null, "not_logged_in", /No Verse8 login any more.*verse8_login_start/],
+]) {
+  test(`${change} while a call waits: the call picked for the previous token is not sent`, async () => {
+    const svc = services({ tools: () => ["sfx_generate"] });
+    globalThis.fetch = svc.route;
+
+    await discoverAllProxiedTools("tok-old");
+    resetProxyCaches();
+    const sent = svc.calls.length;
+    const r = await callProxiedTool("sfx_generate", {}, "tok-old", { ...ON_IMAGE, currentToken: () => now });
+    assert.equal(r.error, error);
+    assert.match(r.hint, hint);
+    assert.equal(svc.calls.length, sent, "nothing is listed or called with the old token");
+  });
+}
+
+test("a re-login while a call waits, then a listing with the new token refills the owner: the old token's call is still not sent", async () => {
   const svc = services({ tools: () => ["sfx_generate"] });
   globalThis.fetch = svc.route;
 
   await discoverAllProxiedTools("tok-old");
   resetProxyCaches();
-  const sent = svc.calls.length;
-  for (const now of ["tok-new", null]) {
-    const r = await callProxiedTool("sfx_generate", {}, "tok-old", { ...ON_IMAGE, currentToken: () => now });
-    assert.equal(r.error, "account_changed");
-    assert.match(r.hint, /Call the tool again/);
-  }
-  assert.equal(svc.calls.length, sent, "nothing is listed or called with the old token");
+  await discoverAllProxiedTools("tok-new"); // e.g. the host's tools/list after the login
+  const r = await callProxiedTool("sfx_generate", {}, "tok-old", { ...ON_IMAGE, currentToken: () => "tok-new" });
+  assert.equal(r.error, "token_changed");
+  assert.equal(svc.calls.filter(isCall).length, 0);
 });
 
-test("the lookup sees only the service the caller's listing matched", async () => {
+test("a token change between a 'session expired' answer and the retry: nothing is listed or resent with the old token", async () => {
+  let current = TOKEN;
+  const svc = services({
+    tools: () => ["sfx_generate"],
+    seen: (req) => {
+      if (isCall(req)) current = "tok-new"; // the login changes while the first call is out
+    },
+    answer: (req) => (isCall(req) ? "expired" : null),
+  });
+  globalThis.fetch = svc.route;
+  await discoverAllProxiedTools(TOKEN);
+  const sent = svc.calls.length;
+  const r = await callProxiedTool("sfx_generate", {}, TOKEN, { ...ON_IMAGE, currentToken: () => current });
+  assert.equal(r.error, "token_changed");
+  assert.deepEqual(steps(svc.sentSince(sent)), [`${IMAGE} tools/call`]);
+  assert.ok(cachedProxiedTool("sfx_generate"), "the shared record is not evicted for a retry that will not happen");
+});
+
+test("the lookup sees only the service the caller's listing matched, and opens a new session there", async () => {
   process.env.VERSE8_MCP_PROXIES = "image,audio";
   const svc = services({ tools: (req) => (req.host === AUDIO ? ["music_generate"] : ["sfx_generate"]) });
   globalThis.fetch = svc.route;
 
-  await discoverAllProxiedTools(TOKEN);
+  await discoverAllProxiedTools(TOKEN); // sessions 1 and 2
   resetProxyCaches();
   const sent = svc.calls.length;
-  assert.match(ranOn(await callProxiedTool("music_generate", {}, TOKEN, { serviceUrl: AUDIO_URL })), /^music_generate on s\d+$/);
-  assert.deepEqual(new Set(svc.sentSince(sent).map((c) => c.host)), new Set([AUDIO]), "the image service is not listed");
+  assert.equal(ranOn(await callProxiedTool("music_generate", {}, TOKEN, { serviceUrl: AUDIO_URL })), "music_generate on s3");
+  assert.deepEqual(steps(svc.sentSince(sent)), [
+    `${AUDIO} initialize`,
+    `${AUDIO} notifications/initialized`,
+    `${AUDIO} tools/list`,
+    `${AUDIO} tools/call`,
+  ]);
   // Without the matched service (an older caller), an ownerless name is unknown and nothing is sent.
   const sent2 = svc.calls.length;
   assert.equal(ranOn(await callProxiedTool("music_generate", {}, TOKEN)), "unknown_tool");
   assert.equal(svc.calls.length, sent2);
 });
 
-test("two services listing one name: after the owner is evicted, the service the new listing matched runs it on its own session", async () => {
+test("two services listing one name: after the owner is evicted, the matched service runs it and its shared record is never evicted by that call", async () => {
   process.env.VERSE8_MCP_PROXIES = "image,audio";
   let imageDown = false;
-  let audioThrows = false;
+  let audioAnswer = null;
   const svc = services({
     tools: () => ["shared_tool"],
     answer: (req) => {
-      if (req.host === AUDIO) return audioThrows && isCall(req) ? "throw" : null;
+      if (req.host === AUDIO) return isCall(req) && req.session <= 2 ? audioAnswer : null;
       if (isCall(req)) return "throw"; // image unreachable: evicts its record
       return imageDown ? "503" : null;
     },
@@ -305,14 +378,15 @@ test("two services listing one name: after the owner is evicted, the service the
   assert.equal(listing.failed, true);
   const sent = svc.calls.length;
   assert.equal(ranOn(await callProxiedTool("shared_tool", {}, TOKEN, { serviceUrl: match.serviceUrl })), `shared_tool on s${audioSession}`);
-  assert.deepEqual(svc.sentSince(sent).map((c) => `${c.host} ${c.method}`), [`${AUDIO} tools/call`], "found in the audio cache: only the call goes out");
+  assert.deepEqual(steps(svc.sentSince(sent)), [`${AUDIO} tools/call`], "found in the audio cache: only the call goes out");
 
-  // An unreachable answer on that session of its own leaves the shared audio record alone.
-  audioThrows = true;
-  assert.equal(ranOn(await callProxiedTool("shared_tool", {}, TOKEN, { serviceUrl: AUDIO_URL })), "upstream_unreachable");
-  const sent2 = svc.calls.length;
-  await listProxiedTools(TOKEN);
-  assert.equal(svc.sentSince(sent2, (c) => c.host === AUDIO).length, 0, "the audio record is still cached");
+  for (const answer of ["throw", "expired"]) {
+    audioAnswer = answer;
+    await callProxiedTool("shared_tool", {}, TOKEN, { serviceUrl: AUDIO_URL });
+    const before = svc.calls.length;
+    await listProxiedTools(TOKEN);
+    assert.equal(svc.sentSince(before, (c) => c.host === AUDIO).length, 0, `after '${answer}' the audio record is still cached`);
+  }
 });
 
 test("a call on a session of its own that gets 'session expired' renews it privately and retries once", async () => {
@@ -349,59 +423,68 @@ for (const path of ["a session of its own", "the shared record"]) {
   });
 }
 
-test("INV-10: two calls whose sessions expire together each retry on the session their own listing opened", async () => {
-  // Call A evicts and lists (session 2, held); call B then evicts that record
-  // and lists (session 3, held); A's listing ends first.
-  const bFirstCall = gate();
-  const aListing = gate();
-  const bListing = gate();
-  const holdA = gate();
-  const holdB = gate();
-  const svc = services({
-    tools: () => ["sfx_generate"],
-    seen: (req) => {
-      when(listOn(2), aListing)(req);
-      when(listOn(3), bListing)(req);
-    },
-    hold: (req) => {
-      if (isCall(req) && req.session === 1 && req.token === "tok-b") return bFirstCall.promise;
-      if (listOn(2)(req)) return holdA.promise;
-      if (listOn(3)(req)) return holdB.promise;
-      return null;
-    },
-    answer: (req) => (isCall(req) && req.session <= 1 ? "expired" : null),
+for (const ends of ["A's listing ends first", "B's listing ends first"]) {
+  test(`INV-10: two calls whose sessions expire together each retry on the session their own listing opened (${ends})`, async () => {
+    // Call A evicts and lists (session 2, held); call B then evicts that
+    // record and lists (session 3, held).
+    const bFirstCall = gate();
+    const aListing = gate();
+    const bListing = gate();
+    const holdA = gate();
+    const holdB = gate();
+    const svc = services({
+      tools: () => ["sfx_generate"],
+      seen: (req) => {
+        when(listOn(2), aListing)(req);
+        when(listOn(3), bListing)(req);
+      },
+      hold: (req) => {
+        if (isCall(req) && req.session === 1 && req.token === "tok-b") return bFirstCall.promise;
+        if (listOn(2)(req)) return holdA.promise;
+        if (listOn(3)(req)) return holdB.promise;
+        return null;
+      },
+      answer: (req) => (isCall(req) && req.session <= 1 ? "expired" : null),
+    });
+    globalThis.fetch = svc.route;
+
+    await discoverAllProxiedTools("tok-a"); // session 1
+    const a = callProxiedTool("sfx_generate", {}, "tok-a");
+    const b = callProxiedTool("sfx_generate", {}, "tok-b");
+    await aListing.promise; // A evicted and is listing on the record it made
+    bFirstCall.open();
+    await bListing.promise; // B evicted that record and is listing on a newer one
+    const order = ends === "A's listing ends first" ? [[holdA, a], [holdB, b]] : [[holdB, b], [holdA, a]];
+    const results = new Map();
+    for (const [hold, call] of order) {
+      hold.open();
+      results.set(call, ranOn(await call));
+    }
+    assert.equal(results.get(a), "sfx_generate on s2", "A retries on its own fresh session");
+    assert.equal(results.get(b), "sfx_generate on s3");
+    // The cache is B's (the listing started on the current record), not A's.
+    assert.equal(ranOn(await callProxiedTool("sfx_generate", {}, "tok-a")), "sfx_generate on s3");
   });
-  globalThis.fetch = svc.route;
+}
 
-  await discoverAllProxiedTools("tok-a"); // session 1
-  const a = callProxiedTool("sfx_generate", {}, "tok-a");
-  const b = callProxiedTool("sfx_generate", {}, "tok-b");
-  await aListing.promise; // A evicted and is listing on the record it made
-  bFirstCall.open();
-  await bListing.promise; // B evicted that record and is listing on a newer one
-  holdA.open();
-  assert.equal(ranOn(await a), "sfx_generate on s2", "A retries on its own fresh session");
-  holdB.open();
-  assert.equal(ranOn(await b), "sfx_generate on s3");
-  // The cache is B's (the listing started on the current record), not A's.
-  assert.equal(ranOn(await callProxiedTool("sfx_generate", {}, "tok-a")), "sfx_generate on s3");
-});
+// ── Lookup failures and cancellation ────────────────────────────────────
 
-// ── Unknown-tool hints and cancellation ─────────────────────────────────
-
-for (const [answer, hint] of [["401", /HTTP 401/], ["503", /could not be listed just now; calling again may work/]]) {
-  test(`a lookup whose listing is answered ${answer} says so in the unknown_tool hint`, async () => {
+for (const [answer, error, hint] of [
+  ["401", "upstream_http_401", /refused the token.*HTTP 401/],
+  ["503", "upstream_unreachable", /could not be listed just now; calling again may work/],
+]) {
+  test(`a lookup whose listing is answered ${answer} ends ${error}, not unknown_tool`, async () => {
     const svc = services({ tools: () => ["sfx_generate"], answer: (req) => (req.session > 1 && req.method === "initialize" ? answer : null) });
     globalThis.fetch = svc.route;
     await discoverAllProxiedTools(TOKEN);
     resetProxyCaches();
     const r = await callProxiedTool("sfx_generate", {}, TOKEN, ON_IMAGE);
-    assert.equal(r.error, "unknown_tool");
+    assert.equal(r.error, error);
     assert.match(r.hint, hint);
   });
 }
 
-test("a host cancellation during the lookup aborts its listing and sends no tools/call", async () => {
+test("a host cancellation during the lookup aborts its listing and sends no tools/call", BOUNDED, async () => {
   const listing = gate();
   const svc = services({
     tools: () => ["sfx_generate"],
@@ -421,12 +504,50 @@ test("a host cancellation during the lookup aborts its listing and sends no tool
   assert.equal(svc.calls.filter(isCall).length, 0);
 });
 
-test("a host cancellation after the lookup is checked right before the tools/call goes out", async () => {
+test("a host cancellation right after the lookup listing answered: no tools/call is sent", async () => {
+  const ac = new AbortController();
+  const svc = services({
+    tools: () => ["sfx_generate"],
+    seen: (req) => {
+      if (listOn(2)(req)) ac.abort(); // the listing still answers (it is not held)
+    },
+  });
+  globalThis.fetch = svc.route;
+  await discoverAllProxiedTools(TOKEN);
+  resetProxyCaches();
+  const r = await callProxiedTool("sfx_generate", {}, TOKEN, { ...ON_IMAGE, signal: ac.signal });
+  assert.equal(r.error, "call_cancelled");
+  assert.equal(svc.calls.filter(isCall).length, 0);
+});
+
+test("an already-cancelled call sends nothing, whether its tool has an owner or not", async () => {
   const svc = services({ tools: () => ["sfx_generate"] });
   globalThis.fetch = svc.route;
   await discoverAllProxiedTools(TOKEN);
   const ac = new AbortController();
   ac.abort();
-  assert.equal((await callProxiedTool("sfx_generate", {}, TOKEN, { ...ON_IMAGE, signal: ac.signal })).error, "call_cancelled");
-  assert.equal(svc.calls.filter(isCall).length, 0);
+  for (const reset of [false, true]) {
+    if (reset) resetProxyCaches();
+    const sent = svc.calls.length;
+    assert.equal((await callProxiedTool("sfx_generate", {}, TOKEN, { ...ON_IMAGE, signal: ac.signal })).error, "call_cancelled");
+    assert.equal(svc.calls.length, sent);
+  }
+});
+
+test("a host cancellation while a shared retry listing is pending ends the call as cancelled without waiting for it", BOUNDED, async () => {
+  const relisting = gate();
+  const svc = services({
+    tools: () => ["sfx_generate"],
+    seen: when(listOn(2), relisting),
+    hold: (req) => (listOn(2)(req) ? new Promise(() => {}) : null), // the shared listing never ends
+    answer: (req) => (isCall(req) && req.session === 1 ? "expired" : null),
+  });
+  globalThis.fetch = svc.route;
+  await discoverAllProxiedTools(TOKEN);
+  const ac = new AbortController();
+  const p = callProxiedTool("sfx_generate", {}, TOKEN, { signal: ac.signal });
+  await relisting.promise;
+  ac.abort();
+  assert.equal((await p).error, "call_cancelled");
+  assert.equal(svc.calls.filter(isCall).length, 1, "only the first call went out");
 });

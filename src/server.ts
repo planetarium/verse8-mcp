@@ -625,13 +625,16 @@ export function createServer(): Server {
       //    this call's token and result nor the shared tool cache and
       //    refusals. (Resolving that folder's token still registers the
       //    folder for verse8_logout, as any token lookup does.)
-      //  - matched, but an evict or reset (re-login, logout) dropped the
-      //    tool's owner before the call went out: if the call's token now
-      //    resolves differently the call is not sent (account_changed);
-      //    otherwise callProxiedTool looks at the matched service only (its
-      //    cache, else one listing with the call's token) and runs the call
-      //    on that session — neither the shared cache nor the tool owners
-      //    change.
+      //  - before every send, callProxiedTool resolves the call's token again
+      //    (currentToken below): a call whose token changed while it waited
+      //    (re-login, logout, a token file) is not sent — token_changed, or
+      //    not_logged_in — even if a listing with the new token has refilled
+      //    the tool's owner meanwhile;
+      //  - matched, but an evict or reset dropped the tool's owner before the
+      //    call went out: callProxiedTool looks at the matched service only
+      //    (its cache, else one listing with the call's token) and runs the
+      //    call there; that call never evicts or fills the shared cache or
+      //    the tool owners.
       // Where the call is logged follows one decision, `ownedBy`: the local
       // projectDir once the schema shows the value is ours, else the cwd.
       const ownedBy = (s: { projectDir: string | undefined }): void => {

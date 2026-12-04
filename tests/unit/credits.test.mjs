@@ -20,7 +20,7 @@ import {
 import { clearLog, peekAll } from "../../dist/util/v8CallLog.js";
 import { resolveTokenForCall } from "../../dist/context/token.js";
 import { createServer } from "../../dist/server.js";
-import { resetProxyCaches } from "../../dist/proxy/forward.js";
+import { discoverAllProxiedTools, resetProxyCaches } from "../../dist/proxy/forward.js";
 
 const TOKEN = "test-token-credits";
 
@@ -765,7 +765,7 @@ test("an invalid projectDir: with the listing cached nothing is sent; without it
   });
 });
 
-test("a proxied call resolves its token once: a token file changed during discovery does not switch accounts", async () => {
+test("a proxied call resolves its token once: a token file changed during discovery does not switch accounts — the call is not sent (#82)", async () => {
   const project = verseProject(null);
   const tokenFile = path.join(project, ".verse8", "token");
   fs.writeFileSync(tokenFile, "tok-project");
@@ -776,8 +776,10 @@ test("a proxied call resolves its token once: a token file changed during discov
   };
   await withFileTokens(route, async (calls) => {
     const r = await callTool("sfx_generate", { prompt: "boom", projectDir: project });
-    assert.equal(r.isError, false);
+    // The token is checked again before the tools/call goes out: it changed, so the call is dropped.
+    assert.equal(errorOf(r), "token_changed");
     assert.deepEqual([...new Set(calls.map(bearer))], ["Bearer tok-project"]);
+    assert.equal(calls.filter((c) => c.body && JSON.parse(c.body).method === "tools/call").length, 0);
   });
 });
 
@@ -1396,11 +1398,18 @@ test("after a reset, an older top-up finishing does not drop the newer top-up's 
 
 // ── Issue #82 ────────────────────────────────────────────────────────────
 
-test("a re-login with another account while the jam top-up waits: the paid call picked for the previous account is not sent", async () => {
+/**
+ * A jam project whose token file holds "tok-before" and a route whose credit
+ * top-up is held: `whileWaiting(dir)` runs while the generation call waits
+ * on it (after the call has listed and matched its tool), then it is released.
+ * `lookup(c)` may answer the asset service's requests sent after that point.
+ */
+async function duringTopup(whileWaiting, { lookup, extra } = {}) {
   const dir = verseProject("MSU");
   fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-before");
   const topupSeen = gate();
   const release = gate();
+  let released = false;
   const service = scriptedService({ answer: () => "ok" });
   const route = async (c) => {
     if (c.url.host === "v8-meme-api.verse8.io" && c.url.pathname.endsWith("/credit/topup")) {
@@ -1408,17 +1417,72 @@ test("a re-login with another account while the jam top-up waits: the paid call 
       await release.promise;
       return json(200, { toppedUp: false });
     }
+    if (released && lookup) {
+      const answered = await lookup(c);
+      if (answered) return answered;
+    }
     return service(c);
   };
-  await withFileTokens(route, async (calls) => {
-    const p = callTool("sfx_generate", { prompt: "a", projectDir: dir });
+  return withFileTokens(route, async (calls) => {
+    const p = callTool("sfx_generate", { prompt: "a", projectDir: dir }, extra);
     await topupSeen.promise;
-    // verse8_login with another account: a new token, and the proxy caches reset.
-    fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-after");
-    resetProxyCaches();
+    await whileWaiting(dir);
+    released = true;
     release.open();
     const r = await p;
-    assert.equal(errorOf(r), "account_changed");
-    assert.equal(calls.filter((c) => c.body && JSON.parse(c.body).method === "tools/call").length, 0);
+    const sentCalls = calls.filter((c) => c.body && JSON.parse(c.body).method === "tools/call");
+    return { r, sentCalls };
+  });
+}
+
+test("a re-login with another account while the jam top-up waits: the paid call picked for the previous token is not sent", async () => {
+  const { r, sentCalls } = await duringTopup((dir) => {
+    fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-after");
+    resetProxyCaches(); // what verse8_login does
+  });
+  assert.equal(errorOf(r), "token_changed");
+  assert.equal(sentCalls.length, 0);
+});
+
+test("a re-login while the top-up waits, then a listing with the new token refills the tool's owner: the old token's call is still not sent", async () => {
+  const { r, sentCalls } = await duringTopup(async (dir) => {
+    fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-after");
+    resetProxyCaches();
+    await discoverAllProxiedTools("tok-after"); // e.g. the host's tools/list after the login
+  });
+  assert.equal(errorOf(r), "token_changed");
+  assert.equal(sentCalls.length, 0);
+});
+
+test("a cache reset with the same token while the top-up waits: the call still runs, once, on a listing of its own", async () => {
+  const { r, sentCalls } = await duringTopup(() => resetProxyCaches());
+  assert.equal(errorOf(r), "ok");
+  assert.equal(r.content[0].text, "ran as tok-before");
+  assert.equal(sentCalls.length, 1);
+});
+
+test("a host cancellation during the lookup after a reset: call_cancelled, no tools/call sent", async () => {
+  const ac = new AbortController();
+  const { r, sentCalls } = await duringTopup(() => resetProxyCaches(), {
+    extra: { signal: ac.signal },
+    // The host cancels once the lookup's initialize is out; it fails as fetch does.
+    lookup: (c) => {
+      if (JSON.parse(c.body).method !== "initialize") return null;
+      const failed = new Promise((_, reject) =>
+        c.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))),
+      );
+      ac.abort();
+      return failed;
+    },
+  });
+  assert.equal(errorOf(r), "call_cancelled");
+  assert.equal(sentCalls.length, 0);
+});
+
+test("a listing that fails (503, not 401) ends unknown_tool with a hint that calling again may work", async () => {
+  await withApi(scriptedService({ answer: () => "503" }), async () => {
+    const r = await callTool("sfx_generate", {});
+    assert.equal(errorOf(r), "unknown_tool");
+    assert.match(JSON.parse(r.content[0].text).hint, /could not be listed just now; calling again may work/);
   });
 });
