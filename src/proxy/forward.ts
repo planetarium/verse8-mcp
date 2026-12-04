@@ -47,7 +47,7 @@ interface ServiceState {
   /** Tokens (sha256) whose latest listing here was refused with HTTP 401 while `cache` is empty. */
   refused: Set<string>;
   /** Listings in flight, per token: a call never takes over another token's listing. */
-  inFlight: Map<string, Promise<UpstreamTool[]>>;
+  inFlight: Map<string, Promise<ListingOutcome["kind"]>>;
 }
 const services: Map<string, ServiceState> = new Map();
 const stateOf = (url: string): ServiceState => {
@@ -72,12 +72,29 @@ function jsonRpcHeaders(
   return h;
 }
 
+/** The request's timeout and the caller's cancellation as one signal (no `AbortSignal.any` before Node 20.3). */
+function requestSignal(timeoutMs?: number, cancel?: AbortSignal): AbortSignal | undefined {
+  const timeout = timeoutMs && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+  if (!cancel) return timeout;
+  if (!timeout) return cancel;
+  const both = new AbortController();
+  for (const s of [timeout, cancel]) {
+    if (s.aborted) {
+      both.abort(s.reason);
+      break;
+    }
+    s.addEventListener("abort", () => both.abort(s.reason), { once: true });
+  }
+  return both.signal;
+}
+
 async function postRpc(
   url: string,
   body: unknown,
   token: string,
   sessionId?: string | null,
   timeoutMs?: number,
+  cancel?: AbortSignal,
 ): Promise<{
   status: number;
   json: any;
@@ -89,9 +106,8 @@ async function postRpc(
     headers: jsonRpcHeaders(token, sessionId),
     body: JSON.stringify(body),
   };
-  if (timeoutMs && timeoutMs > 0) {
-    init.signal = AbortSignal.timeout(timeoutMs);
-  }
+  const signal = requestSignal(timeoutMs, cancel);
+  if (signal) init.signal = signal;
   const res = await fetch(url, init);
   const raw = await res.text();
   let json: any = null;
@@ -180,9 +196,15 @@ function applyListing(
 
 /**
  * One listing attempt (initialize → initialized → tools/list); touches no
- * state. `timeoutMs` bounds each request (none by default, as before).
+ * state. `timeoutMs` bounds each request (none by default, as before);
+ * `cancel` (the host's cancellation of a call) ends it as a failure.
  */
-async function listService(service: ResolvedService, token: string, timeoutMs?: number): Promise<ListingOutcome> {
+async function listService(
+  service: ResolvedService,
+  token: string,
+  timeoutMs?: number,
+  cancel?: AbortSignal,
+): Promise<ListingOutcome> {
   try {
     const init = await postRpc(
         service.url,
@@ -199,6 +221,7 @@ async function listService(service: ResolvedService, token: string, timeoutMs?: 
         token,
         null,
         timeoutMs,
+        cancel,
       );
       if (init.status < 200 || init.status >= 300) {
         console.error(
@@ -213,6 +236,7 @@ async function listService(service: ResolvedService, token: string, timeoutMs?: 
         token,
         sessionId,
         timeoutMs,
+        cancel,
       );
       const list = await postRpc(
         service.url,
@@ -220,6 +244,7 @@ async function listService(service: ResolvedService, token: string, timeoutMs?: 
         token,
         sessionId,
         timeoutMs,
+        cancel,
       );
       if (list.status < 200 || list.status >= 300) {
         console.error(
@@ -247,31 +272,29 @@ async function listService(service: ResolvedService, token: string, timeoutMs?: 
 /**
  * List one service with `token` through `applyListing` and return the record
  * the listing started on (rule 5) — read its cache, not the map's current
- * record, which an evict or reset may have replaced meanwhile.
+ * record, which an evict or reset may have replaced meanwhile — with how
+ * this token's listing there ended (`null` when the cache answered).
  */
-async function discoverServiceRecord(service: ResolvedService, token: string): Promise<ServiceState> {
+async function discoverServiceRecord(
+  service: ResolvedService,
+  token: string,
+): Promise<{ state: ServiceState; outcome: ListingOutcome["kind"] | null }> {
   const state = stateOf(service.url);
-  if (state.cache) return state;
+  if (state.cache) return { state, outcome: null };
   const key = tokenKey(token);
   const inFlight = state.inFlight.get(key);
-  if (inFlight) {
-    await inFlight;
-    return state;
-  }
+  if (inFlight) return { state, outcome: await inFlight };
   const task = listService(service, token)
-    .then((outcome) => applyListing(state, service, token, outcome))
+    .then((outcome) => {
+      applyListing(state, service, token, outcome);
+      return outcome.kind;
+    })
     .finally(() => {
       // Only this attempt's own entry (an evict may have replaced the map's content).
       if (state.inFlight.get(key) === task) state.inFlight.delete(key);
     });
   state.inFlight.set(key, task);
-  await task;
-  return state;
-}
-
-/** This token's view of one service's tools, through `applyListing`. */
-async function discoverServiceTools(service: ResolvedService, token: string): Promise<UpstreamTool[]> {
-  return (await discoverServiceRecord(service, token)).cache?.tools ?? [];
+  return { state, outcome: await task };
 }
 
 /**
@@ -329,10 +352,11 @@ export async function probeProxiedTools(
       return { service, state, outcome: await listService(service, token) };
     }),
   );
+  // Rule 3 on the record each listing started on (rule 5), not the map's current one.
   const tools = annotate(
-    outcomes.map(({ service, outcome }) => ({
+    outcomes.map(({ service, state, outcome }) => ({
       service,
-      tools: cachedEntry(service.url)?.tools ?? (outcome?.kind === "tools" ? outcome.tools : []),
+      tools: state.cache?.tools ?? (outcome?.kind === "tools" ? outcome.tools : []),
     })),
   );
   return {
@@ -348,22 +372,36 @@ export async function probeProxiedTools(
  * Discover tools from ALL enabled services, deduplicating by tool name.
  * First-discovery-wins on name collisions (e.g. `asset_wait`). Returns an
  * array annotated with each tool's owning service so callers can route
- * back to the correct upstream.
+ * back to the correct upstream, and whether a service still without tools
+ * refused this token (HTTP 401) or could not be listed (any other failure)
+ * on the record this listing started on — a refusal recorded on a record an
+ * evict or reset dropped meanwhile still counts for this caller.
  */
-export async function discoverAllProxiedTools(
+export async function listProxiedTools(
   token: string | null,
   projectDir?: string,
-): Promise<ProxiedTool[]> {
-  if (!token) return [];
+): Promise<{ tools: ProxiedTool[]; refused: boolean; failed: boolean }> {
+  if (!token) return { tools: [], refused: false, failed: false };
   const { services } = resolveMcpServices(projectDir);
   const enabled = services.filter((s) => s.enabled);
 
-  const perServiceResults = await Promise.all(
-    enabled.map(async (s) => ({ service: s, tools: await discoverServiceTools(s, token) })),
+  const results = await Promise.all(
+    enabled.map(async (service) => ({ service, ...(await discoverServiceRecord(service, token)) })),
   );
-  // Rule 3 again after the wait: another call may have filled a service's
-  // cache while this one was still waiting for a slower service.
-  return annotate(perServiceResults.map(({ service, tools }) => ({ service, tools: cachedEntry(service.url)?.tools ?? tools })));
+  const unlisted = results.filter(({ state }) => !state.cache);
+  return {
+    // Rule 3 after the wait, on the record each listing started on (rule 5):
+    // another call may have filled it while this one waited for a slower
+    // service; a record dropped meanwhile still answers this caller.
+    tools: annotate(results.map(({ service, state }) => ({ service, tools: state.cache?.tools ?? [] }))),
+    refused: unlisted.some(({ outcome }) => outcome === "refused"),
+    failed: unlisted.some(({ outcome }) => outcome === "failed"),
+  };
+}
+
+/** `listProxiedTools` without the refusal and failure flags. */
+export async function discoverAllProxiedTools(token: string | null, projectDir?: string): Promise<ProxiedTool[]> {
+  return (await listProxiedTools(token, projectDir)).tools;
 }
 
 /**
@@ -427,52 +465,73 @@ async function postToolsCall(
   );
 }
 
+/** What the caller knows about a proxied call beyond its name, arguments and token. */
+export interface ProxiedCallOptions {
+  /** The service the caller's own listing matched the name to (`ProxiedTool.serviceUrl`). */
+  serviceUrl?: string;
+  /** The host's cancellation of this call: nothing more is sent once it fires. */
+  signal?: AbortSignal;
+  /** Resolves the call's token again now (login, logout or a token file may have changed it). */
+  currentToken?: () => string | null | undefined;
+}
+
 /**
  * Find `name` for a call whose tool has no owner — an evict or reset while
  * the caller waited (e.g. for a jam top-up) can drop the owner its own
- * listing saw. Enabled services are tried in order and the first that lists
- * the name wins: a cached service answers from its cache and sends nothing;
- * one without a cache is listed with `token` under its own timeout, and that
- * listing answers this call only. It writes no shared state, because `token`
- * was picked before the reset and may belong to the previous account.
+ * listing saw. Only the service that listing matched is looked at: its
+ * cache answers if it has one (nothing is sent), otherwise it is listed once
+ * with `token` under the service's timeout and the caller's cancellation.
+ * Either way the session serves this call only and nothing shared is
+ * written, because `token` was picked before the reset.
  */
 async function findToolPrivately(
   name: string,
   token: string,
-): Promise<{ entry?: ServiceCacheEntry; private?: boolean; refused: boolean }> {
-  let refused = false;
-  for (const service of resolveMcpServices().services.filter((s) => s.enabled)) {
-    const cache = cachedEntry(service.url);
-    if (cache) {
-      if (cache.tools.some((t) => t.name === name)) return { entry: cache, refused };
-      continue;
-    }
-    console.error(`[verse8-proxy:${service.key}] '${name}' has no owner: listing again for this call only`);
-    const outcome = await listService(service, token, service.timeout);
-    if (outcome.kind === "refused") refused = true;
-    if (outcome.kind === "tools" && outcome.tools.some((t) => t.name === name)) {
-      const entry = { tools: outcome.tools, sessionId: outcome.sessionId, url: service.url, serviceKey: service.key, timeoutMs: service.timeout };
-      return { entry, private: true, refused };
-    }
-  }
-  return { refused };
+  opts: ProxiedCallOptions,
+): Promise<{ entry?: ServiceCacheEntry; refused?: boolean; failed?: boolean }> {
+  const service = resolveMcpServices().services.find((s) => s.enabled && s.url === opts.serviceUrl);
+  if (!service) return {};
+  const cache = cachedEntry(service.url);
+  if (cache) return cache.tools.some((t) => t.name === name) ? { entry: { ...cache } } : {};
+  console.error(`[verse8-proxy:${service.key}] '${name}' lost its owner while the call waited; listing for this call only`);
+  const outcome = await listService(service, token, service.timeout, opts.signal);
+  if (outcome.kind !== "tools") return outcome.kind === "refused" ? { refused: true } : { failed: true };
+  if (!outcome.tools.some((t) => t.name === name)) return {};
+  return {
+    entry: { tools: outcome.tools, sessionId: outcome.sessionId, url: service.url, serviceKey: service.key, timeoutMs: service.timeout },
+  };
 }
+
+const CALL_CANCELLED = {
+  ok: false as const,
+  error: "call_cancelled",
+  hint: "The call was cancelled before it was sent to the asset service; nothing was sent.",
+};
 
 /**
  * Forward a `tools/call` to whichever service owns `name`. Returns the raw
- * JSON-RPC result envelope. A name without an owner is looked up once more
- * (`findToolPrivately`); if no enabled service lists it then, returns an
- * `unknown_tool` error.
+ * JSON-RPC result envelope.
  *
- * Retries ONCE on an "expired session" signal: evicts the cached session,
- * re-runs discovery (initialize → notifications/initialized → tools/list)
- * to obtain a fresh mcp-session-id, then re-issues the tools/call. Two
- * consecutive session-error replies surface verbatim.
+ * A name without an owner (an evict or reset while the caller waited) is
+ * not sent if the call's token has changed since it was picked
+ * (`account_changed`); otherwise it is looked up once more on the service
+ * the caller's listing matched (`findToolPrivately`) and runs on a session
+ * of its own. If that service does not list it then, returns
+ * `unknown_tool`, saying when the token was refused or the listing failed.
+ * Once `opts.signal` fires, no tools/call is sent (`call_cancelled`).
+ *
+ * Retries ONCE on an "expired session" signal: lists the service again for
+ * a fresh mcp-session-id (initialize → notifications/initialized →
+ * tools/list) — evicting the shared record first, unless the call runs on a
+ * session of its own — then re-issues the tools/call. Without a fresh
+ * session it is not resent and the first response surfaces; a failed retry
+ * surfaces as it came.
  */
 export async function callProxiedTool(
   name: string,
   args: unknown,
   token: string,
+  opts: ProxiedCallOptions = {},
 ): Promise<
   | { ok: true; result: unknown; serviceKey: string }
   | {
@@ -484,36 +543,45 @@ export async function callProxiedTool(
     }
 > {
   let url: string | undefined = toolOwner.get(name);
-  // Set when the session comes from this call's own private listing (below).
+  // Set when the owner was gone: the call then runs on a session of its own
+  // (found below) and never evicts or fills the shared record.
   let own: ServiceCacheEntry | undefined;
-  // The entry the lookup found, kept rather than read again after its awaits.
-  let found: ServiceCacheEntry | undefined;
   if (!url) {
-    const lookup = await findToolPrivately(name, token);
-    if (!lookup.entry) {
+    // The owner went with an evict or reset; a reset may mean another account
+    // (login, logout). Never send a call picked for the previous one.
+    if (opts.currentToken && opts.currentToken() !== token) {
       return {
         ok: false,
-        error: "unknown_tool",
-        hint:
-          `tool '${name}' was not discovered from any enabled proxy service` +
-          (lookup.refused ? " (a service refused the token while listing its tools: HTTP 401)" : ""),
+        error: "account_changed",
+        hint: "The Verse8 login changed while this call was waiting, so it was not sent. Call the tool again.",
       };
     }
-    found = lookup.entry;
-    url = found.url;
-    if (lookup.private) own = found;
+    const lookup = await findToolPrivately(name, token, opts);
+    if (!lookup.entry) {
+      if (opts.signal?.aborted) return CALL_CANCELLED; // the lookup failed because it was cancelled
+      const why = lookup.refused
+        ? " The asset service refused the token while listing its tools (HTTP 401)."
+        : lookup.failed
+          ? " The asset service could not be listed just now; calling again may work."
+          : "";
+      return { ok: false, error: "unknown_tool", hint: `tool '${name}' was not discovered from any enabled proxy service.${why}` };
+    }
+    own = lookup.entry;
+    url = own.url;
   }
   const callUrl = url;
-  let cacheEntry = found ?? cachedEntry(callUrl);
+  let cacheEntry = own ?? cachedEntry(callUrl);
   let serviceKey = cacheEntry?.serviceKey;
   let sessionId = cacheEntry?.sessionId ?? null;
   let timeoutMs = cacheEntry?.timeoutMs ?? parseProxyTimeout();
 
   const runCall = async () => {
+    // Checked right before sending: a cancelled call is never sent (it may be paid).
+    if (opts.signal?.aborted) return CALL_CANCELLED;
     try {
       return { ok: true as const, resp: await postToolsCall(callUrl, name, args, token, sessionId, timeoutMs) };
     } catch (e) {
-      // A private session belongs to no record: the shared one is left alone.
+      // A call on a session of its own leaves the shared record alone.
       if (!own) evictServiceCache(callUrl);
       return {
         ok: false as const,
@@ -538,22 +606,26 @@ export async function callProxiedTool(
     const match = services.find((s) => s.url === callUrl && s.enabled);
     if (match) {
       if (own) {
-        // A private session is renewed privately too: still nothing shared is written.
-        const outcome = await listService(match, token, match.timeout);
+        // A session of its own is renewed privately too: nothing shared is written.
+        const outcome = await listService(match, token, match.timeout, opts.signal);
         cacheEntry = outcome.kind === "tools" ? { ...own, sessionId: outcome.sessionId } : undefined;
       } else {
         // The session from the record this retry's own listing wrote to (rule
         // 5): another call's evict or a reset may have replaced the map's
         // record meanwhile, and that one can still be empty.
-        cacheEntry = (await discoverServiceRecord(match, token)).cache ?? undefined;
+        cacheEntry = (await discoverServiceRecord(match, token)).state.cache ?? undefined;
       }
-      sessionId = cacheEntry?.sessionId ?? null;
-      serviceKey = cacheEntry?.serviceKey ?? serviceKey;
-      const second = await runCall();
-      if (!second.ok) {
-        return { ok: false, error: second.error, hint: second.hint, serviceKey };
+      // No fresh listing, no retry: resending without a session could only
+      // repeat the session error.
+      if (cacheEntry) {
+        sessionId = cacheEntry.sessionId;
+        serviceKey = cacheEntry.serviceKey ?? serviceKey;
+        const second = await runCall();
+        if (!second.ok) {
+          return { ok: false, error: second.error, hint: second.hint, serviceKey };
+        }
+        resp = second.resp;
       }
-      resp = second.resp;
     }
     // If the service no longer resolves (e.g. disabled mid-session) or
     // rediscovery failed, fall through and let the first response surface
@@ -590,11 +662,12 @@ export async function callImageTool(
   name: string,
   args: unknown,
   token: string,
+  opts: ProxiedCallOptions = {},
 ): Promise<
   | { ok: true; result: unknown }
   | { ok: false; error: string; hint?: string; upstream?: unknown }
 > {
-  const r = await callProxiedTool(name, args, token);
+  const r = await callProxiedTool(name, args, token, opts);
   if (r.ok) return { ok: true, result: r.result };
   return {
     ok: false,

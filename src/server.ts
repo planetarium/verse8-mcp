@@ -73,8 +73,9 @@ import {
   callImageTool,
   discoverImageTools,
   cachedProxiedTool,
-  discoveryRejectedToken,
+  listProxiedTools,
   probeProxiedTools,
+  type ProxiedTool,
   type UpstreamTool,
 } from "./proxy/forward.js";
 import { splitProjectDirArg, upstreamDefinesProjectDir, withProjectDirParam } from "./proxy/projectDirArg.js";
@@ -625,9 +626,12 @@ export function createServer(): Server {
       //    refusals. (Resolving that folder's token still registers the
       //    folder for verse8_logout, as any token lookup does.)
       //  - matched, but an evict or reset (re-login, logout) dropped the
-      //    tool's owner before the call went out: callProxiedTool lists once
-      //    more with the call's token, for this call only — that listing
-      //    joins neither the shared cache nor the tool owners.
+      //    tool's owner before the call went out: if the call's token now
+      //    resolves differently the call is not sent (account_changed);
+      //    otherwise callProxiedTool looks at the matched service only (its
+      //    cache, else one listing with the call's token) and runs the call
+      //    on that session — neither the shared cache nor the tool owners
+      //    change.
       // Where the call is logged follows one decision, `ownedBy`: the local
       // projectDir once the schema shows the value is ours, else the cwd.
       const ownedBy = (s: { projectDir: string | undefined }): void => {
@@ -665,18 +669,21 @@ export function createServer(): Server {
       }
       if (!listAuth.token) return notLoggedIn(listAuth);
 
-      const imageTools = await discoverImageTools(listAuth.token);
-      let match = imageTools.find((t) => t.name === name);
+      const listing = await listProxiedTools(listAuth.token);
+      let match: ProxiedTool | undefined = listing.tools.find((t) => t.name === name);
       let rejected = "";
       if (!match) {
         // The name may be missing only because the asset services refused
-        // the token while listing their tools: then say which token. Read
-        // now — a second listing that fills the cache drops the refusal.
+        // the token while listing their tools: then say which token. Taken
+        // from this listing's own answer, so neither a second listing that
+        // fills the cache nor a reset that drops the record hides it.
         const { token: listToken, ...listWhere } = listAuth;
-        const listRefused = !!listToken && discoveryRejectedToken(listToken);
+        const listRefused = listing.refused;
         rejected = listRefused
           ? ` The asset services refused the token while listing their tools (HTTP 401). ${rejectedTokenHint(listWhere)}`
-          : "";
+          : listing.failed
+            ? " Some asset services could not be listed just now; calling again may work."
+            : "";
         if (listRefused && !cached && rawProjectDir !== undefined && listAuth === cwdAuth) {
           const local = projectToken(rawProjectDir);
           // Same token as the cwd's (e.g. VERSE8_ACCESS_TOKEN): a second listing could only repeat the refusal.
@@ -747,7 +754,12 @@ export function createServer(): Server {
       };
 
       const resp = await dispatchTool(name, () =>
-        callImageTool(name, split.forwardArgs, token),
+        callImageTool(name, split.forwardArgs, token, {
+          serviceUrl: match.serviceUrl,
+          signal: extra.signal,
+          // Read afresh (not the cached resolution above) for the owner-lost case.
+          currentToken: () => resolveTokenForCall(split.projectDir, cwd).token,
+        }),
       );
       if (!resp.ok) {
         const status = Number(/^upstream_http_(\d+)$/.exec(resp.error)?.[1] ?? 0);

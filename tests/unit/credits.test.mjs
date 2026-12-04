@@ -1393,3 +1393,32 @@ test("after a reset, an older top-up finishing does not drop the newer top-up's 
   });
   Object.assign(CREDIT_HOOK_TIMEOUTS, saved);
 });
+
+// ── Issue #82 ────────────────────────────────────────────────────────────
+
+test("a re-login with another account while the jam top-up waits: the paid call picked for the previous account is not sent", async () => {
+  const dir = verseProject("MSU");
+  fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-before");
+  const topupSeen = gate();
+  const release = gate();
+  const service = scriptedService({ answer: () => "ok" });
+  const route = async (c) => {
+    if (c.url.host === "v8-meme-api.verse8.io" && c.url.pathname.endsWith("/credit/topup")) {
+      topupSeen.open();
+      await release.promise;
+      return json(200, { toppedUp: false });
+    }
+    return service(c);
+  };
+  await withFileTokens(route, async (calls) => {
+    const p = callTool("sfx_generate", { prompt: "a", projectDir: dir });
+    await topupSeen.promise;
+    // verse8_login with another account: a new token, and the proxy caches reset.
+    fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-after");
+    resetProxyCaches();
+    release.open();
+    const r = await p;
+    assert.equal(errorOf(r), "account_changed");
+    assert.equal(calls.filter((c) => c.body && JSON.parse(c.body).method === "tools/call").length, 0);
+  });
+});
