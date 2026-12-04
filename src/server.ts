@@ -624,6 +624,10 @@ export function createServer(): Server {
       //    this call's token and result nor the shared tool cache and
       //    refusals. (Resolving that folder's token still registers the
       //    folder for verse8_logout, as any token lookup does.)
+      //  - matched, but an evict or reset (re-login, logout) dropped the
+      //    tool's owner before the call went out: callProxiedTool lists once
+      //    more with the call's token, for this call only — that listing
+      //    joins neither the shared cache nor the tool owners.
       // Where the call is logged follows one decision, `ownedBy`: the local
       // projectDir once the schema shows the value is ours, else the cwd.
       const ownedBy = (s: { projectDir: string | undefined }): void => {

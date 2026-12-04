@@ -142,7 +142,7 @@ type ListingOutcome =
  *     listing cannot fill (or record a refusal on) the newer record ahead of
  *     the listing started for it. A record that was dropped meanwhile still
  *     answers its own caller, but it never fills `toolOwner`;
- *     `callProxiedTool` lists again for a name left without an owner.
+ *     `callProxiedTool` looks up a name left without an owner privately.
  * Listings made without knowing whose `projectDir` they serve go through
  * `probeProxiedTools`, which reaches this function only when the caller
  * commits.
@@ -178,8 +178,11 @@ function applyListing(
   return state.cache?.tools ?? [];
 }
 
-/** One listing attempt (initialize → initialized → tools/list); touches no state. */
-async function listService(service: ResolvedService, token: string): Promise<ListingOutcome> {
+/**
+ * One listing attempt (initialize → initialized → tools/list); touches no
+ * state. `timeoutMs` bounds each request (none by default, as before).
+ */
+async function listService(service: ResolvedService, token: string, timeoutMs?: number): Promise<ListingOutcome> {
   try {
     const init = await postRpc(
         service.url,
@@ -195,6 +198,7 @@ async function listService(service: ResolvedService, token: string): Promise<Lis
         },
         token,
         null,
+        timeoutMs,
       );
       if (init.status < 200 || init.status >= 300) {
         console.error(
@@ -208,12 +212,14 @@ async function listService(service: ResolvedService, token: string): Promise<Lis
         { jsonrpc: "2.0", method: "notifications/initialized" },
         token,
         sessionId,
+        timeoutMs,
       );
       const list = await postRpc(
         service.url,
         { jsonrpc: "2.0", id: 2, method: "tools/list" },
         token,
         sessionId,
+        timeoutMs,
       );
       if (list.status < 200 || list.status >= 300) {
         console.error(
@@ -238,16 +244,20 @@ async function listService(service: ResolvedService, token: string): Promise<Lis
   }
 }
 
-/** This token's view of one service's tools, through `applyListing`. */
-async function discoverServiceTools(
-  service: ResolvedService,
-  token: string,
-): Promise<UpstreamTool[]> {
+/**
+ * List one service with `token` through `applyListing` and return the record
+ * the listing started on (rule 5) — read its cache, not the map's current
+ * record, which an evict or reset may have replaced meanwhile.
+ */
+async function discoverServiceRecord(service: ResolvedService, token: string): Promise<ServiceState> {
   const state = stateOf(service.url);
-  if (state.cache) return state.cache.tools;
+  if (state.cache) return state;
   const key = tokenKey(token);
   const inFlight = state.inFlight.get(key);
-  if (inFlight) return inFlight;
+  if (inFlight) {
+    await inFlight;
+    return state;
+  }
   const task = listService(service, token)
     .then((outcome) => applyListing(state, service, token, outcome))
     .finally(() => {
@@ -255,7 +265,13 @@ async function discoverServiceTools(
       if (state.inFlight.get(key) === task) state.inFlight.delete(key);
     });
   state.inFlight.set(key, task);
-  return task;
+  await task;
+  return state;
+}
+
+/** This token's view of one service's tools, through `applyListing`. */
+async function discoverServiceTools(service: ResolvedService, token: string): Promise<UpstreamTool[]> {
+  return (await discoverServiceRecord(service, token)).cache?.tools ?? [];
 }
 
 /**
@@ -412,10 +428,41 @@ async function postToolsCall(
 }
 
 /**
+ * Find `name` for a call whose tool has no owner — an evict or reset while
+ * the caller waited (e.g. for a jam top-up) can drop the owner its own
+ * listing saw. Enabled services are tried in order and the first that lists
+ * the name wins: a cached service answers from its cache and sends nothing;
+ * one without a cache is listed with `token` under its own timeout, and that
+ * listing answers this call only. It writes no shared state, because `token`
+ * was picked before the reset and may belong to the previous account.
+ */
+async function findToolPrivately(
+  name: string,
+  token: string,
+): Promise<{ entry?: ServiceCacheEntry; private?: boolean; refused: boolean }> {
+  let refused = false;
+  for (const service of resolveMcpServices().services.filter((s) => s.enabled)) {
+    const cache = cachedEntry(service.url);
+    if (cache) {
+      if (cache.tools.some((t) => t.name === name)) return { entry: cache, refused };
+      continue;
+    }
+    console.error(`[verse8-proxy:${service.key}] '${name}' has no owner: listing again for this call only`);
+    const outcome = await listService(service, token, service.timeout);
+    if (outcome.kind === "refused") refused = true;
+    if (outcome.kind === "tools" && outcome.tools.some((t) => t.name === name)) {
+      const entry = { tools: outcome.tools, sessionId: outcome.sessionId, url: service.url, serviceKey: service.key, timeoutMs: service.timeout };
+      return { entry, private: true, refused };
+    }
+  }
+  return { refused };
+}
+
+/**
  * Forward a `tools/call` to whichever service owns `name`. Returns the raw
- * JSON-RPC result envelope. A name without an owner is listed once more with
- * `token`; if no enabled service lists it then, returns an `unknown_tool`
- * error.
+ * JSON-RPC result envelope. A name without an owner is looked up once more
+ * (`findToolPrivately`); if no enabled service lists it then, returns an
+ * `unknown_tool` error.
  *
  * Retries ONCE on an "expired session" signal: evicts the cached session,
  * re-runs discovery (initialize → notifications/initialized → tools/list)
@@ -436,31 +483,38 @@ export async function callProxiedTool(
       serviceKey?: string;
     }
 > {
-  let url = toolOwner.get(name);
+  let url: string | undefined = toolOwner.get(name);
+  // Set when the session comes from this call's own private listing (below).
+  let own: ServiceCacheEntry | undefined;
+  // The entry the lookup found, kept rather than read again after its awaits.
+  let found: ServiceCacheEntry | undefined;
   if (!url) {
-    // An evict or reset while the caller waited (e.g. for a jam top-up) may
-    // have dropped the owner its own listing saw: list once more with this
-    // token before calling the name unknown (cached services send nothing).
-    await discoverAllProxiedTools(token);
-    url = toolOwner.get(name);
+    const lookup = await findToolPrivately(name, token);
+    if (!lookup.entry) {
+      return {
+        ok: false,
+        error: "unknown_tool",
+        hint:
+          `tool '${name}' was not discovered from any enabled proxy service` +
+          (lookup.refused ? " (a service refused the token while listing its tools: HTTP 401)" : ""),
+      };
+    }
+    found = lookup.entry;
+    url = found.url;
+    if (lookup.private) own = found;
   }
-  if (!url) {
-    return {
-      ok: false,
-      error: "unknown_tool",
-      hint: `tool '${name}' was not discovered from any enabled proxy service`,
-    };
-  }
-  let cacheEntry = cachedEntry(url);
+  const callUrl = url;
+  let cacheEntry = found ?? cachedEntry(callUrl);
   let serviceKey = cacheEntry?.serviceKey;
   let sessionId = cacheEntry?.sessionId ?? null;
   let timeoutMs = cacheEntry?.timeoutMs ?? parseProxyTimeout();
 
   const runCall = async () => {
     try {
-      return { ok: true as const, resp: await postToolsCall(url, name, args, token, sessionId, timeoutMs) };
+      return { ok: true as const, resp: await postToolsCall(callUrl, name, args, token, sessionId, timeoutMs) };
     } catch (e) {
-      evictServiceCache(url);
+      // A private session belongs to no record: the shared one is left alone.
+      if (!own) evictServiceCache(callUrl);
       return {
         ok: false as const,
         error: "upstream_unreachable",
@@ -479,12 +533,20 @@ export async function callProxiedTool(
   // then re-issue the same tools/call exactly once.
   // INV-10: MCP proxy session retry is single-shot
   if (isSessionExpiredResponse(resp)) {
-    evictServiceCache(url);
+    if (!own) evictServiceCache(callUrl);
     const { services } = resolveMcpServices();
-    const match = services.find((s) => s.url === url && s.enabled);
+    const match = services.find((s) => s.url === callUrl && s.enabled);
     if (match) {
-      await discoverServiceTools(match, token);
-      cacheEntry = cachedEntry(url);
+      if (own) {
+        // A private session is renewed privately too: still nothing shared is written.
+        const outcome = await listService(match, token, match.timeout);
+        cacheEntry = outcome.kind === "tools" ? { ...own, sessionId: outcome.sessionId } : undefined;
+      } else {
+        // The session from the record this retry's own listing wrote to (rule
+        // 5): another call's evict or a reset may have replaced the map's
+        // record meanwhile, and that one can still be empty.
+        cacheEntry = (await discoverServiceRecord(match, token)).cache ?? undefined;
+      }
       sessionId = cacheEntry?.sessionId ?? null;
       serviceKey = cacheEntry?.serviceKey ?? serviceKey;
       const second = await runCall();
