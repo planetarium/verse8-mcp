@@ -656,6 +656,27 @@ function isNotFound(e: unknown): boolean {
   return (e as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
+/** True when anything — a file, a folder, a link (even a broken one) — is at `p`. */
+function pathEntryExists(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True when `a` and `b` both open, and open the same file. */
+function sameFile(a: string, b: string): boolean {
+  try {
+    const sa = fs.statSync(a);
+    const sb = fs.statSync(b);
+    return sa.dev === sb.dev && sa.ino === sb.ino;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The text of an agents doc, or null when its bytes are not UTF-8 text: an
  * invalid UTF-8 sequence (a CP949 / EUC-KR file), a UTF-16 byte-order mark,
@@ -704,7 +725,10 @@ function readAgentsDoc(writer: ProjectWriter, p: string, otherPath: string): Age
     // Where the kernel would land, walked hop by hop as the writer's check
     // does — never by folding the link text, which reads `sub/../x` as `x`
     // even when `sub` is itself a link.
-    if (lst.isSymbolicLink()) {
+    // Only while the other doc really does not exist (not even as a link):
+    // attach is about to create it there. Whether the link then opens it is
+    // checked again after the write (`writeAgentsDoc`).
+    if (lst.isSymbolicLink() && !pathEntryExists(otherPath)) {
       const readings = resolveCandidates(p);
       const other = resolveLoose(otherPath);
       if (readings.every((r) => r === other)) return { kind: "alias" };
@@ -903,6 +927,13 @@ function writeAgentsDoc(
       writer.writeFile(p, content);
     }
     wrote = true;
+  }
+  // A link counted as following the other doc must now open that very file;
+  // otherwise (a missing folder on the way, say) it is still a broken link.
+  for (const name of AGENTS_DOC_NAMES) {
+    if (state[name].kind === "alias" && !sameFile(paths[name], paths[otherOf(name)])) {
+      files[name] = "dangling-link";
+    }
   }
 
   const problems = AGENTS_DOC_NAMES.filter((n) => WARNING_TEXT[files[n]]).map(

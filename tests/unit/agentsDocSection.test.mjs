@@ -283,7 +283,8 @@ test("32 KiB: with every plugin on, the template rules and the verse8 rules stay
 /** The P0 rule lines of a vendored plugin's instructions. */
 function p0Lines(plugin) {
   const file = path.join(vendorPluginsRoot(), plugin, "instructions", "AGENTS.md");
-  return fs.readFileSync(file, "utf8").split("\n").filter((l) => l.includes("P0 (MANDATORY)"));
+  // CRLF on a Windows checkout of skills-vendor/: drop the "\r" too.
+  return fs.readFileSync(file, "utf8").split(/\r?\n/).filter((l) => l.includes("P0 (MANDATORY)"));
 }
 
 // PR #86 review: on the largest stacks — agent8-templates 2fcae55's
@@ -509,6 +510,75 @@ test("a doc written before #74 with the user's notes after the old catalog: the 
     assert.ok(doc.indexOf(note) < doc.indexOf(AGENTS_BLOCK_START), "before the section");
     assert.ok(doc.endsWith(PRE_74_DOC.slice(preview)), "the preview and VX notes after it");
     assert.equal(applyAttachmentArtifacts(root, OPTS).agentsDocFiles["AGENTS.md"], "unchanged");
+  });
+});
+
+test("pre-#74 migration places the section after the real anchor, finds indented headings, and never appends into an unclosed code block", () => {
+  const parts = partsFor({});
+  const block = renderManagedBlock({ ...parts, withRules: false });
+  const anchor = PRE_74_DOC.indexOf(`${TEMPLATE_ANCHOR_HEADING}\n`);
+  const preview = PRE_74_DOC.indexOf(PREVIEW_HEADING);
+
+  // An earlier copy of the anchor heading (in a code block near the top) is
+  // not where the section goes: it goes after the anchor that ended the old
+  // catalog, so the template rules are not pushed later.
+  const copy = `\`\`\`md\n${TEMPLATE_ANCHOR_HEADING}\n\`\`\`\n\n`;
+  const at = PRE_74_DOC.indexOf("\n## ") + 1; // the start of the first section
+  const withCopy = `${PRE_74_DOC.slice(0, at)}${copy}${PRE_74_DOC.slice(at)}`;
+  const r1 = upsertManagedBlock(withCopy, parts);
+  assert.equal(r1.action, "migrated");
+  assert.ok(r1.content.includes(copy), "the copy is untouched");
+  assert.ok(r1.content.indexOf(AGENTS_BLOCK_START) > r1.content.lastIndexOf(TEMPLATE_ANCHOR_HEADING));
+  assert.ok(r1.content.indexOf(AGENTS_BLOCK_START) < r1.content.indexOf(PREVIEW_HEADING));
+
+  // An indented next heading still counts as the next heading.
+  const indented = `${PRE_74_DOC.slice(0, preview)}  ${PRE_74_DOC.slice(preview)}`;
+  const r2 = upsertManagedBlock(indented, parts);
+  assert.equal(r2.action, "migrated");
+  assert.ok(r2.content.includes(`${block}\n  ${PREVIEW_HEADING}`), "section right before the indented heading");
+
+  // No heading after the anchor, and the doc ends inside an open fence:
+  // appending would put the section inside that code block.
+  const unclosed = `${PRE_74_DOC.slice(0, preview)}\`\`\`\nnot closed\n`;
+  assert.ok(anchor < preview);
+  assert.deepEqual(upsertManagedBlock(unclosed, parts), { content: unclosed, action: "unclosed-fence" });
+});
+
+test("a broken link is followed as the other doc only when that doc is truly missing and the link opens it afterwards", (t) => {
+  // Both docs point at the same missing file.
+  withProject({}, {}, (root) => {
+    if (!tryLink("missing.md", path.join(root, "AGENTS.md"))) return t.skip("file symlinks need privilege on this Windows host");
+    tryLink("missing.md", path.join(root, "CLAUDE.md"));
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "dangling-link", "CLAUDE.md": "dangling-link" });
+    assert.equal(fs.existsSync(path.join(root, "missing.md")), false, "nothing written through them");
+  });
+  // AGENTS.md → CLAUDE.md → missing.md: neither is a missing doc.
+  withProject({}, {}, (root) => {
+    tryLink("CLAUDE.md", path.join(root, "AGENTS.md"));
+    tryLink("missing.md", path.join(root, "CLAUDE.md"));
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "dangling-link", "CLAUDE.md": "dangling-link" });
+    assert.equal(fs.existsSync(path.join(root, "missing.md")), false);
+  });
+  // CLAUDE.md → docs/alias → ../missing/../AGENTS.md: the walk names the
+  // root AGENTS.md, but the kernel cannot pass the missing folder, so after
+  // AGENTS.md is created CLAUDE.md still does not open.
+  withProject({}, {}, (root) => {
+    fs.mkdirSync(path.join(root, "docs"));
+    tryLink("../missing/../AGENTS.md", path.join(root, "docs", "alias"));
+    tryLink(path.join("docs", "alias"), path.join(root, "CLAUDE.md"));
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "created", "CLAUDE.md": "dangling-link" });
+    assert.match(r.agentsDocWarning, /CLAUDE\.md: it is a link to a file that does not exist/);
+    assert.ok(fs.existsSync(path.join(root, "AGENTS.md")));
+  });
+  // The plain alias still works: CLAUDE.md → AGENTS.md (missing) follows it.
+  withProject({}, {}, (root) => {
+    tryLink("AGENTS.md", path.join(root, "CLAUDE.md"));
+    const r = applyAttachmentArtifacts(root, OPTS);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "created", "CLAUDE.md": "created" });
+    assert.equal(read(root, "CLAUDE.md"), read(root, "AGENTS.md"));
   });
 });
 

@@ -365,7 +365,12 @@ test("attach: AGENTS.md → sub/../CLAUDE.md with sub → deep/a lands on the to
       return;
     }
     const r = attach(project);
-    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "refused-link", "CLAUDE.md": "unchanged" });
+    // On Windows it is not established whether `..` in a link target is
+    // applied after following `sub` or folded as text (see
+    // resolveCandidates): if Windows folds it, AGENTS.md really opens the
+    // root CLAUDE.md, and the statuses differ. What must hold everywhere is
+    // below: the token is untouched and never lands in CLAUDE.md.
+    if (!isWin) assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "refused-link", "CLAUDE.md": "unchanged" });
     assert.equal(fs.readFileSync(path.join(project, ".verse8", "token"), "utf8"), token);
     assert.ok(fs.readFileSync(path.join(project, "CLAUDE.md")).equals(claudeBefore), "CLAUDE.md bytes unchanged");
     assert.ok(!fs.readFileSync(path.join(project, "CLAUDE.md"), "utf8").includes("glpat-"));

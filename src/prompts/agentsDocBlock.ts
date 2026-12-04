@@ -296,10 +296,19 @@ export function upsertManagedBlock(
     const kept = matches ? "" : rest.replace(/^(\r?\n)+/, "");
     const remaining = `${before}${kept}${after}`;
     const block = render(remaining);
-    const anchorAt = remaining.indexOf(`${TEMPLATE_ANCHOR_HEADING}${eol}`);
-    const nextHeading = scanLines(remaining).lines.find(
-      (l) => l.start > anchorAt && !l.inFence && l.text.startsWith("## "),
+    // The anchor heading is where `after` starts (`findLegacyCatalog` ended
+    // the old range there) — not the first occurrence of its text, which
+    // could be an earlier copy in the user's own text or a code block.
+    const anchorAt = before.length + kept.length;
+    const scanned = scanLines(remaining);
+    const nextHeading = scanned.lines.find(
+      (l) => l.start > anchorAt && !l.inFence && /^ {0,3}##[ \t]/.test(l.text),
     );
+    if (!nextHeading && scanned.endsInFence) {
+      // Appended at the end, the section would sit inside the unclosed code
+      // block and never be found again; leave the doc as it is.
+      return { content: existing, action: "unclosed-fence" };
+    }
     const content = nextHeading
       ? `${remaining.slice(0, nextHeading.start)}${block}${eol}${remaining.slice(nextHeading.start)}`
       : `${remaining}${separatorBefore(remaining, eol)}${block}`;
