@@ -33,6 +33,7 @@ import {
 } from "./preview.js";
 import { confirmGate, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
+import { deployInputProblem, deployedKind, readDeployedFile, writeDeployedFile, type CheckedFolder } from "./deployGuard.js";
 
 /**
  * verse8_deploy — publish the project to Verse8 (first deploy or update),
@@ -743,15 +744,33 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
     fs.copyFileSync(path.join(projectDir, entry.name), path.join(buildDir, entry.name));
     copiedIn.push(entry.name);
   }
-  const deployedBefore = readIfExists(path.join(buildDir, ".deployed"));
+  // The checkout's `.deployed` is never read through a link (git may track
+  // one, or install / build may make one): unread here, and the upload step
+  // is then refused before it runs.
+  // INV-18: .deployed is a regular file before a deploy rewrites it
+  let deployedBefore: string | null = null;
+  try {
+    deployedBefore = readDeployedFile(buildDir);
+  } catch {
+    /* refused at the upload step, with the hint for the user */
+  }
   return {
     sha,
     projectDir: buildDir,
     copiedIn,
     syncBack() {
-      const now = readIfExists(path.join(buildDir, ".deployed"));
+      // Throws when either `.deployed` is not a regular file; nothing is
+      // read or copied then. This runs after the upload step, so the error
+      // says what was skipped and carries no "re-run" advice (the refusal
+      // texts of `deployedFileProblem` are for a deploy that has not run).
+      // INV-18: .deployed is a regular file before a deploy rewrites it
+      const inCheckout = deployedKind(buildDir);
+      if (inCheckout) throw new Error(`.deployed in the clean checkout ${inCheckout}, so it was not read`);
+      const inProject = deployedKind(projectDir);
+      if (inProject) throw new Error(`${path.join(projectDir, ".deployed")} ${inProject}, so it was not written`);
+      const now = readDeployedFile(buildDir);
       if (now !== null && now !== deployedBefore) {
-        fs.writeFileSync(path.join(projectDir, ".deployed"), now);
+        writeDeployedFile(projectDir, now, "verse8_deploy");
       }
     },
     cleanup() {
@@ -774,14 +793,6 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
       }
     },
   };
-}
-
-function readIfExists(p: string): string | null {
-  try {
-    return fs.readFileSync(p, "utf8");
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -921,6 +932,8 @@ function runBuildAndUpload(
   buildCwd: string,
   steps: StepSpec[],
   timeoutMs: number,
+  /** How a refusal names `buildCwd`: as the project, or as a clean checkout of it. */
+  shown: CheckedFolder = {},
 ): { ok: true; completed: DeployStepResult[] } | { ok: false; result: DeployResult } {
   const distDir = path.join(buildCwd, "dist");
   try {
@@ -932,6 +945,23 @@ function runBuildAndUpload(
   const uploadStep = steps[steps.length - 1];
   for (const step of steps) {
     if (step === uploadStep) {
+      // The upload step gets the login token and trusts `.env`'s upload
+      // endpoint and `.deployed` in the folder it runs in (a clean checkout
+      // has the committed `.env` when it is tracked). Checked again here:
+      // install and build ran project code since the preflight check.
+      // INV-3: URL overrides are host-validated
+      const untrusted = deployInputProblem(buildCwd, shown);
+      if (untrusted) {
+        return {
+          ok: false,
+          result: fail(
+            "upload",
+            "invalid_input",
+            `${untrusted} The game files were not uploaded (the checkpoint and any cover/video upload already happened).`,
+            { stepsCompleted: completed },
+          ),
+        };
+      }
       if (!fs.existsSync(path.join(distDir, "index.html"))) {
         return {
           ok: false,
@@ -1076,6 +1106,13 @@ export async function runDeploy(
       'VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters (only letters, digits, "_", "." and "-", not leading "-").',
     );
   }
+  // The upload step hands the login token to `@agent8/deploy`, which sends
+  // it to `.env`'s VITE_AGENT8_REMOTE_URL and rewrites `.deployed`: refuse
+  // an endpoint off the allow-list and a `.deployed` link before anything
+  // is committed, uploaded or built (a dryRun reports it too).
+  // INV-3: URL overrides are host-validated
+  const untrustedInput = deployInputProblem(cwd);
+  if (untrustedInput) return fail("preflight", "invalid_input", untrustedInput);
   // `@agent8/deploy` reads `.agent8.lock` before `.env`; the upload step
   // passes the `.env` values as flags, which win over both, so the lock
   // cannot redirect a publish. Report it when the two files disagree. If the
@@ -1360,13 +1397,19 @@ export async function runDeploy(
   }
   let built: { ok: true; completed: DeployStepResult[] } | { ok: false; result: DeployResult };
   try {
-    built = runBuildAndUpload(checkout?.projectDir ?? cwd, steps, input.stepTimeoutMs);
+    built = runBuildAndUpload(checkout?.projectDir ?? cwd, steps, input.stepTimeoutMs, checkout ? { cleanCheckoutOf: cwd } : {});
   } finally {
     if (checkout) {
       try {
         checkout.syncBack();
       } catch (e) {
-        warnings.push(`could not copy .deployed back from the clean checkout: ${safeErrorHint(e)}`);
+        // Read after a deploy that went through: nothing here may tell the
+        // agent to deploy again.
+        warnings.push(
+          `could not copy .deployed back from the clean checkout: ${safeErrorHint(e)}. ` +
+            "The upload itself is not affected: only the project's record of uploaded file hashes was left as it was. " +
+            "Tell the user to delete that file before the next deploy; do not deploy again because of this warning.",
+        );
       }
       checkout.cleanup();
     }
