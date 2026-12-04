@@ -292,8 +292,8 @@ function annotate(results: Array<{ service: ResolvedService; tools: UpstreamTool
 }
 
 /**
- * List the asset tools with `token` WITHOUT changing any shared state (cache,
- * refusals): for a listing whose purpose depends on whose `projectDir` it
+ * List the asset tools with `token` WITHOUT changing any shared state (the
+ * cache): for a listing whose purpose depends on whose `projectDir` it
  * serves, which only its result can tell. Cached services answer from the
  * cache. `commit()` hands the outcomes to `applyListing` — call it only once
  * the listing is known to be the caller's own; otherwise drop the result.
@@ -312,11 +312,14 @@ export async function probeProxiedTools(
       return { service, state, outcome: await listService(service, token) };
     }),
   );
-  // Rule 3 on the record each listing started on (rule 5), not the map's current one.
+  // Rule 3 on the record each listing started on (rule 5), then this probe's
+  // own answer; only if both are empty does the current record's cache answer
+  // (as in `listProxiedTools`).
   const tools = annotate(
     outcomes.map(({ service, state, outcome }) => ({
       service,
-      tools: state.cache?.tools ?? (outcome?.kind === "tools" ? outcome.tools : []),
+      tools:
+        state.cache?.tools ?? (outcome?.kind === "tools" ? outcome.tools : undefined) ?? cachedEntry(service.url)?.tools ?? [],
     })),
   );
   return {
@@ -332,10 +335,10 @@ export async function probeProxiedTools(
  * Discover tools from ALL enabled services, deduplicating by tool name.
  * First-discovery-wins on name collisions (e.g. `asset_wait`). Returns an
  * array annotated with each tool's owning service so callers can route
- * back to the correct upstream, and whether a service still without tools
- * refused this token (HTTP 401) or could not be listed (any other failure)
- * on the record this listing started on — a refusal recorded on a record an
- * evict or reset dropped meanwhile still counts for this caller.
+ * back to the correct upstream, and whether this token's listing of a
+ * service still without tools was refused (HTTP 401) or failed (any other
+ * failure) — a refusal its listing got, even on a record an evict or reset
+ * dropped meanwhile, still counts for this caller.
  */
 export async function listProxiedTools(
   token: string | null,
@@ -348,12 +351,17 @@ export async function listProxiedTools(
   const results = await Promise.all(
     enabled.map(async (service) => ({ service, ...(await discoverServiceRecord(service, token)) })),
   );
-  const unlisted = results.filter(({ state }) => !state.cache);
+  // Rule 3 after the wait: the record each listing started on answers first
+  // (another call may have filled it while this one waited for a slower
+  // service; a record dropped meanwhile still answers this caller). If that
+  // record has no tools — this listing failed — the current record's cache
+  // answers instead, so a listing that failed on a dropped record does not
+  // hide tools a newer listing already found. (Reading only, so rule 5
+  // holds; the call is still checked against its token before it is sent.)
+  const listed = results.map((r) => ({ ...r, tools: (r.state.cache ?? cachedEntry(r.service.url))?.tools }));
+  const unlisted = listed.filter(({ tools }) => !tools);
   return {
-    // Rule 3 after the wait, on the record each listing started on (rule 5):
-    // another call may have filled it while this one waited for a slower
-    // service; a record dropped meanwhile still answers this caller.
-    tools: annotate(results.map(({ service, state }) => ({ service, tools: state.cache?.tools ?? [] }))),
+    tools: annotate(listed.map(({ service, tools }) => ({ service, tools: tools ?? [] }))),
     refused: unlisted.some(({ outcome }) => outcome === "refused"),
     failed: unlisted.some(({ outcome }) => outcome === "failed"),
   };
@@ -530,9 +538,10 @@ const CALL_CANCELLED = {
  * Retries ONCE on an "expired session" signal (INV-10): evicts the shared
  * record (unless the name had lost its owner), lists the service again for
  * a fresh mcp-session-id (initialize → notifications/initialized →
- * tools/list), and re-issues the tools/call only with that fresh session;
- * without one the first response surfaces. A failed retry surfaces as it
- * came.
+ * tools/list), and re-issues the tools/call only with a fresh session — a
+ * non-empty mcp-session-id other than the one that expired; without one the
+ * first response surfaces. Cancellation and the token are checked before the
+ * evict and again after the listing. A failed retry surfaces as it came.
  */
 export async function callProxiedTool(
   name: string,
@@ -560,7 +569,11 @@ export async function callProxiedTool(
     if (opts.signal?.aborted) return CALL_CANCELLED;
     const lookup = await findToolPrivately(name, token, opts);
     if (!lookup.entry) {
-      if (opts.signal?.aborted) return CALL_CANCELLED; // the listing failed because it was cancelled
+      // Cancellation and a token change while the lookup ran come first: they
+      // explain a failed listing better than the listing's own answer.
+      if (opts.signal?.aborted) return CALL_CANCELLED;
+      const staleNow = tokenNoLongerCurrent(token, opts);
+      if (staleNow) return staleNow;
       if (lookup.refused) {
         return { ok: false, error: "upstream_http_401", hint: "The asset service refused the token while listing its tools (HTTP 401)." };
       }
@@ -611,11 +624,15 @@ export async function callProxiedTool(
   let resp = first.resp;
 
   // Session-expiry retry: evict the shared record unless the name had lost
-  // its owner, list again for a fresh session, and resend once — only with
-  // that fresh session.
+  // its owner, list again for a fresh session, and resend once — only with a
+  // fresh session (non-empty and not the one that expired).
   // INV-10: MCP proxy session retry is single-shot
   if (isSessionExpiredResponse(resp)) {
-    // Never list with a token that no longer resolves (it would refill the shared record).
+    const expiredSession = sessionId;
+    // Before anything is evicted or listed: a call cancelled while its first
+    // tools/call was out stops here, and a token that no longer resolves is
+    // never used to list (it would refill the shared record).
+    if (opts.signal?.aborted) return { ...CALL_CANCELLED, serviceKey };
     const stale = tokenNoLongerCurrent(token, opts);
     if (stale) return { ...stale, serviceKey };
     if (!own) evictServiceCache(callUrl);
@@ -634,12 +651,16 @@ export async function callProxiedTool(
         const record = await untilCancelled(discoverServiceRecord(match, token), opts.signal);
         cacheEntry = record?.state.cache ?? undefined;
       }
-      // A cancellation during the renewal ends the call as cancelled, not as the session error.
+      // A cancellation or a token change during the renewal ends the call as
+      // such, not as the session error or the renewal's own failure.
       if (opts.signal?.aborted) return { ...CALL_CANCELLED, serviceKey };
-      // No fresh listing, no retry: resending without a session could only
-      // repeat the session error.
-      if (cacheEntry) {
-        sessionId = cacheEntry.sessionId;
+      const staleNow = tokenNoLongerCurrent(token, opts);
+      if (staleNow) return { ...staleNow, serviceKey };
+      // No fresh session, no retry: resending without one, or with the one
+      // that just expired, could only repeat the session error.
+      const fresh = cacheEntry?.sessionId;
+      if (cacheEntry && fresh && fresh !== expiredSession) {
+        sessionId = fresh;
         serviceKey = cacheEntry.serviceKey ?? serviceKey;
         const second = await runCall();
         if (!second.ok) {
@@ -704,7 +725,7 @@ export async function callImageTool(
  */
 function evictServiceCache(url: string): void {
   // Deliberate: an expired session or an unreachable service drops the whole
-  // record (cache, refusals, listings in flight) so the next call lists anew.
+  // record (cache, listings in flight) so the next call lists anew.
   services.delete(url);
   for (const [toolName, owner] of toolOwner) {
     if (owner === url) toolOwner.delete(toolName);

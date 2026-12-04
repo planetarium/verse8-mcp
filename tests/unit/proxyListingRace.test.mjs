@@ -4,7 +4,7 @@
 // Runs against dist/ with globalThis.fetch stubbed; held answers are released
 // by hand, not by timers (issue #82).
 
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 
 import {
@@ -23,8 +23,13 @@ const IMAGE_URL = `https://${IMAGE}/mcp`;
 const AUDIO_URL = `https://${AUDIO}/mcp`;
 /** What the server passes for a tool its listing matched on the image service. */
 const ON_IMAGE = { serviceUrl: IMAGE_URL };
-/** A test that waits on an abort fails after this instead of hanging the run. */
+/** Every test here waits on gates or aborts: a regression fails after this instead of hanging the run. */
 const BOUNDED = { timeout: 5000 };
+/** `node:test`'s `test`, always with the `BOUNDED` time limit. */
+const test = (name, ...rest) => {
+  const fn = rest.pop();
+  return nodeTest(name, { ...BOUNDED, ...(rest[0] ?? {}) }, fn);
+};
 
 /** A promise with its resolve function. */
 function gate() {
@@ -34,7 +39,8 @@ function gate() {
 }
 
 /**
- * Asset services. Every initialize opens session `s<n>` (n counts from 1
+ * Asset services. Every initialize opens session n and answers with the
+ * `mcp-session-id` `sid(n)` (default `s<n>`; null sends none; n counts from 1
  * across services; `opener[n]` is the token that opened it); a request
  * without a session is session 0. Each request `req` = { host, method,
  * session, token, name }:
@@ -46,7 +52,7 @@ function gate() {
  *  - a listing lists `tools(req)` (default `s<n>_generate`);
  *  - a call answers "<name> on s<n>".
  */
-function services({ seen = () => {}, hold = () => null, answer = () => null, tools } = {}) {
+function services({ seen = () => {}, hold = () => null, answer = () => null, tools, sid = (n) => `s${n}` } = {}) {
   let inits = 0;
   const calls = [];
   const opener = {};
@@ -84,7 +90,7 @@ function services({ seen = () => {}, hold = () => null, answer = () => null, too
     if (a === "throw") throw new TypeError("fetch failed");
     if (a === "401" || a === "503") return reply(Number(a), {});
     if (a === "expired") return reply(404, { jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "No valid session ID provided" } });
-    if (msg.method === "initialize") return reply(200, { jsonrpc: "2.0", id: msg.id, result: {} }, `s${session}`);
+    if (msg.method === "initialize") return reply(200, { jsonrpc: "2.0", id: msg.id, result: {} }, sid(session));
     if (msg.method === "notifications/initialized") return reply(202);
     if (msg.method === "tools/list") {
       const names = tools ? tools(req) : [`s${session}_generate`];
@@ -464,6 +470,90 @@ for (const ends of ["A's listing ends first", "B's listing ends first"]) {
     assert.equal(results.get(b), "sfx_generate on s3");
     // The cache is B's (the listing started on the current record), not A's.
     assert.equal(ranOn(await callProxiedTool("sfx_generate", {}, "tok-a")), "sfx_generate on s3");
+  });
+}
+
+for (const ownSession of [false, true]) {
+  for (const renewal of ["no session ID", "the expired session ID again"]) {
+    test(`INV-10: ${ownSession ? "on a session of its own" : "on the shared record"}, a renewal that answers with ${renewal} is not a fresh session — no resend`, async () => {
+      // The session that expires: s1 (shared) or s2 (the lookup's own). The renewal opens the next one.
+      const expiring = ownSession ? 2 : 1;
+      const svc = services({
+        tools: () => ["sfx_generate"],
+        sid: (n) => (n <= expiring ? `s${n}` : renewal === "no session ID" ? null : `s${expiring}`),
+        answer: (req) => (isCall(req) ? "expired" : null),
+      });
+      globalThis.fetch = svc.route;
+      await discoverAllProxiedTools(TOKEN); // s1
+      if (ownSession) resetProxyCaches();
+      const r = await callProxiedTool("sfx_generate", {}, TOKEN, ON_IMAGE);
+      assert.equal(r.error, "upstream_http_404", "the first answer surfaces");
+      assert.equal(svc.calls.filter(isCall).length, 1, "the call was sent once");
+      assert.equal(svc.calls.filter((c) => c.method === "initialize").length, expiring + 1, "the renewal did run");
+    });
+  }
+}
+
+test("a call cancelled while its first tools/call is out, answered 'session expired': nothing is evicted or listed", async () => {
+  const ac = new AbortController();
+  const svc = services({
+    tools: () => ["sfx_generate"],
+    seen: (req) => {
+      if (isCall(req)) ac.abort();
+    },
+    answer: (req) => (isCall(req) ? "expired" : null),
+  });
+  globalThis.fetch = svc.route;
+  await discoverAllProxiedTools(TOKEN);
+  const sent = svc.calls.length;
+  const r = await callProxiedTool("sfx_generate", {}, TOKEN, { signal: ac.signal });
+  assert.equal(r.error, "call_cancelled");
+  assert.deepEqual(steps(svc.sentSince(sent)), [`${IMAGE} tools/call`]);
+  assert.ok(cachedProxiedTool("sfx_generate"), "the shared record was not evicted");
+});
+
+for (const path of ["the shared retry listing", "the lookup after a reset"]) {
+  test(`a token change while ${path} runs, which is then refused: token_changed, not the listing's own failure`, async () => {
+    let current = TOKEN;
+    const renewal = 2; // the listing opened after s1
+    const svc = services({
+      tools: () => ["sfx_generate"],
+      seen: (req) => {
+        if (req.method === "initialize" && req.session === renewal) current = "tok-new"; // a re-login meanwhile
+      },
+      answer: (req) => {
+        if (req.method === "initialize" && req.session === renewal) return "401";
+        return isCall(req) ? "expired" : null;
+      },
+    });
+    globalThis.fetch = svc.route;
+    await discoverAllProxiedTools(TOKEN); // s1
+    if (path === "the lookup after a reset") resetProxyCaches();
+    const r = await callProxiedTool("sfx_generate", {}, TOKEN, { ...ON_IMAGE, currentToken: () => current });
+    assert.equal(r.error, "token_changed");
+  });
+}
+
+for (const kind of ["listing", "probe"]) {
+  test(`a ${kind} that failed on a record a reset dropped still finds the tools of the record a newer listing filled`, async () => {
+    const holdOld = gate();
+    const oldInit = gate();
+    const svc = services({
+      seen: when((req) => req.method === "initialize" && req.session === 1, oldInit),
+      hold: (req) => (req.method === "initialize" && req.session === 1 ? holdOld.promise : null),
+      answer: (req) => (req.method === "initialize" && req.session === 1 ? "503" : null),
+    });
+    globalThis.fetch = svc.route;
+
+    const before = kind === "listing" ? listProxiedTools(TOKEN) : probeProxiedTools(TOKEN);
+    await oldInit.promise;
+    resetProxyCaches();
+    assert.deepEqual((await discoverAllProxiedTools(TOKEN)).map((t) => t.name), ["s2_generate"]);
+    holdOld.open();
+    const r = await before;
+    assert.deepEqual(r.tools.map((t) => t.name), ["s2_generate"], "the current record answers");
+    if (kind === "listing") assert.equal(r.failed, false, "no failure is reported for a service whose tools are known");
+    assert.equal(ranOn(await callProxiedTool("s2_generate", {}, TOKEN)), "s2_generate on s2");
   });
 }
 

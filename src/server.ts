@@ -622,8 +622,8 @@ export function createServer(): Server {
       //    (probeProxiedTools), which changes no shared state. Only when the
       //    probe shows the value is ours is it committed to the cache; if the
       //    value is the upstream's the probe is dropped: it changes neither
-      //    this call's token and result nor the shared tool cache and
-      //    refusals. (Resolving that folder's token still registers the
+      //    this call's token and result nor the shared tool cache.
+      //    (Resolving that folder's token still registers the
       //    folder for verse8_logout, as any token lookup does.)
       //  - before every send, callProxiedTool resolves the call's token again
       //    (currentToken below): a call whose token changed while it waited

@@ -765,7 +765,7 @@ test("an invalid projectDir: with the listing cached nothing is sent; without it
   });
 });
 
-test("a proxied call resolves its token once: a token file changed during discovery does not switch accounts — the call is not sent (#82)", async () => {
+test("a proxied call never switches accounts: a token file changed during discovery means the call is not sent (#82)", async () => {
   const project = verseProject(null);
   const tokenFile = path.join(project, ".verse8", "token");
   fs.writeFileSync(tokenFile, "tok-project");
@@ -1435,7 +1435,10 @@ async function duringTopup(whileWaiting, { lookup, extra } = {}) {
   });
 }
 
-test("a re-login with another account while the jam top-up waits: the paid call picked for the previous token is not sent", async () => {
+/** The tests below wait on gates: a regression fails after this instead of hanging the run. */
+const GATED = { timeout: 5000 };
+
+test("a re-login with another account while the jam top-up waits: the paid call picked for the previous token is not sent", GATED, async () => {
   const { r, sentCalls } = await duringTopup((dir) => {
     fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-after");
     resetProxyCaches(); // what verse8_login does
@@ -1444,7 +1447,7 @@ test("a re-login with another account while the jam top-up waits: the paid call 
   assert.equal(sentCalls.length, 0);
 });
 
-test("a re-login while the top-up waits, then a listing with the new token refills the tool's owner: the old token's call is still not sent", async () => {
+test("a re-login while the top-up waits, then a listing with the new token refills the tool's owner: the old token's call is still not sent", GATED, async () => {
   const { r, sentCalls } = await duringTopup(async (dir) => {
     fs.writeFileSync(path.join(dir, ".verse8", "token"), "tok-after");
     resetProxyCaches();
@@ -1454,14 +1457,14 @@ test("a re-login while the top-up waits, then a listing with the new token refil
   assert.equal(sentCalls.length, 0);
 });
 
-test("a cache reset with the same token while the top-up waits: the call still runs, once, on a listing of its own", async () => {
+test("a cache reset with the same token while the top-up waits: the call still runs, once, on a listing of its own", GATED, async () => {
   const { r, sentCalls } = await duringTopup(() => resetProxyCaches());
   assert.equal(errorOf(r), "ok");
   assert.equal(r.content[0].text, "ran as tok-before");
   assert.equal(sentCalls.length, 1);
 });
 
-test("a host cancellation during the lookup after a reset: call_cancelled, no tools/call sent", async () => {
+test("a host cancellation during the lookup after a reset: call_cancelled, no tools/call sent", GATED, async () => {
   const ac = new AbortController();
   const { r, sentCalls } = await duringTopup(() => resetProxyCaches(), {
     extra: { signal: ac.signal },
