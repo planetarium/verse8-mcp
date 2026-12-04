@@ -150,11 +150,11 @@ test("attachRollback: pre-existing user AGENTS.md preserved across mid-sequence 
       }),
     );
 
-    // applyAttachmentArtifacts with overwrite:false returns
-    // "skipped-existing" when AGENTS.md is present (neither AGENTS.md nor
-    // CLAUDE.md was created by us). Rollback therefore does nothing to
-    // AGENTS.md — the user's file is preserved verbatim.
+    // With overwrite:false the run appends the verse8-mcp section to the
+    // user's AGENTS.md and creates CLAUDE.md as its copy (#74). Rollback
+    // puts AGENTS.md back verbatim and removes the CLAUDE.md it created.
     assert.equal(fs.readFileSync(path.join(root, "AGENTS.md"), "utf8"), userBody);
+    assert.equal(fs.existsSync(path.join(root, "CLAUDE.md")), false);
   } finally {
     cleanup(root);
   }

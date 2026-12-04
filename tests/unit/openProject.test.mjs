@@ -36,6 +36,7 @@ const STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-open-mock-"));
 const PORT_FILE = path.join(STATE_DIR, "agent8-mock-port.txt");
 const CALLS_FILE = path.join(STATE_DIR, "agent8-mock-calls.jsonl");
 const FIXTURE = path.join(STATE_DIR, "fixture.git");
+const FIXTURE_BROKEN_AGENTS = path.join(STATE_DIR, "fixture-broken-agents.git");
 const PROD_CREATE = "https://create.verse8.io";
 const STAGING_CREATE = "https://create.staging.vibe.verse8.io";
 
@@ -50,7 +51,7 @@ async function waitForFile(p, timeoutMs = 8000) {
 
 // Same single-process spawn as newProjectConfirm.test.mjs (npx would orphan
 // the real server and hang `node --test`).
-async function startMock(extraArgs = []) {
+async function startMock(extraArgs = [], fixture = FIXTURE) {
   try {
     fs.unlinkSync(PORT_FILE);
   } catch {}
@@ -64,7 +65,7 @@ async function startMock(extraArgs = []) {
       "tsx",
       MOCK_SCRIPT,
       `--state-dir=${STATE_DIR}`,
-      `--clone-fixture=${FIXTURE}`,
+      `--clone-fixture=${fixture}`,
       ...extraArgs,
     ],
     { stdio: "ignore" },
@@ -107,8 +108,8 @@ function mkTmp() {
   return dir;
 }
 
-async function withMock(extraArgs, fn) {
-  const handle = await startMock(extraArgs);
+async function withMock(extraArgs, fn, fixture = FIXTURE) {
+  const handle = await startMock(extraArgs, fixture);
   process.env.VERSE8_AGENT8_BACKEND_URL = `http://127.0.0.1:${handle.port}`;
   process.env.VERSE8_ACCESS_TOKEN = "test-token-xyz";
   try {
@@ -129,6 +130,19 @@ before(() => {
   git("-C", work, "checkout", "-q", "-b", "develop");
   git("-C", work, "-c", "user.email=t@verse8.io", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
   git("clone", "-q", "--bare", work, FIXTURE);
+
+  // The same, with a committed AGENTS.md whose verse8-mcp markers are broken
+  // (end before start) and no CLAUDE.md.
+  const work2 = path.join(STATE_DIR, "work-agents");
+  git("init", "-q", work2);
+  git("-C", work2, "checkout", "-q", "-b", "develop");
+  fs.writeFileSync(
+    path.join(work2, "AGENTS.md"),
+    "# Game\n<!-- verse8-mcp:end -->\n<!-- verse8-mcp:start -->\n",
+  );
+  git("-C", work2, "add", "AGENTS.md");
+  git("-C", work2, "-c", "user.email=t@verse8.io", "-c", "user.name=t", "commit", "-q", "-m", "init");
+  git("clone", "-q", "--bare", work2, FIXTURE_BROKEN_AGENTS);
 });
 
 beforeEach(() => {
@@ -217,6 +231,23 @@ test("resolveProjectRef: malformed input → invalid_input without echoing crede
 // ---------------------------------------------------------------------------
 // runOpenProject against the mock backend
 // ---------------------------------------------------------------------------
+
+// #74: what the attach step did to AGENTS.md / CLAUDE.md, including why it
+// left one alone, is in the open result, not dropped.
+test("open: the attach step's agents-doc outcome and warning reach the result", async () => {
+  await withMock(
+    [],
+    async () => {
+      const targetDir = mkTmp();
+      const r = await runOpenProject({ project: "someone/broken-agents", targetDir });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.equal(r.agentsDoc.status, "skipped-existing");
+      assert.deepEqual(r.agentsDoc.files, { "AGENTS.md": "malformed-section", "CLAUDE.md": "not-created" });
+      assert.match(r.agentsDoc.warning, /AGENTS\.md: its verse8-mcp section markers are broken/);
+    },
+    FIXTURE_BROKEN_AGENTS,
+  );
+});
 
 test("open happy path: token GET+POST once, no project creation, clone + attach", async () => {
   await withMock([], async () => {

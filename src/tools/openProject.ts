@@ -17,6 +17,7 @@ import {
   type CloneAndAttachResult,
   type GrantCloneAccessResult,
 } from "./projectClone.js";
+import type { AgentsDocReport } from "./attach.js";
 
 /**
  * `verse8_open_project` — bring an existing Verse8 game that is not cloned
@@ -167,6 +168,8 @@ export type OpenProjectResult =
       gitUrl: string;
       branch: string;
       tokenExpiresAt?: string;
+      /** AGENTS.md / CLAUDE.md outcome of the attach step (#74). */
+      agentsDoc: AgentsDocReport;
       webEditor: { url: string };
       nextCallRequires: { projectDir: string };
     }
@@ -274,6 +277,7 @@ export async function runOpenProject(
       gitUrl: access.gitUrl ?? "",
       branch: cloned.branch,
       tokenExpiresAt: access.tokenExpiresAt,
+      agentsDoc: cloned.agentsDoc,
       webEditor: { url: buildWebEditorLink(projectPath).url },
       nextCallRequires: { projectDir: cloned.projectDir },
     };

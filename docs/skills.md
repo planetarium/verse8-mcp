@@ -9,6 +9,31 @@
 
 `verse8_attach` 시 (그리고 `verse8_new_project_confirm`·`verse8_open_project`의 마지막 단계로) **이 프로젝트에 해당하는** 스킬이 `<projectDir>/.claude/skills/<name>/SKILL.md`에 복사되어 Claude Code가 자동 로드합니다. 다른 호스트(Codex, Cursor, opencode, …)는 같은 목록을 `AGENTS.md` / `CLAUDE.md`에 splice된 동적 `## Available Verse8 skills` 카탈로그로 보고, `resources/read verse8://skill/<name>/SKILL.md`로 내용을 가져올 수 있습니다. MCP 리소스 목록 자체는 게이트 없이 번들된 스킬 전부를 노출합니다.
 
+### Managed section
+
+The catalog lives in a **managed section** between a `<!-- verse8-mcp:start … -->` line and a `<!-- verse8-mcp:end -->` line. Every attach rewrites those two lines and what is between them (`src/prompts/agentsDocBlock.ts`). Without `overwriteAgentsDoc`, it changes text outside the section in only three cases, each listed below: it puts a blank line before a section it appends, it removes the unmarked catalog an older verse8-mcp wrote into a doc before #74 (the one exception to "nothing outside the section changes", so the catalog is not listed twice), and it creates a missing `AGENTS.md` / `CLAUDE.md`. Per-file results are in `installed.agentsDocFiles` (and in `agentsDoc` of `verse8_new_project_confirm` / `verse8_open_project`); anything attach had to leave alone is explained in `installed.agentsDocWarning` (`agentsDoc.warning`).
+
+- Neither file exists: both get the full verse8 template, with the section right after the template's rules, ahead of its two rare-case notes (preview upload, VX Shop).
+- A file exists (the `AGENTS.md` of the web 3D templates `basic-3d` and `basic-3d-*`, or one the user wrote): with no section yet, attach appends one at the end, after a blank line if the file does not already end in one — the file's own text is not changed. With a section, attach refreshes it in place and changes nothing outside it. Either way it uses the file's own line endings (LF or CRLF) and keeps a UTF-8 byte-order mark. Unless the file is the verse8 template, the section starts with a short set of verse8 rules (bootstrap, checkpoint, preview, deploy) for agents that have the verse8-mcp tools, because the templates list `bun run dev` as their dev command.
+- Only one file exists: attach creates the missing one as a copy of the other when that one is current or could be updated (Claude Code reads only `CLAUDE.md`). A `CLAUDE.md` that only imports `@AGENTS.md` is left as is (`imports-agents`), and a missing `AGENTS.md` next to it gets the full template.
+- These files are left as is and reported, and none of them is used as the source of a copy (`not-created`):
+  - one marker without the other, more than one of either, or the end before the start (`malformed-section`);
+  - a skills list (`## Available Verse8 skills`) outside any section that attach cannot safely replace (`legacy-catalog`) — for example a section whose two marker lines were deleted, which would otherwise be listed twice;
+  - a doc that ends inside an unclosed fenced code block, where an appended section would be code (`unclosed-code-block`);
+  - read-only and out of date (`unwritable`; a read-only doc that is already current is `unchanged` and can be copied), not a readable file (`unreadable`), or not UTF-8 text such as UTF-16 or CP949 (`not-utf8` — rewriting it would garble its text);
+  - a link that leads outside the project, into its `.git` folder, or to a file that is not an `AGENTS.md` / `CLAUDE.md` such as `.verse8/token`, `.env` or `package.json` (`refused-link`): it is not even read (INV-14), and the rest of attach still runs;
+  - a link to a file that does not exist (`dangling-link`) — unless it points at the other agents doc, which attach writes and the link then follows.
+
+  Markers count only outside fenced code blocks, which open and close the CommonMark way (same character, at least as long).
+- A doc written before #74 (the full template with an unmarked `## Available Verse8 skills`):
+  - its old catalog (heading, one intro paragraph, the table) is removed and the section is put where a fresh template has it — after the `## If you are not sure this project is attached` section, before the next heading (or at the end) (`section-migrated`);
+  - the text after the table, up to `## If you are not sure this project is attached`, goes too only when it is exactly today's plugin instructions. Otherwise it stays where it was (only the blank lines between the old table and it are dropped), with a warning to review it.
+  - An old catalog that does not have that shape (the user wrote inside it) is left alone (`legacy-catalog`), with a warning.
+  - Every attached project's committed doc therefore changes on its first attach after this release, and the change shows up in the next checkpoint.
+- `overwriteAgentsDoc: true` replaces both files with the full template, except a doc that attach cannot safely write (read-only, not a file, a refused or broken link), which keeps its per-file status. `agentsDoc` is `overwritten` only when something was written.
+
+The section is refreshed whenever `verse8_attach` runs (or a project is created or opened) — nothing re-runs attach on a project that is already attached, so after a server upgrade or an agent8-skills sync it stays as it was until the next attach, and that attach's change shows up in the next checkpoint. The section grows with the project's stack, and a host that reads only the first 32 KiB (Codex `project_doc_max_bytes`) cuts the end of the file. In the verse8 template only the rules come before the section, so as little as possible pushes the plugin rules (and their P0 rules) toward that cut; the two rare-case notes after it (preview upload, VX Shop) are what a cut drops first. In other docs attach appends the section at the end. After that, attach refreshes the section wherever it is, so text someone later puts after it can be cut, and a file whose own text is already close to 32 KiB pushes the section past that limit. Within the section the rules come first. The section carries the `verse8-mcp` signature, so a project whose only agents doc was a template's counts as attached after attach.
+
 각 파일 끝의 `<!-- verse8-skill-hash: <sha256> -->` 마커가 사용자 편집을 감지합니다. 해시가 어긋나면 "사용자가 소유한 파일"로 간주되어 re-attach 시 byte-identical하게 보존됩니다. `overwriteAllSkills: true`는 re-copy를 강제. `pruneOrphanedSkills: true`는 더 이상 번들되지 않으면서 *우리 해시 마커가 편집되지 않은 채 남은* `.claude/skills/<name>/SKILL.md`를 지우고, 그 폴더는 비었을 때만 지웁니다 — 사용자 작성 디렉터리(마커 없음)와 폴더 안의 다른 파일은 절대 건드리지 않습니다. attach가 중간 단계에서 실패하면 그 실행이 바꾼 파일만 되돌립니다: 덮어쓰거나 지운 `SKILL.md`는 이전 바이트와 파일 모드 그대로 복원하고, 스킬 폴더는 그 실행이 새로 만든 경우에만 지웁니다.
 
 ## 플러그인 활성화 (requiresPackage)
@@ -21,7 +46,7 @@
 - `package.json`이 없거나 파싱되지 않으면 의존성 집합은 비어 있는 것으로 봅니다(패키지 스코프 플러그인은 모두 비활성).
 - 최상위 `skills/<name>.md`와 코어 스킬은 항상 활성.
 
-활성 플러그인의 스킬만 설치·카탈로그에 올리고, 활성 플러그인의 `instructions/AGENTS.md`는 플러그인 이름 순으로 카탈로그 뒤에 합성됩니다(AGENTS.md를 새로 쓰거나 `overwriteAgentsDoc: true`일 때). 비활성 플러그인의 스킬 중 우리 해시 마커가 그대로인 `.claude/skills/<name>/SKILL.md`는 플래그와 관계없이 지워지고(`installed.skills.deactivated`), 사용자가 편집했거나 직접 만든 파일은 남습니다. 판정 결과는 `installed.skillPlugins`(`dependencies` 출처, `active[]`·`inactive[]`와 사유)로 돌려줍니다. 의존성을 추가한 뒤에는 `verse8_attach`를 다시 실행해야 반영됩니다.
+활성 플러그인의 스킬만 설치·카탈로그에 올리고, 활성 플러그인의 `instructions/AGENTS.md`는 플러그인 이름 순으로 카탈로그 뒤에 합성됩니다(on every attach, in the managed section above). 비활성 플러그인의 스킬 중 우리 해시 마커가 그대로인 `.claude/skills/<name>/SKILL.md`는 플래그와 관계없이 지워지고(`installed.skills.deactivated`), 사용자가 편집했거나 직접 만든 파일은 남습니다. 판정 결과는 `installed.skillPlugins`(`dependencies` 출처, `active[]`·`inactive[]`와 사유)로 돌려줍니다. 의존성을 추가한 뒤에는 `verse8_attach`를 다시 실행해야 반영됩니다.
 
 ## 스킬 병합 우선순위
 
