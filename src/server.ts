@@ -73,8 +73,10 @@ import {
   callImageTool,
   discoverImageTools,
   cachedProxiedTool,
-  discoveryRejectedToken,
+  listProxiedTools,
+  staleTokenError,
   probeProxiedTools,
+  type ProxiedTool,
   type UpstreamTool,
 } from "./proxy/forward.js";
 import { splitProjectDirArg, upstreamDefinesProjectDir, withProjectDirParam } from "./proxy/projectDirArg.js";
@@ -621,9 +623,19 @@ export function createServer(): Server {
       //    (probeProxiedTools), which changes no shared state. Only when the
       //    probe shows the value is ours is it committed to the cache; if the
       //    value is the upstream's the probe is dropped: it changes neither
-      //    this call's token and result nor the shared tool cache and
-      //    refusals. (Resolving that folder's token still registers the
+      //    this call's token and result nor the shared tool cache.
+      //    (Resolving that folder's token still registers the
       //    folder for verse8_logout, as any token lookup does.)
+      //  - before every send, callProxiedTool resolves the call's token again
+      //    (currentToken below): a call whose token changed while it waited
+      //    (re-login, logout, a token file) is not sent — token_changed, or
+      //    not_logged_in — even if a listing with the new token has refilled
+      //    the tool's owner meanwhile;
+      //  - matched, but an evict or reset dropped the tool's owner before the
+      //    call went out: callProxiedTool looks at the matched service only
+      //    (its cache, else one listing with the call's token) and runs the
+      //    call there; that call never evicts or fills the shared cache or
+      //    the tool owners.
       // Where the call is logged follows one decision, `ownedBy`: the local
       // projectDir once the schema shows the value is ours, else the cwd.
       const ownedBy = (s: { projectDir: string | undefined }): void => {
@@ -661,18 +673,23 @@ export function createServer(): Server {
       }
       if (!listAuth.token) return notLoggedIn(listAuth);
 
-      const imageTools = await discoverImageTools(listAuth.token);
-      let match = imageTools.find((t) => t.name === name);
+      const listing = await listProxiedTools(listAuth.token);
+      let match: ProxiedTool | undefined = listing.tools.find((t) => t.name === name);
       let rejected = "";
       if (!match) {
         // The name may be missing only because the asset services refused
-        // the token while listing their tools: then say which token. Read
-        // now — a second listing that fills the cache drops the refusal.
+        // the token while listing their tools: then say which token, and try
+        // the projectDir's token below. Taken from this listing's own answer,
+        // so neither a second listing that fills the cache, nor a reset that
+        // drops the record, nor tools the listing found in the current cache
+        // for another service hides it.
         const { token: listToken, ...listWhere } = listAuth;
-        const listRefused = !!listToken && discoveryRejectedToken(listToken);
+        const listRefused = listing.refused;
         rejected = listRefused
           ? ` The asset services refused the token while listing their tools (HTTP 401). ${rejectedTokenHint(listWhere)}`
-          : "";
+          : listing.failed
+            ? " Some asset services could not be listed just now; calling again may work."
+            : "";
         if (listRefused && !cached && rawProjectDir !== undefined && listAuth === cwdAuth) {
           const local = projectToken(rawProjectDir);
           // Same token as the cwd's (e.g. VERSE8_ACCESS_TOKEN): a second listing could only repeat the refusal.
@@ -716,6 +733,14 @@ export function createServer(): Server {
       if (!auth.token) return notLoggedIn(auth);
       const { token: authToken, ...tokenWhere } = auth;
       const token = authToken as string;
+      // The token was resolved before the listing wait: if a re-login, logout
+      // or token file change happened meanwhile, neither the top-up (for the
+      // previous login) nor the call goes out.
+      const currentToken = () => resolveTokenForCall(split.projectDir, cwd).token;
+      if (isAssetGenerationTool(name)) {
+        const stale = staleTokenError(token, currentToken());
+        if (stale) return { content: jsonContent({ error: stale.error, hint: stale.hint }), isError: true };
+      }
       const topupLine = isAssetGenerationTool(name)
         ? await topupJamCreditBeforeGeneration(split.projectDir ?? cwd, token, extra.signal)
         : null;
@@ -743,7 +768,12 @@ export function createServer(): Server {
       };
 
       const resp = await dispatchTool(name, () =>
-        callImageTool(name, split.forwardArgs, token),
+        callImageTool(name, split.forwardArgs, token, {
+          serviceUrl: match.serviceUrl,
+          signal: extra.signal,
+          // Read afresh (not the cached resolution above) before every send and listing for the call.
+          currentToken,
+        }),
       );
       if (!resp.ok) {
         const status = Number(/^upstream_http_(\d+)$/.exec(resp.error)?.[1] ?? 0);
