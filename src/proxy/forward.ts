@@ -36,7 +36,10 @@ interface ServiceCacheEntry {
  * Everything known about one asset service's tool list, keyed by resolved URL
  * (so env overrides are honored). This is the single source for the listing
  * cache, the tokens it refused and the listings in flight; only
- * `applyListing` (and the explicit evict / reset) changes it.
+ * `applyListing` (and the explicit evict / reset) changes it. An evict or
+ * reset drops the record and the next listing starts a new one; a listing
+ * keeps writing to the record it started on, so one that was already under
+ * way can no longer reach the new record.
  */
 interface ServiceState {
   /** The last good listing: set only from a real tool array, never cleared by a failure. */
@@ -134,12 +137,22 @@ type ListingOutcome =
  *  4. Refusals: a 401 records this token while the cache is empty; filling
  *     the cache drops them all (the tools are known again); any other failure
  *     drops this token's (its latest answer is no longer "refused").
+ *  5. The outcome goes to `state`, the record the listing started on — never
+ *     to a record an evict or reset made after it started, so an older
+ *     listing cannot fill (or record a refusal on) the newer record ahead of
+ *     the listing started for it. A record that was dropped meanwhile still
+ *     answers its own caller, but it never fills `toolOwner`;
+ *     `callProxiedTool` lists again for a name left without an owner.
  * Listings made without knowing whose `projectDir` they serve go through
  * `probeProxiedTools`, which reaches this function only when the caller
  * commits.
  */
-function applyListing(service: ResolvedService, token: string, outcome: ListingOutcome): UpstreamTool[] {
-  const state = stateOf(service.url);
+function applyListing(
+  state: ServiceState,
+  service: ResolvedService,
+  token: string,
+  outcome: ListingOutcome,
+): UpstreamTool[] {
   const key = tokenKey(token);
   if (outcome.kind === "tools") {
     if (!state.cache) {
@@ -150,8 +163,10 @@ function applyListing(service: ResolvedService, token: string, outcome: ListingO
         serviceKey: service.key,
         timeoutMs: service.timeout,
       };
-      for (const t of outcome.tools) {
-        if (!toolOwner.has(t.name)) toolOwner.set(t.name, service.url);
+      if (services.get(service.url) === state) {
+        for (const t of outcome.tools) {
+          if (!toolOwner.has(t.name)) toolOwner.set(t.name, service.url);
+        }
       }
     }
     state.refused.clear();
@@ -234,7 +249,7 @@ async function discoverServiceTools(
   const inFlight = state.inFlight.get(key);
   if (inFlight) return inFlight;
   const task = listService(service, token)
-    .then((outcome) => applyListing(service, token, outcome))
+    .then((outcome) => applyListing(state, service, token, outcome))
     .finally(() => {
       // Only this attempt's own entry (an evict may have replaced the map's content).
       if (state.inFlight.get(key) === task) state.inFlight.delete(key);
@@ -283,6 +298,8 @@ function annotate(results: Array<{ service: ResolvedService; tools: UpstreamTool
  * serves, which only its result can tell. Cached services answer from the
  * cache. `commit()` hands the outcomes to `applyListing` — call it only once
  * the listing is known to be the caller's own; otherwise drop the result.
+ * Like any listing, a committed outcome goes to the record its listing
+ * started on (rule 5).
  */
 export async function probeProxiedTools(
   token: string,
@@ -290,8 +307,10 @@ export async function probeProxiedTools(
   const enabled = resolveMcpServices().services.filter((s) => s.enabled);
   const outcomes = await Promise.all(
     enabled.map(async (service) => {
-      const cache = cachedEntry(service.url);
-      return { service, outcome: cache ? null : await listService(service, token) };
+      // The record this listing starts on (an empty record reads the same as none).
+      const state = stateOf(service.url);
+      if (state.cache) return { service, state, outcome: null };
+      return { service, state, outcome: await listService(service, token) };
     }),
   );
   const tools = annotate(
@@ -304,7 +323,7 @@ export async function probeProxiedTools(
     tools,
     refused: outcomes.some(({ outcome }) => outcome?.kind === "refused"),
     commit: () => {
-      for (const { service, outcome } of outcomes) if (outcome) applyListing(service, token, outcome);
+      for (const { service, state, outcome } of outcomes) if (outcome) applyListing(state, service, token, outcome);
     },
   };
 }
@@ -394,8 +413,9 @@ async function postToolsCall(
 
 /**
  * Forward a `tools/call` to whichever service owns `name`. Returns the raw
- * JSON-RPC result envelope. If the tool name wasn't discovered from any
- * enabled service, returns an `unknown_tool` error.
+ * JSON-RPC result envelope. A name without an owner is listed once more with
+ * `token`; if no enabled service lists it then, returns an `unknown_tool`
+ * error.
  *
  * Retries ONCE on an "expired session" signal: evicts the cached session,
  * re-runs discovery (initialize → notifications/initialized → tools/list)
@@ -416,7 +436,14 @@ export async function callProxiedTool(
       serviceKey?: string;
     }
 > {
-  const url = toolOwner.get(name);
+  let url = toolOwner.get(name);
+  if (!url) {
+    // An evict or reset while the caller waited (e.g. for a jam top-up) may
+    // have dropped the owner its own listing saw: list once more with this
+    // token before calling the name unknown (cached services send nothing).
+    await discoverAllProxiedTools(token);
+    url = toolOwner.get(name);
+  }
   if (!url) {
     return {
       ok: false,
