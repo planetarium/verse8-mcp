@@ -641,3 +641,30 @@ linkTest("runDeploy buildFrom:head: when the copy back is skipped after a finish
   assert.doesNotMatch(warning, /re-run/);
   assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
 });
+
+// The other side of the copy back: the upload step (which runs project code)
+// leaves the clean checkout's .deployed as something that is not a regular
+// file. It is not read, and — the upload being done — the warning must not
+// be the refusal text of a deploy that has not run ("…, then re-run").
+for (const [what, kind, leave] of [
+  ["a link", "is a link", (outside) => `fs.rmSync(".deployed", { force: true }); fs.symlinkSync(${JSON.stringify(outside)}, ".deployed");`],
+  ["a folder", "is not a regular file", () => 'fs.rmSync(".deployed", { force: true }); fs.mkdirSync(".deployed");'],
+]) {
+  // INV-18: .deployed is a regular file before a deploy rewrites it
+  linkTest(`runDeploy buildFrom:head: the upload step leaves ${what} as the checkout's .deployed → not read, and the warning does not ask for another deploy`, async () => {
+    const dir = deployableProject();
+    const outside = outsideFile();
+    const LOCAL = JSON.stringify({ "index.html": "local" });
+    fs.writeFileSync(path.join(dir, ".deployed"), LOCAL);
+    const { result, deployRan } = await withFakeTools(() => deploy(dir, { buildFrom: "head" }), { deploy: leave(outside) });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(deployRan, true);
+    const warning = result.warnings.find((w) => w.includes("could not copy .deployed back"));
+    assert.ok(warning, JSON.stringify(result.warnings));
+    assert.ok(warning.includes(`.deployed in the clean checkout ${kind}, so it was not read`), warning);
+    assert.match(warning, /do not deploy again because of this warning/);
+    assert.doesNotMatch(warning, /re-run/);
+    assert.equal(fs.readFileSync(path.join(dir, ".deployed"), "utf8"), LOCAL, "the project's .deployed is as it was");
+    assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
+  });
+}
