@@ -4,7 +4,7 @@
 //   1. installCommand (default `bun update`) — always
 //   2. If gameserver detected:
 //        - npx -y @agent8/gameserver-node build
-//        - npx -y @agent8/deploy --preview
+//        - @agent8/deploy --preview (verse8-mcp's own copy, run by node)
 //
 // Detection: server.ts, server.js, or server/ directory at projectDir root.
 // Failure of any step aborts the preview with `preflight_failed`.
@@ -22,6 +22,7 @@ import {
   runPreview,
 } from "../../dist/tools/preview.js";
 import { unsafeShellTokens } from "../../dist/util/shellArgv.js";
+import { fakeDeployCli } from "./_fakeDeployCli.mjs";
 
 function tmp() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "verse8-preflight-"));
@@ -132,10 +133,13 @@ test("buildPreflightSteps: gameserver project → install + build + deploy (3 st
   assert.equal(steps[1].args[0], "-y");
   assert.match(steps[1].args[1], /^@agent8\/gameserver-node(@.+)?$/);
   assert.equal(steps[1].args[2], "build");
-  assert.equal(steps[2].cmd, "npx");
-  assert.equal(steps[2].args[0], "-y");
-  assert.match(steps[2].args[1], /^@agent8\/deploy(@.+)?$/);
-  assert.equal(steps[2].args[2], "--preview");
+  // The deploy step is not an npx call: node runs verse8-mcp's own copy of
+  // the CLI, at one exact version, without a shell.
+  assert.equal(steps[2].cmd, process.execPath);
+  assert.equal(steps[2].direct, true);
+  assert.equal(steps[2].args[0], fakeCli.script, "this file's stand-in for that copy");
+  assert.equal(steps[2].args[1], "--preview");
+  assert.match(steps[2].command, /^@agent8\/deploy@\d+\.\d+\.\d+ --preview$/);
 });
 
 test("buildPreflightSteps: only the preview deploy step gets V8_ACCESS_TOKEN", () => {
@@ -316,7 +320,8 @@ test("runPreview: skipPreflight: true bypasses preflight entirely", async () => 
 // runPreview integration — the preview deploy gets the stored login
 // ------------------------------------------------------------------
 
-// A fake `npx` first on PATH records, per step, only whether the token
+// A fake `npx` first on PATH (the gameserver build) and a fake deploy CLI in
+// place of verse8-mcp's own copy record, per step, only whether the token
 // variables are set — never their values.
 function withFakeNpx(dir) {
   const binDir = path.join(dir, "_bin");
@@ -326,19 +331,33 @@ function withFakeNpx(dir) {
     path.join(binDir, "npx"),
     [
       "#!/bin/sh",
-      'case "$2" in @agent8/deploy*) name=deploy ;; *) name=build ;; esac',
       'if [ "$V8_ACCESS_TOKEN" = "dummy-preview-token" ]; then v8=match; elif [ -n "$V8_ACCESS_TOKEN" ]; then v8=other; else v8=absent; fi',
       'if [ -n "$VERSE8_ACCESS_TOKEN" ]; then verse8=present; else verse8=absent; fi',
-      'echo "$name v8=$v8 verse8=$verse8" >> "$PREVIEW_PF_RECORD"',
-      // PREVIEW_PF_ECHO=ok|fail makes the deploy step echo the token, like a
-      // server.js that logs its env would.
-      'if [ "$name" = deploy ] && [ -n "$PREVIEW_PF_ECHO" ]; then echo "leak $V8_ACCESS_TOKEN"; echo "leak $V8_ACCESS_TOKEN" >&2; if [ "$PREVIEW_PF_ECHO" = fail ]; then exit 1; fi; fi',
+      'echo "build v8=$v8 verse8=$verse8" >> "$PREVIEW_PF_RECORD"',
       "",
     ].join("\n"),
     { mode: 0o755 },
   );
   return { binDir, record };
 }
+
+// The deploy CLI for every test in this file. It does nothing unless
+// PREVIEW_PF_RECORD is set. PREVIEW_PF_ECHO=ok|fail makes it echo the token,
+// like a server.js that logs its env would.
+const fakeCli = fakeDeployCli(
+  [
+    "const tok = process.env.V8_ACCESS_TOKEN;",
+    'const v8 = tok === "dummy-preview-token" ? "match" : tok ? "other" : "absent";',
+    'const verse8 = process.env.VERSE8_ACCESS_TOKEN ? "present" : "absent";',
+    "if (process.env.PREVIEW_PF_RECORD) fs.appendFileSync(process.env.PREVIEW_PF_RECORD, `deploy v8=${v8} verse8=${verse8}\\n`);",
+    "if (process.env.PREVIEW_PF_ECHO) {",
+    '  console.log("leak " + tok);',
+    '  console.error("leak " + tok);',
+    '  if (process.env.PREVIEW_PF_ECHO === "fail") process.exit(1);',
+    "}",
+  ].join("\n"),
+);
+after(() => fakeCli.restore());
 
 function envSnapshot(keys) {
   const saved = {};
@@ -473,10 +492,14 @@ for (const mode of ["ok", "fail"]) {
 // Windows: npx is a .cmd shim, so preflight steps run through the shell
 // (stepsUseShell / unsafeShellTokens are covered in shellArgv.test.mjs)
 // ------------------------------------------------------------------
-test("the steps verse8_preview builds itself are plain argv under a shell", () => {
-  for (const step of buildPreflightSteps("bun update", true, { baseEnv: {}, token: "tok" })) {
+test("the steps verse8_preview builds itself are plain argv under a shell; the deploy step runs without one", () => {
+  const steps = buildPreflightSteps("bun update", true, { baseEnv: {}, token: "tok" });
+  for (const step of steps.slice(0, -1)) {
+    assert.equal(step.direct, undefined, step.command);
     assert.deepEqual(unsafeShellTokens([step.cmd, ...step.args]), [], step.command);
   }
+  // node itself with a script path — both may hold blanks (`C:\Program Files`).
+  assert.equal(steps[steps.length - 1].direct, true);
 });
 
 test(

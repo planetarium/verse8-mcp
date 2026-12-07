@@ -6,12 +6,14 @@
 // lists them. Default "workingTree" keeps the old behavior plus a warning
 // for paths missing from the commit when the build starts.
 
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+
+import { fakeDeployCli } from "./_fakeDeployCli.mjs";
 
 import {
   createCleanCheckout,
@@ -184,10 +186,16 @@ test("runDeploy dryRun buildFrom:head → plan shows the clean checkout instead 
   }
 });
 
-// ── Full (non-dryRun) runDeploy against fake `bun` / `npx` ────────────────
+// ── Full (non-dryRun) runDeploy against fake `bun` / `npx` / deploy CLI ───
+
+const fakeClis = [];
+after(() => {
+  for (const cli of fakeClis) cli.restore();
+});
 
 /**
- * Fake toolchain first on PATH. `bun run build` writes dist/index.html with
+ * Fake toolchain first on PATH, plus a fake deploy CLI in place of
+ * verse8-mcp's own copy. `bun run build` writes dist/index.html with
  * the game.js it sees (and whether other.js exists), then — as another
  * session would during a minutes-long build — commits a new game.js in the
  * real project, moving HEAD. The `@agent8/deploy --prod` step saves the
@@ -209,10 +217,10 @@ function fakeToolchain(realDir) {
     '  g("commit", "-q", "-m", "another session");',
     "}",
   ].join("\n");
-  const npxJs = [
-    'const fs = require("fs"); const path = require("path");',
-    `if (process.argv.includes("--prod")) fs.copyFileSync(path.join("dist", "index.html"), ${JSON.stringify(uploaded)});`,
-  ].join("\n");
+  const npxJs = "// the gameserver build: nothing to do";
+  fakeClis.push(
+    fakeDeployCli(`if (process.argv.includes("--prod")) fs.copyFileSync(path.join("dist", "index.html"), ${JSON.stringify(uploaded)});`),
+  );
   for (const [name, js] of [["bun", bunJs], ["npx", npxJs]]) {
     fs.writeFileSync(path.join(bin, `${name}.cjs`), js);
     fs.writeFileSync(path.join(bin, name), `#!/bin/sh\nexec node "$(dirname "$0")/${name}.cjs" "$@"\n`, { mode: 0o755 });

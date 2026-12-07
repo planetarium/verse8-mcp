@@ -45,7 +45,7 @@ Once you are signed in, the server lists its tools at the start of every session
 
 - `npx -y @verse8/mcp@<pinned version>` from the npm registry.
 - In a Verse8 project: `git` (commit, push to `gitlab.verse8.io`), the project's package manager (`bun update` by default), `bun run dev` for previews, and `bun run build` for deploys.
-- On every deploy, `npx -y @agent8/deploy` uploads the built game; for projects with a game server, `npx -y @agent8/gameserver-node` builds the server code first.
+- On every deploy, `@agent8/deploy` (installed with `@verse8/mcp` at one exact version, and run from that install) uploads the built game; for projects with a game server, `npx -y @agent8/gameserver-node` builds the server code first.
 
 **Changes in your project**
 

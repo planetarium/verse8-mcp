@@ -19,6 +19,7 @@ import {
   type VerseSourceDifference,
 } from "../context/envFile.js";
 import { loadToken } from "../context/token.js";
+import { deployCliCommand } from "../util/deployCli.js";
 import { resolveAgent8Pin } from "../util/gameserverPin.js";
 import { stepsUseShell, unsafeShellTokens } from "../util/shellArgv.js";
 import {
@@ -35,6 +36,7 @@ import {
   DeployInputError,
   assertDeployInputsTrusted,
   deployInputProblem,
+  deployCliScript,
   deployedFileProblem,
   readDeployEndpoint,
   writeDeployedFile,
@@ -476,6 +478,8 @@ interface PreflightSpec {
   cmd: string;
   args: string[];
   env: NodeJS.ProcessEnv;
+  /** `cmd` is an executable path, started without a shell on every platform. */
+  direct?: true;
 }
 
 export function buildPreflightSteps(
@@ -517,8 +521,12 @@ export function buildPreflightSteps(
     // values go in as flags and the upload lands where the client looks.
     steps.push({
       command: previewDeployCommand(opts.target),
-      cmd: "npx",
-      args: ["-y", resolveAgent8Pin("deploy").nameArg, "--preview", ...previewTargetArgs(opts.target)],
+      // verse8-mcp's own copy of the CLI, run by this node — not `npx` in the
+      // project folder, which would prefer a package the project ships.
+      // INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+      cmd: process.execPath,
+      args: [deployCliScript(), "--preview", ...previewTargetArgs(opts.target)],
+      direct: true,
       // The deploy CLI authenticates preview uploads with V8_ACCESS_TOKEN;
       // only this step sees it (install/build run third-party code), as in
       // verse8_deploy.
@@ -732,7 +740,7 @@ function previewTargetArgs(target: PreviewDeployTarget | undefined): string[] {
 }
 
 function previewDeployCommand(target?: PreviewDeployTarget): string {
-  return ["npx", "-y", resolveAgent8Pin("deploy").nameArg, "--preview", ...previewTargetArgs(target)].join(" ");
+  return deployCliCommand(["--preview", ...previewTargetArgs(target)]);
 }
 
 /**
@@ -993,10 +1001,11 @@ function runPreflightSteps(
   // before any of it reaches a result or hint.
   const maskedTail = (s: string) => tail(token ? s.split(token).join("[REDACTED]") : s);
   const completed: PreflightStepResult[] = [];
-  // npx is a .cmd shim on Windows, so the steps run through the shell there
-  // (the gameserver build failed with `spawnSync npx ENOENT` without it).
-  const shell = stepsUseShell();
   for (const [index, step] of steps.entries()) {
+    // npx is a .cmd shim on Windows, so the steps run through the shell there
+    // (the gameserver build failed with `spawnSync npx ENOENT` without it).
+    // The deploy step is node itself with a script path: no shell.
+    const shell = stepsUseShell() && !step.direct;
     if (beforeDeploy && index === steps.length - 1) {
       try {
         beforeDeploy();

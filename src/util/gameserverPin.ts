@@ -2,8 +2,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Pin resolution for @agent8 packages in preview preflight (M4.2).
+// Pin resolution for the @agent8 packages preview and deploy run with `npx`
+// (M4.2) — today `@agent8/gameserver-node`, the game server build.
 // Precedence: VERSE8_GAMESERVER_BUILD_PIN env > package.json verse8.gameserverPin > unpinned.
+// `@agent8/deploy` is not one of them: it gets the login token, so it is a
+// dependency at one exact version, run from verse8-mcp's own install
+// (util/deployCli.ts).
 
 export type GameserverPinMap = Record<string, string>;
 

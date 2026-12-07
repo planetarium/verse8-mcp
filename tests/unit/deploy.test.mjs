@@ -237,7 +237,13 @@ test("buildDeploySteps: token only reaches the @agent8/deploy step; VITE vars re
   assert.equal(commands[0], "bun update");
   assert.equal(commands[1], "bun run build --base ./");
   assert.match(commands[2], /@agent8\/gameserver-node(@\S+)? build$/);
-  assert.match(commands[3], /@agent8\/deploy(@\S+)? --prod --verse 0xabc-1700000000000 --account 0xabc$/);
+  assert.match(commands[3], /^@agent8\/deploy@\d+\.\d+\.\d+ --prod --verse 0xabc-1700000000000 --account 0xabc$/);
+  // Not an npx call: node runs verse8-mcp's own copy of the CLI, without a shell.
+  const upload = steps[3];
+  assert.equal(upload.cmd, process.execPath);
+  assert.equal(upload.direct, true);
+  assert.equal(path.basename(upload.args[0]), "agent8.js");
+  assert.deepEqual(upload.args.slice(1), ["--prod", "--verse", VERSE, "--account", "0xabc"]);
   for (const s of steps.slice(0, -1)) {
     assert.equal(s.env.V8_ACCESS_TOKEN, undefined, `${s.command} must not see the token`);
     assert.equal(s.env.VITE_AGENT8_VERSE, VERSE);
@@ -828,7 +834,7 @@ test("unsafeInstallCommandTokens: plain package-manager argv passes, shell synta
   assert.deepEqual(unsafeInstallCommandTokens("node C:\\Users\\RUNNER~1\\install.cjs"), []);
 });
 
-test("buildDeploySteps: every step is plain argv under a shell", () => {
+test("buildDeploySteps: every step is plain argv under a shell; the upload step runs without one", () => {
   const steps = buildDeploySteps({
     installCommand: "bun update",
     gameserver: true,
@@ -837,9 +843,12 @@ test("buildDeploySteps: every step is plain argv under a shell", () => {
     baseEnv: {},
     token: "t",
   });
-  for (const step of steps) {
+  for (const step of steps.slice(0, -1)) {
+    assert.equal(step.direct, undefined, step.command);
     assert.deepEqual(unsafeShellTokens([step.cmd, ...step.args]), [], step.command);
   }
+  // node itself with a script path — both may hold blanks (`C:\Program Files`).
+  assert.equal(steps[steps.length - 1].direct, true);
 });
 
 test("runDeploy: installCommand with shell syntax → invalid_input before any network call", async () => {

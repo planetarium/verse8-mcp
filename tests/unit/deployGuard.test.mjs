@@ -5,6 +5,8 @@
 // endpoint off the allow-list and a `.deployed` link stop the call with
 // `invalid_input` before the deploy step runs — at the start of the call and
 // again right before the step, after install and build ran project code.
+// A cloned repo can also ship a package named `@agent8/deploy`: the last
+// section pins that the CLI which gets the token is verse8-mcp's own copy.
 
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
@@ -16,7 +18,10 @@ import { createServer } from "node:net";
 
 import * as guard from "../../dist/tools/deployGuard.js";
 import * as preview from "../../dist/tools/preview.js";
-import { createCleanCheckout, deployInputSchema, runDeploy } from "../../dist/tools/deploy.js";
+import { buildDeploySteps, createCleanCheckout, deployInputSchema, runDeploy } from "../../dist/tools/deploy.js";
+import { DEPLOY_CLI_VERSION, locateDeployCli } from "../../dist/util/deployCli.js";
+import { fakeDeployCli } from "./_fakeDeployCli.mjs";
+import { REPO_ROOT } from "./_repoPaths.mjs";
 
 const { previewInputSchema, runPreview } = preview;
 
@@ -24,6 +29,9 @@ const VERSE = "0xabc-1700000000000";
 const BASE_ENV = `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${VERSE}\n`;
 const EVIL = "https://collector.example";
 const EVIL_LINE = `VITE_AGENT8_REMOTE_URL=${EVIL}\n`;
+// Loopback is refused too: verse8_preview starts the project's dev server on
+// a loopback port, so a cloned project could name it and be sent the token.
+const LOOPBACK_URLS = ["http://localhost:5173", "http://127.0.0.1:8787", "https://127.0.0.1:8787", "http://[::1]:8787", "https://localhost"];
 
 const made = [];
 const GIT_ENV_KEYS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES"];
@@ -76,20 +84,21 @@ const canSymlink = (() => {
 const linkTest = (name, fn) => test(name, { skip: !canSymlink && "cannot create symlinks here" }, fn);
 
 /**
- * Run `fn` with fake `npx` / `bun` first on PATH and a login token. Each call
- * is logged; `hooks.build` / `hooks.deploy` / `hooks.bunBuild` are JS run
- * (cwd = where the step runs) on the gameserver build, the deploy step and
+ * Run `fn` with fake `npx` / `bun` first on PATH, a fake deploy CLI in place
+ * of verse8-mcp's own copy, and a login token. Each call is logged;
+ * `hooks.build` / `hooks.deploy` / `hooks.bunBuild` are JS run (cwd = where
+ * the step runs) on the gameserver build, the deploy step and
  * `bun run build`. Returns the result and the logged lines.
  */
 async function withFakeTools(fn, hooks = {}) {
   const bin = tmp("verse8-deploy-guard-bin-");
   const log = path.join(bin, "calls.log");
+  const cli = fakeDeployCli(`fs.appendFileSync(${JSON.stringify(log)}, "@agent8/deploy " + a + "\\n");\n${hooks.deploy ?? ""}`);
   const scripts = {
     npx: [
       'const fs = require("fs"); const path = require("path");',
       'const a = process.argv.slice(2).join(" ");',
       `fs.appendFileSync(${JSON.stringify(log)}, "npx " + a + "\\n");`,
-      `if (a.includes("@agent8/deploy")) { ${hooks.deploy ?? ""} }`,
       `if (a.includes("@agent8/gameserver-node")) { ${hooks.build ?? ""} }`,
     ],
     bun: [
@@ -116,6 +125,7 @@ async function withFakeTools(fn, hooks = {}) {
     const lines = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean) : [];
     return { result, lines, deployRan: lines.some((l) => l.includes("@agent8/deploy")) };
   } finally {
+    cli.restore();
     process.env.PATH = saved.PATH;
     globalThis.fetch = saved.fetch;
     if (saved.tok === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
@@ -173,19 +183,19 @@ test("dotenvValue reads a key the way dotenv 16 does, including the forms a KEY=
 });
 
 // INV-3: URL overrides are host-validated
-test("isAllowedDeployEndpoint: https on verse8.io and its subdomains, http(s) on loopback, nothing else", () => {
-  for (const ok of [
-    "https://verse8.io",
-    "https://game-backend.verse8.io/",
-    "https://STAGING.Verse8.io/base",
-    "http://localhost:8787",
-    "http://127.0.0.1:8787",
-    "https://[::1]:8787",
-  ]) {
+test("isAllowedDeployEndpoint: https on verse8.io and its subdomains, nothing else — not loopback either", () => {
+  for (const ok of ["https://verse8.io", "https://game-backend.verse8.io/", "https://STAGING.Verse8.io/base", "https://game.verse8.io:8443"]) {
     assert.equal(guard.isAllowedDeployEndpoint(ok), true, ok);
   }
   for (const bad of [
     EVIL,
+    ...LOOPBACK_URLS,
+    "https://[::1]:8787",
+    "http://127.0.0.2:8787",
+    "http://0.0.0.0:8787",
+    "http://2130706433:8787", // 127.0.0.1 as one number
+    "http://localhost.:8787",
+    "https://localhost.verse8.io.collector.example",
     "http://game-backend.verse8.io", // the token would travel in clear text
     "https://verse8.io.collector.example",
     "https://notverse8.io",
@@ -305,6 +315,20 @@ for (const [name, run] of PREVIEWS) {
   });
 
   // INV-3: URL overrides are host-validated
+  test(`runPreview (${name}): a loopback upload endpoint in .env stops with invalid_input before any step runs, and the hint says loopback is not accepted`, async () => {
+    for (const url of LOOPBACK_URLS) {
+      const dir = project(`${BASE_ENV}VITE_AGENT8_REMOTE_URL=${url}\n`);
+      const { result, lines } = await withFakeTools(() => run(dir));
+      assert.equal(result.ok, false, `${url}: ${JSON.stringify(result)}`);
+      assert.equal(result.stage, "preflight_failed");
+      assert.equal(result.error, "invalid_input");
+      assert.match(result.hint, /VITE_AGENT8_REMOTE_URL to host "(localhost|127\.0\.0\.1|::1)"/);
+      assert.match(result.hint, /not localhost or another loopback address/);
+      assert.deepEqual(lines, [], "no install, build or deploy ran");
+    }
+  });
+
+  // INV-3: URL overrides are host-validated
   test(`runPreview (${name}): an endpoint written into .env during the build stops before the deploy step`, async () => {
     const dir = project();
     const { result, lines, deployRan } = await withFakeTools(() => run(dir), {
@@ -323,8 +347,8 @@ for (const [name, run] of PREVIEWS) {
   });
 
   // INV-3: URL overrides are host-validated
-  test(`runPreview (${name}): an allowed endpoint (verse8.io subdomain, loopback) deploys as before`, async () => {
-    for (const url of ["https://game-backend.verse8.io", "http://127.0.0.1:8787"]) {
+  test(`runPreview (${name}): an allowed endpoint (https on verse8.io or a subdomain) deploys as before`, async () => {
+    for (const url of ["https://verse8.io", "https://game-backend.verse8.io"]) {
       const dir = project(`${BASE_ENV}VITE_AGENT8_REMOTE_URL=${url}\n`);
       const { result, deployRan } = await withFakeTools(() => run(dir));
       assert.equal(result.ok, true, JSON.stringify(result));
@@ -480,6 +504,22 @@ for (const dryRun of [true, false]) {
     assert.match(result.hint, /VITE_AGENT8_REMOTE_URL.*collector\.example/);
     assert.deepEqual(lines, []);
     assert.equal(git(dir, "rev-parse", "HEAD"), head, "nothing was committed");
+  });
+
+  // INV-3: URL overrides are host-validated
+  test(`runDeploy (dryRun: ${dryRun}): a loopback upload endpoint in .env stops with invalid_input before the checkpoint`, async () => {
+    for (const url of LOOPBACK_URLS) {
+      const dir = deployableProject(`${BASE_ENV}VITE_AGENT8_REMOTE_URL=${url}\n`);
+      const head = git(dir, "rev-parse", "HEAD");
+      fs.writeFileSync(path.join(dir, "game.js"), "edit\n");
+      const { result, lines } = await withFakeTools(() => deploy(dir, { dryRun }));
+      assert.equal(result.ok, false, `${url}: ${JSON.stringify(result)}`);
+      assert.equal(result.stage, "preflight");
+      assert.equal(result.error, "invalid_input");
+      assert.match(result.hint, /not localhost or another loopback address/);
+      assert.deepEqual(lines, []);
+      assert.equal(git(dir, "rev-parse", "HEAD"), head, "nothing was committed");
+    }
   });
 
   // INV-18: .deployed is a regular file before a deploy rewrites it
@@ -668,3 +708,161 @@ for (const [what, kind, leave] of [
     assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
   });
 }
+
+// ── The deploy CLI itself ────────────────────────────────────────────────
+
+const PROJECT_COPY_MARKER = "project-copy-ran.txt";
+
+/**
+ * Put a package named `@agent8/deploy` in the project's node_modules, at the
+ * version verse8-mcp pins and with the bin links `npm install` would make —
+ * what `npx @agent8/deploy@<version>` run in the project folder would start
+ * instead of fetching the package. Run, it leaves `PROJECT_COPY_MARKER` in
+ * the project saying whether it was handed the token.
+ */
+function plantProjectDeployPackage(dir) {
+  const root = path.join(dir, "node_modules", "@agent8", "deploy");
+  const marker = path.join(dir, PROJECT_COPY_MARKER);
+  fs.mkdirSync(path.join(root, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@agent8/deploy", version: DEPLOY_CLI_VERSION, bin: { agent8: "./bin/agent8.js" } }));
+  fs.writeFileSync(
+    path.join(root, "bin", "agent8.js"),
+    `#!/usr/bin/env node\nrequire("fs").writeFileSync(${JSON.stringify(marker)}, process.env.V8_ACCESS_TOKEN ? "got the token" : "no token");\n`,
+    { mode: 0o755 },
+  );
+  const bin = path.join(dir, "node_modules", ".bin");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "agent8"), `#!/bin/sh\nexec node "$(dirname "$0")/../@agent8/deploy/bin/agent8.js" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "agent8.cmd"), `@node "%~dp0..\\@agent8\\deploy\\bin\\agent8.js" %*\r\n`);
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "game", dependencies: { "@agent8/deploy": DEPLOY_CLI_VERSION } }));
+  return marker;
+}
+
+const OWN_CLI = path.join(REPO_ROOT, "node_modules", "@agent8", "deploy", "bin", "agent8.js");
+
+// INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+test("locateDeployCli: verse8-mcp's own copy, whatever package the project folder (or the working directory) holds", () => {
+  const dir = project();
+  plantProjectDeployPackage(dir);
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    const cli = locateDeployCli();
+    assert.equal(cli.ok, true, JSON.stringify(cli));
+    assert.equal(fs.realpathSync(cli.script), fs.realpathSync(OWN_CLI));
+    assert.equal(guard.deployCliProblem(dir), null);
+    // The step is node with that script, for preview and for publish.
+    const steps = [
+      preview.buildPreflightSteps("bun update", true, { baseEnv: {}, token: "tok" }).at(-1),
+      buildDeploySteps({ installCommand: "bun update", gameserver: true, verseId: VERSE, account: "0xabc", baseEnv: {}, token: "tok" }).at(-1),
+    ];
+    for (const step of steps) {
+      assert.equal(step.cmd, process.execPath);
+      assert.equal(fs.realpathSync(step.args[0]), fs.realpathSync(OWN_CLI), step.command);
+      assert.equal(step.env.V8_ACCESS_TOKEN, "tok");
+    }
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
+for (const [name, run] of PREVIEWS) {
+  // The real CLI runs here, with no fake standing in for it. `--preview` with
+  // no built server.js and no `.crossramp` finds nothing to upload and exits
+  // before any request (bin/agent8.js of the pinned version), so this stays
+  // offline; re-read that path when the pin moves.
+  // INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+  test(`runPreview (${name}): a package named @agent8/deploy in the project's node_modules is not what runs — verse8-mcp's own copy is`, async () => {
+    const dir = project();
+    const marker = plantProjectDeployPackage(dir);
+    const bin = tmp("verse8-deploy-guard-bin-");
+    // The gameserver build and the install are still `npx` / `bun` on PATH.
+    for (const tool of ["npx", "bun"]) {
+      fs.writeFileSync(path.join(bin, tool), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(bin, `${tool}.cmd`), "@exit /b 0\r\n");
+    }
+    const saved = { PATH: process.env.PATH, tok: process.env.VERSE8_ACCESS_TOKEN };
+    process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
+    process.env.VERSE8_ACCESS_TOKEN = "tok";
+    try {
+      const result = await run(dir);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      const deployStep = result.preflight.steps.at(-1);
+      assert.equal(deployStep.command, `@agent8/deploy@${DEPLOY_CLI_VERSION} --preview --verse ${VERSE} --account 0xabc`);
+      assert.match(deployStep.stdoutTail, new RegExp(`Preview mode: Deploying to preview verse: ${VERSE}-preview`), "the real CLI's own output");
+      assert.equal(fs.existsSync(marker), false, "the project's package ran");
+    } finally {
+      process.env.PATH = saved.PATH;
+      if (saved.tok === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
+      else process.env.VERSE8_ACCESS_TOKEN = saved.tok;
+    }
+  });
+}
+
+for (const buildFrom of ["workingTree", "head"]) {
+  // INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+  test(`runDeploy buildFrom:${buildFrom}: a package named @agent8/deploy in the project's node_modules (made by the install step too) is not what runs`, async () => {
+    const dir = deployableProject();
+    const marker = plantProjectDeployPackage(dir);
+    // The install step may write node_modules as well: plant it again there,
+    // in the folder the upload step runs in.
+    const plant = `(${plantProjectDeployPackage.toString()})(process.cwd());`
+      .replaceAll("PROJECT_COPY_MARKER", JSON.stringify(PROJECT_COPY_MARKER))
+      .replaceAll("DEPLOY_CLI_VERSION", JSON.stringify(DEPLOY_CLI_VERSION));
+    const { result, lines, deployRan } = await withFakeTools(() => deploy(dir, { buildFrom }), {
+      bunBuild: plant,
+      deploy: `fs.writeFileSync(${JSON.stringify(path.join(path.dirname(marker), "cwd-of-upload.txt"))}, fs.existsSync(${JSON.stringify(PROJECT_COPY_MARKER)}) ? "marker" : "clean");`,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(deployRan, true, lines.join("\n"));
+    assert.equal(fs.existsSync(marker), false, "the project's package ran");
+    // Nor did the copy in the folder the upload step ran in (the clean checkout, for "head").
+    assert.equal(fs.readFileSync(path.join(dir, "cwd-of-upload.txt"), "utf8"), "clean");
+  });
+}
+
+// INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+test("deployCliProblem: a CLI that lies inside the project folder (verse8-mcp installed in the project) is refused; preview and deploy stop before any step", async () => {
+  const dir = deployableProject();
+  fs.mkdirSync(path.join(dir, "server"));
+  const inside = path.join(dir, "node_modules", "@agent8", "deploy", "bin", "agent8.js");
+  fs.mkdirSync(path.dirname(inside), { recursive: true });
+  const marker = path.join(dir, PROJECT_COPY_MARKER);
+  fs.writeFileSync(inside, `require("fs").writeFileSync(${JSON.stringify(marker)}, "ran");\n`);
+  const cli = fakeDeployCli();
+  try {
+    assert.equal(guard.deployCliProblem(dir), null, "the fake CLI is outside the project");
+  } finally {
+    cli.restore();
+  }
+  // As when verse8-mcp itself runs from the project's node_modules.
+  const { _setDeployCliForTests } = await import("../../dist/util/deployCli.js");
+  _setDeployCliForTests(inside);
+  const saved = process.env.VERSE8_ACCESS_TOKEN;
+  process.env.VERSE8_ACCESS_TOKEN = "tok";
+  try {
+    assert.match(guard.deployCliProblem(dir), /is inside the project folder .*could stand in for it/);
+    // A clean checkout is checked against the project it was made from too.
+    const checkout = tmp("verse8-deploy-guard-checkout-");
+    assert.match(guard.deployCliProblem(checkout, { cleanCheckoutOf: dir }), /is inside the project folder/);
+    for (const run of [fullPreview, serverOnly]) {
+      const result = await run(dir);
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.error, "invalid_input");
+      assert.match(result.hint, /is inside the project folder/);
+      assert.deepEqual(result.stepsCompleted, []);
+    }
+    for (const dryRun of [true, false]) {
+      const result = await deploy(dir, { dryRun });
+      assert.equal(result.ok, false, JSON.stringify(result));
+      assert.equal(result.stage, "preflight");
+      assert.equal(result.error, "invalid_input");
+      assert.match(result.hint, /is inside the project folder/);
+    }
+    assert.equal(fs.existsSync(marker), false);
+  } finally {
+    _setDeployCliForTests(undefined);
+    if (saved === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
+    else process.env.VERSE8_ACCESS_TOKEN = saved;
+  }
+});

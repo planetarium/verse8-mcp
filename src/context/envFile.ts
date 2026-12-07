@@ -54,8 +54,8 @@ export interface EnsureVerse8EnvOptions {
  * Parse a .env-style string into a key→value map, reading single-line
  * entries the way dotenv 16 does (Vite and `@agent8/deploy` both parse with
  * it — checked against `@agent8/deploy` 1.5.6, which depends on dotenv
- * ^16.4.7 and reads `.env` and `.agent8.lock` with `dotenv.parse`; the deploy
- * pin is `latest`, so a later release may differ): blank / `#` lines are
+ * ^16.4.7 and reads `.env` and `.agent8.lock` with `dotenv.parse`; that is
+ * the one version verse8-mcp runs, `util/deployCli.ts`): blank / `#` lines are
  * skipped, an `export ` prefix is dropped, a
  * quoted value ends at its closing quote when only blanks or a `#` comment
  * follow it, and any other value ends at the first `#` — so

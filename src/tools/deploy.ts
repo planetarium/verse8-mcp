@@ -17,6 +17,7 @@ import { rejectedTokenHint, resolveToken, type TokenWhere } from "../context/tok
 import { detectVerseProject } from "../context/verseProject.js";
 import { parseV8CommitMessage } from "../format/v8CommitMessage.js";
 import { sanitizeChildEnv } from "../util/childEnv.js";
+import { deployCliCommand } from "../util/deployCli.js";
 import { resolveAgent8Pin } from "../util/gameserverPin.js";
 import { safeErrorHint, safeHint } from "../util/redact.js";
 import { stepsUseShell, unsafeShellTokens } from "../util/shellArgv.js";
@@ -33,7 +34,7 @@ import {
 } from "./preview.js";
 import { confirmGate, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
-import { deployInputProblem, deployedKind, readDeployedFile, writeDeployedFile, type CheckedFolder } from "./deployGuard.js";
+import { deployCliScript, deployInputProblem, deployedKind, readDeployedFile, writeDeployedFile, type CheckedFolder } from "./deployGuard.js";
 
 /**
  * verse8_deploy — publish the project to Verse8 (first deploy or update),
@@ -845,6 +846,8 @@ interface StepSpec {
   cmd: string;
   args: string[];
   env: NodeJS.ProcessEnv;
+  /** `cmd` is an executable path, started without a shell on every platform. */
+  direct?: true;
 }
 
 export function buildDeploySteps(args: {
@@ -875,11 +878,15 @@ export function buildDeploySteps(args: {
       env: args.baseEnv,
     });
   }
-  const deployPin = resolveAgent8Pin("deploy");
+  const uploadArgs = ["--prod", "--verse", args.verseId, "--account", args.account];
   steps.push({
-    command: `npx -y ${deployPin.nameArg} --prod --verse ${args.verseId} --account ${args.account}`,
-    cmd: "npx",
-    args: ["-y", deployPin.nameArg, "--prod", "--verse", args.verseId, "--account", args.account],
+    command: deployCliCommand(uploadArgs),
+    // verse8-mcp's own copy of the CLI, run by this node — not `npx` in the
+    // project folder, which would prefer a package the project ships.
+    // INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+    cmd: process.execPath,
+    args: [deployCliScript(), ...uploadArgs],
+    direct: true,
     // The deploy CLI authenticates uploads with V8_ACCESS_TOKEN; only this
     // step sees it (install/build run third-party code).
     env: { ...args.baseEnv, V8_ACCESS_TOKEN: args.token },
@@ -904,7 +911,8 @@ function runStep(cwd: string, step: StepSpec, timeoutMs: number): DeployStepResu
       stdio: ["ignore", "pipe", "pipe"],
       // npx is a .cmd shim on Windows; installCommand was checked with
       // unsafeInstallCommandTokens and verseId / account with isSafeCliValue.
-      shell: stepsUseShell(),
+      // The upload step is node itself with a script path: no shell.
+      shell: stepsUseShell() && !step.direct,
     });
     return { command: step.command, durationMs: Date.now() - start, exitCode: 0, stdoutTail: safeHint(tail(String(out))) };
   } catch (e) {

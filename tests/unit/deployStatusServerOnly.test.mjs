@@ -9,6 +9,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 
+import { fakeDeployCli } from "./_fakeDeployCli.mjs";
+
 import {
   SERVER_UPLOAD_TIME_NOTE,
   deployStatusInputSchema,
@@ -190,16 +192,20 @@ test("runPreview serverOnly: no game server → no_gameserver; nothing runs", as
   assert.equal(r.error, "no_gameserver");
 });
 
-test("runPreview serverOnly: runs only the two server steps (fake npx), forces server.js, leaves git and the dev server alone", async () => {
+test("runPreview serverOnly: runs only the two server steps (fake npx and deploy CLI), forces server.js, leaves git and the dev server alone", async () => {
   const dir = repo();
   fs.mkdirSync(path.join(dir, "server"));
   fs.writeFileSync(path.join(dir, ".deployed"), JSON.stringify({ "server.js": "old", "index.html": "h" }));
   fs.writeFileSync(path.join(dir, "a.txt"), "uncommitted\n");
   const head = git(dir, "rev-parse", "HEAD");
 
-  // A fake `npx` first on PATH that records its argv and whether it saw the token.
+  // A fake `npx` first on PATH and a fake deploy CLI; each records its argv
+  // and whether it saw the token.
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-fake-npx-"));
   const log = path.join(bin, "calls.log");
+  const cli = fakeDeployCli(
+    `fs.appendFileSync(${JSON.stringify(log)}, "@agent8/deploy " + a + (process.env.V8_ACCESS_TOKEN ? " token" : " notoken") + "\\n");`,
+  );
   fs.writeFileSync(path.join(bin, "npx.cmd"), `@echo off\r\nif defined V8_ACCESS_TOKEN (echo %* token>> "${log}") else (echo %* notoken>> "${log}")\r\n`);
   fs.writeFileSync(path.join(bin, "npx"), `#!/bin/sh\nif [ -n "$V8_ACCESS_TOKEN" ]; then echo "$* token" >> "${log}"; else echo "$* notoken" >> "${log}"; fi\n`, { mode: 0o755 });
   const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
@@ -224,6 +230,7 @@ test("runPreview serverOnly: runs only the two server steps (fake npx), forces s
     assert.match(git(dir, "status", "--porcelain"), /a\.txt/);
     assert.equal(r.preview, undefined);
   } finally {
+    cli.restore();
     process.env[pathKey] = savedPath;
     if (savedTok === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
     else process.env.VERSE8_ACCESS_TOKEN = savedTok;

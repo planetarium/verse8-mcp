@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { DEPLOY_CLI_PACKAGE, DEPLOY_CLI_VERSION, isInsideDir, locateDeployCli } from "../util/deployCli.js";
 import { parseOverrideHost } from "../util/hostAllowlist.js";
 import { projectWriter } from "../util/projectWrite.js";
 
@@ -17,17 +18,19 @@ import { projectWriter } from "../util/projectWrite.js";
  *     variable expansion (checked against `@agent8/deploy` 1.5.6:
  *     `bin/resolve-config.js` reads it with `dotenv.parse` of `<cwd>/.env`,
  *     and `bin/agent8.js` falls back to its built-in default when the value
- *     is empty). The deploy pin is `latest`, so a later release may add a
- *     source;
+ *     is empty). The CLI is fixed at that version (`util/deployCli.ts`);
  *   - with `--preview` / `--prod` the CLI writes two files in its folder,
  *     both with plain `fs` calls that follow a link: `.deployed` after the
  *     upload, and an empty `.env` when none exists.
  *
- * These checks run before the CLI starts. The CLI itself evaluates the
- * project's server.js, and `npx` resolves the CLI in the project folder, so
- * project code still runs in the process that holds the token: what is
- * stopped here is a token redirected, or a file overwritten, by the two
- * project files alone.
+ * The CLI itself is verse8-mcp's own copy at one exact version, never a
+ * package in the project folder (`deployCliProblem`).
+ *
+ * These checks run before the CLI starts. The CLI still evaluates the
+ * project's server.js in the process that holds the token, so project code
+ * can read it from the environment: what is stopped here is a token
+ * redirected, or a file overwritten, by the two project files alone, and a
+ * project package standing in for the CLI.
  */
 
 export const REMOTE_URL_KEY = "VITE_AGENT8_REMOTE_URL";
@@ -124,23 +127,25 @@ export function readDeployEndpoint(dir: string): string | null {
 
 /**
  * Host allow-list for the deploy CLI's upload endpoint. The login token is
- * sent there on every request, so the bar is the one for `VERSE8_API_URL`
- * (verse8.io and its subdomains, plus loopback) and stricter on the scheme:
- * https only, except on loopback, and nothing that is not http(s). A value
- * with blanks, control characters or a backslash is refused outright: the
- * WHATWG parser drops tabs and line breaks, so `https://game.ver\nse8.io`
- * would pass as `game.verse8.io` while another parser may read another host.
+ * sent there on every request, so only https on verse8.io and its subdomains
+ * passes. Loopback, which the server's own URL overrides accept, does not:
+ * the value comes from the project, and verse8_preview starts the project's
+ * dev server on a loopback port, so a cloned project could name that server
+ * and be sent the token. A value with blanks, control characters or a
+ * backslash is refused outright: the WHATWG parser drops tabs and line
+ * breaks, so `https://game.ver\nse8.io` would pass as `game.verse8.io` while
+ * another parser may read another host.
  */
 // INV-3: URL overrides are host-validated
 export function isAllowedDeployEndpoint(url: string): boolean {
   if (/[\s\\\u0000-\u001f\u007f]/.test(url)) return false;
   const p = parseOverrideHost(url);
-  if (!p || !p.isHttp) return false;
-  if (p.isLoopback) return true;
+  if (!p) return false;
   return p.protocol === "https:" && (p.host === "verse8.io" || p.host.endsWith(".verse8.io"));
 }
 
-const ACCEPTED = "Only https URLs on verse8.io or its subdomains (and http/https on loopback) are accepted.";
+const ACCEPTED =
+  "Only https URLs on verse8.io or its subdomains are accepted — not localhost or another loopback address, where a program the project starts could receive the token.";
 
 /** Why the deploy CLI must not run in `dir` with its `.env` endpoint; null when it may. */
 export function deployEndpointProblem(dir: string, shown: CheckedFolder = {}): string | null {
@@ -214,11 +219,49 @@ export function deployedFileProblem(dir: string, shown: CheckedFolder = {}): str
 }
 
 /**
+ * Why verse8-mcp has no deploy CLI it may hand the token to for `dir`; null
+ * when it has one. The CLI is verse8-mcp's own copy at the pinned version,
+ * and it must lie outside the project folder (and outside the clean
+ * checkout, when `dir` is one): a file under the project is the project's
+ * to replace.
+ */
+// INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+export function deployCliProblem(dir: string, shown: CheckedFolder = {}): string | null {
+  const cli = locateDeployCli();
+  if (!cli.ok) {
+    return (
+      `${cli.why}, so there is no deploy tool to hand the Verse8 login token to. ` +
+      "Tell the user; reinstall verse8-mcp (for example `npx -y @verse8/mcp`), then re-run."
+    );
+  }
+  const project = shown.cleanCheckoutOf ?? dir;
+  const folders = shown.cleanCheckoutOf ? [dir, project] : [dir];
+  if (!folders.some((folder) => isInsideDir(cli.script, folder))) return null;
+  return (
+    `The deploy tool verse8-mcp would run (${DEPLOY_CLI_PACKAGE}@${DEPLOY_CLI_VERSION} at ${cli.script}) is inside the project folder ${project}, ` +
+    "so a file of the project could stand in for it and be handed the Verse8 login token. " +
+    "Tell the user; run verse8-mcp from an install outside the project (for example `npx -y @verse8/mcp`, with no @verse8/mcp in the project's node_modules), then re-run."
+  );
+}
+
+/**
+ * The deploy CLI script for a step. Throws `DeployInputError` when there is
+ * none — `deployCliProblem` reports that before any step is built.
+ */
+export function deployCliScript(): string {
+  const cli = locateDeployCli();
+  if (!cli.ok) throw new DeployInputError(cli.why);
+  return cli.script;
+}
+
+/**
  * Every reason the deploy CLI must not run in `dir`, in one message (so one
  * re-run can fix them all); null when it may.
  */
 export function deployInputProblem(dir: string, shown: CheckedFolder = {}): string | null {
-  const problems = [deployEndpointProblem(dir, shown), deployedFileProblem(dir, shown)].filter((p): p is string => p !== null);
+  const problems = [deployCliProblem(dir, shown), deployEndpointProblem(dir, shown), deployedFileProblem(dir, shown)].filter(
+    (p): p is string => p !== null,
+  );
   return problems.length > 0 ? problems.join(" Also: ") : null;
 }
 

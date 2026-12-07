@@ -40,6 +40,7 @@ import { AGENTS_MD_TEMPLATE } from "../../dist/prompts/agentsMdTemplate.js";
 import * as envFile from "../../dist/context/envFile.js";
 import { unsafeShellTokens } from "../../dist/util/shellArgv.js";
 import { isLoopbackPortInUse } from "../../dist/util/loopback.js";
+import { fakeDeployCli } from "./_fakeDeployCli.mjs";
 
 // Namespace imports: with the fix reverted the new exports are undefined, so
 // each test fails on its own rather than the whole file failing to load.
@@ -86,10 +87,12 @@ function project({ env = `VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=${ENV_VER
 const STALE_LOCK = `VITE_AGENT8_ACCOUNT=0xold\nVITE_AGENT8_VERSE=${LOCK_VERSE}\n`;
 
 /**
- * Run `fn` with a fake `npx` first on PATH that records each argv line. It is
- * a node script behind an sh and a .cmd shim, so it also runs on Windows,
- * where the steps go through the shell. `hooks.deploy` / `hooks.build` are
- * JS run (cwd = project) when the call is the deploy / gameserver build.
+ * Run `fn` with a fake `npx` first on PATH and a fake deploy CLI in place of
+ * verse8-mcp's own copy; both record each argv line (the CLI's starts with
+ * `@agent8/deploy`). The `npx` is a node script behind an sh and a .cmd shim,
+ * so it also runs on Windows, where the steps go through the shell.
+ * `hooks.deploy` / `hooks.build` are JS run (cwd = project) when the call is
+ * the deploy / gameserver build.
  */
 async function withFakeNpx(dir, fn, hooks = {}) {
   const bin = path.join(dir, "_bin");
@@ -102,10 +105,10 @@ async function withFakeNpx(dir, fn, hooks = {}) {
       'const fs = require("fs");',
       'const a = process.argv.slice(2).join(" ");',
       `fs.appendFileSync(${JSON.stringify(log)}, a + "\\n");`,
-      `if (a.includes("@agent8/deploy")) { ${hooks.deploy ?? ""} }`,
       `if (a.includes("@agent8/gameserver-node")) { ${hooks.build ?? ""} }`,
     ].join("\n"),
   );
+  const cli = fakeDeployCli(`fs.appendFileSync(${JSON.stringify(log)}, "@agent8/deploy " + a + "\\n");\n${hooks.deploy ?? ""}`);
   fs.writeFileSync(path.join(bin, "npx"), `#!/bin/sh\nexec node "$(dirname "$0")/npx.cjs" "$@"\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, "npx.cmd"), `@node "%~dp0npx.cjs" %*\r\n`);
   const saved = { PATH: process.env.PATH, VERSE8_ACCESS_TOKEN: process.env.VERSE8_ACCESS_TOKEN };
@@ -118,6 +121,7 @@ async function withFakeNpx(dir, fn, hooks = {}) {
       : [];
     return { result, deployLine: lines.find((l) => l.includes("@agent8/deploy")) ?? null, lines };
   } finally {
+    cli.restore();
     process.env.PATH = saved.PATH;
     if (saved.VERSE8_ACCESS_TOKEN === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
     else process.env.VERSE8_ACCESS_TOKEN = saved.VERSE8_ACCESS_TOKEN;
@@ -236,14 +240,18 @@ test("buildPreflightSteps: the preview deploy step carries the target verse and 
     target: { verse: ENV_VERSE, account: "0xabc" },
   });
   const deploy = steps[steps.length - 1];
-  assert.deepEqual(deploy.args.slice(2), ["--preview", "--verse", ENV_VERSE, "--account", "0xabc"]);
+  // args[0] is the CLI script, run by node without a shell.
+  assert.deepEqual(deploy.args.slice(1), ["--preview", "--verse", ENV_VERSE, "--account", "0xabc"]);
   assert.match(deploy.command, new RegExp(`--preview --verse ${ENV_VERSE} --account 0xabc$`));
-  // On Windows the steps run through the shell and a step with any unsafe
-  // token is refused before it runs.
-  for (const step of steps) assert.deepEqual(unsafeShellTokens([step.cmd, ...step.args]), [], step.command);
+  assert.equal(deploy.direct, true);
+  // On Windows the other steps run through the shell and a step with any
+  // unsafe token is refused before it runs; the flags are checked the same.
+  for (const step of steps) {
+    assert.deepEqual(unsafeShellTokens(step.direct ? step.args.slice(1) : [step.cmd, ...step.args]), [], step.command);
+  }
   // Without a target the step is as before: the CLI does its own lookup.
   const bare = buildPreflightSteps("bun update", true, { baseEnv: { PATH: "/bin" } });
-  assert.deepEqual(bare[bare.length - 1].args.slice(2), ["--preview"]);
+  assert.deepEqual(bare[bare.length - 1].args.slice(1), ["--preview"]);
 });
 
 test("AGENTS.md template: the preview notes sit after the skills catalog; the preflight rule's deploy sentence before it is unchanged", () => {
