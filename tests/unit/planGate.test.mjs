@@ -105,7 +105,8 @@ const TOOLS = {
 // matched (userConfirmGate.test.mjs covers that step); here the user says Run.
 const USER_RUNS = { canAsk: true, ask: async () => ({ action: "accept", content: { choice: "Run" } }) };
 const call = (tool, dir, input) => TOOLS[tool].run(TOOLS[tool].schema.parse({ projectDir: dir, ...input }), dir, USER_RUNS);
-const writes = (calls) => calls.filter((c) => c.method !== "GET");
+// The theme color read (POST /api/analyze-image) stores nothing: not a write.
+const writes = (calls) => calls.filter((c) => c.method !== "GET" && c.path !== "/api/analyze-image");
 
 /**
  * Every changing action of #49. `other` is the same action on another

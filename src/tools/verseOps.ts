@@ -381,7 +381,7 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     if (read.ok) body.colors = read.colors;
     else {
       delete body.colors;
-      warnings.push(themeColorFailedWarning(read.reason, true));
+      warnings.push(themeColorFailedWarning(read.reason));
     }
   }
   const res = await updateVerse(verseId, body, token);

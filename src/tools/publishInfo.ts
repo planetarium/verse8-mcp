@@ -257,6 +257,7 @@ export async function readThemeColors(
   return analyzeImageColors(image);
 }
 
-export function themeColorFailedWarning(reason: string, published: boolean): string {
-  return `The theme colors could not be read from the cover (${reason}), so ${published ? "the listing was saved without new theme colors" : "the listing will be saved without new theme colors"}; the current ones (if any) stay.`;
+/** Read in a result that succeeded: the listing was saved without new colors. */
+export function themeColorFailedWarning(reason: string): string {
+  return `The theme colors could not be read from the cover (${reason}), so the listing was saved without new theme colors; the current ones (if any) stay.`;
 }

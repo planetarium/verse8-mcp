@@ -1413,7 +1413,7 @@ export async function runDeploy(
     // they are left out and the server keeps the current ones.
     const read = await readThemeColors(colorPlan.source, colorPlan.source.kind === "file" ? thumbnailBytes : undefined);
     if (read.ok) fields.colors = read.colors;
-    else warnings.push(themeColorFailedWarning(read.reason, true));
+    else warnings.push(themeColorFailedWarning(read.reason));
   }
 
   // ── 7. Build + upload ─────────────────────────────────────────────────
