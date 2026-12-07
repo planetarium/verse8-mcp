@@ -187,28 +187,61 @@ export type TagResolution =
  * new-tag rule.
  */
 export async function resolveUserTags(given: readonly string[], onGame: readonly string[], official: OfficialTags): Promise<TagResolution> {
-  const notices: string[] = [];
-  const lower = (s: string) => normalizeTag(s).toLowerCase();
-  const find = (names: readonly string[] | null | undefined, t: string) => names?.find((n) => lower(n) === lower(t));
-  const gameTags = onGame.map((n) => n.normalize("NFC")).filter((n) => n.trim().length > 0 && !n.trim().startsWith("__"));
-  const known = given.map((t) => find(official.names, t) ?? find(gameTags, t));
-  // Search only for what is still unknown, as the web does (≥2 characters).
+  return matchTags(given, onGame, await lookUpTags(given, official, onGame));
+}
+
+/** What the server's tag lists said about the given tags (the network part of resolveUserTags). */
+export interface TagLookup {
+  official: OfficialTags;
+  /** Per given tag: the search's exact match, if any. */
+  searched: Array<string | undefined>;
+  /** Per given tag: the search came back as a full page without an exact match. */
+  searchFull: boolean[];
+  searchFailed: string | null;
+}
+
+const lowerTag = (s: string) => normalizeTag(s).toLowerCase();
+const findTag = (names: readonly string[] | null | undefined, t: string) => names?.find((n) => lowerTag(n) === lowerTag(t));
+const userTagsOf = (names: readonly string[]) =>
+  names.map((n) => n.normalize("NFC")).filter((n) => n.trim().length > 0 && !n.trim().startsWith("__"));
+
+/**
+ * The requests resolveUserTags needs: the server search for every given tag
+ * the official list (and `onGame`, when already known) does not match, ≥2
+ * characters, as the web searches. Split out so a caller can make them before
+ * it reads the game, and match the game's own tags afterwards in memory
+ * (matchTags) — the game read then stays the last request before a write.
+ */
+export async function lookUpTags(given: readonly string[], official: OfficialTags, onGame: readonly string[] = []): Promise<TagLookup> {
+  const gameTags = userTagsOf(onGame);
   let searchFailed: string | null = null;
-  const searchFull: string[] = [];
+  const searchFull = given.map(() => false);
   const searched = await Promise.all(
     given.map(async (t, i) => {
-      if (known[i] !== undefined || normalizeTag(t).length < 2) return undefined;
+      if (findTag(official.names, t) !== undefined || findTag(gameTags, t) !== undefined || normalizeTag(t).length < 2) return undefined;
       const r = await searchTags(normalizeTag(t));
       if (!r.ok) {
         searchFailed ??= r.reason;
         return undefined;
       }
-      const hit = find(r.tags.map((x) => x.name).filter((n) => !n.trim().startsWith("__")), t);
+      const hit = findTag(r.tags.map((x) => x.name).filter((n) => !n.trim().startsWith("__")), t);
       // A full page with no exact match: the match may be past the page.
-      if (hit === undefined && r.tags.length >= TAG_SEARCH_LIMIT) searchFull.push(normalizeTag(t));
+      if (hit === undefined && r.tags.length >= TAG_SEARCH_LIMIT) searchFull[i] = true;
       return hit;
     }),
   );
+  return { official, searched, searchFull, searchFailed };
+}
+
+/** resolveUserTags without requests: the lookup's answers plus the game's own tags. */
+export function matchTags(given: readonly string[], onGame: readonly string[], lookup: TagLookup): TagResolution {
+  const notices: string[] = [];
+  const { official, searchFailed } = lookup;
+  const lower = lowerTag;
+  const gameTags = userTagsOf(onGame);
+  const known = given.map((t) => findTag(official.names, t) ?? findTag(gameTags, t));
+  const searched = given.map((_t, i) => (known[i] === undefined ? lookup.searched[i] : undefined));
+  const searchFull = given.filter((_t, i) => known[i] === undefined && lookup.searchFull[i]).map((t) => normalizeTag(t));
   // Each failure says what was still matched, so the reader knows which
   // spellings were checked.
   if (official.names === null) {

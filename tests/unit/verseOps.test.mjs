@@ -309,6 +309,31 @@ test("update tags: the re-read after the user's Run reuses the call's tag lookup
   );
 });
 
+test("update tags only, visibility not widened (no re-read after Run): the game read is still the request right before the write", async () => {
+  const dir = project();
+  await withApi(
+    {
+      "GET /v1/verse/verseId": () => json(200, LIVE),
+      "GET /v1/verse-tag/tags": () => json(200, { total: 1, tags: [{ id: 1, name: "Action", usageCount: 9 }] }),
+      [`POST /v1/verse/update/${VERSE}`]: (_u, body) => json(201, { ...LIVE, ...body }),
+    },
+    async (calls) => {
+      // "brand new" is searched for; "action" matches the official list.
+      const r = await runP(dir, { action: "update", tags: ["action", "brand new"] });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      const paths = calls.map((c) => `${c.method} ${c.path}`);
+      const write = paths.indexOf(`POST /v1/verse/update/${VERSE}`);
+      assert.equal(paths[write - 1], "GET /v1/verse/verseId", paths.join("\n"));
+      // The tag lists of the run were asked before its game read.
+      const runStart = paths.lastIndexOf("GET /v1/verse-tag/tags");
+      assert.ok(runStart < paths.lastIndexOf("GET /v1/verse/verseId"), paths.join("\n"));
+      assert.ok(paths.lastIndexOf("GET /v1/verse-tag/search") < write - 1, paths.join("\n"));
+      assert.deepEqual(calls[write].body.tag, ["Action", "brand new"]);
+      assert.equal(calls[write].body.visibility, "Private");
+    },
+  );
+});
+
 test("update tags: the preview carries tagsMatched like verse8_deploy", async () => {
   const dir = project();
   await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async () => {

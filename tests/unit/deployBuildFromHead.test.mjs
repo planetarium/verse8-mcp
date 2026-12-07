@@ -474,9 +474,13 @@ test("runDeploy update with tags (real run): the existing spelling is what is pu
   const routes = {
     "GET /v1/verse-tag/tags": () => new Response(JSON.stringify({ total: 1, tags: [{ id: 1, name: "Action", usageCount: 9 }] }), { status: 200 }),
   };
-  const { res } = await deployWithFakes(dir, { tags: ["ACTION", "rpg"] }, routes, sent);
-  assert.deepEqual(sent[0].tag, ["Action", "rpg"]);
+  const { res, calls } = await deployWithFakes(dir, { tags: ["ACTION", "rpg", "brand new"] }, routes, sent);
+  assert.deepEqual(sent[0].tag, ["Action", "rpg", "brand new"]);
   assert.deepEqual(res.tagsMatched, [{ from: "ACTION", to: "Action" }]);
+  // The tag lists (and the search for "brand new") come before the build; the
+  // game read right before the publish is still the last request.
+  assert.ok(calls.includes("GET /v1/verse-tag/search"), calls.join("\n"));
+  assertReadIsLastBeforePublish(calls);
 });
 
 test("runDeploy update without a new cover: no color read, and no colors sent (the server keeps the current ones)", async () => {

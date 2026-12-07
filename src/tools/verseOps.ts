@@ -17,7 +17,8 @@ import {
   reservedTags,
   themeColorStandInWarning,
   RELEASE_NOTE_TYPES,
-  resolveUserTags,
+  lookUpTags,
+  matchTags,
   tagOptionsOf,
   themeColorFailedWarning,
   themeColorPlaceholder,
@@ -261,6 +262,19 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     if (!check.ok) return opFail(check.error, `${field}: ${check.hint}`, { field });
   }
 
+  // The tag lists are asked before the game is read, so the game read is the
+  // last request before the write on every path (the body re-sends the
+  // visibility it saw; a slow list read after it could put back a visibility
+  // changed on the web meanwhile). The game's own tags are matched afterwards
+  // in memory (matchTags). Looked up once per call: the re-reads of this run
+  // (after the user's Run, after the uploads) call runUpdate again with the
+  // same input and reuse the answer, so a list that fails for a moment cannot
+  // change the plan.
+  const given = input.tags;
+  const tagLookup = given
+    ? await oncePerCall(input, "tagLookup", async () => lookUpTags(given, await readOfficialTags()))
+    : null;
+
   const owned = await loadOwnedVerse(verseId, token);
   if (!owned.ok) return owned;
   const cur = owned.verse;
@@ -272,17 +286,12 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
   const warnings: string[] = [];
   // What the server's lists could not tell; no confirmation is needed for these.
   const notices: string[] = [];
-  // The tags as the web would save them (publishInfo resolveUserTags), looked
-  // up once per call: the re-reads of this run (after the user's Run, after
-  // the uploads) call runUpdate again with the same input and reuse them, so
-  // a list that fails for a moment cannot change the plan, and the game read
-  // stays the last request before the write.
+  // The tags as the web would save them (publishInfo resolveUserTags).
   let tags: string[] | undefined;
   let tagsMatched: Array<{ from: string; to: string }> = [];
-  if (input.tags) {
-    const given = input.tags;
-    const official = await oncePerCall(input, "officialTags", readOfficialTags);
-    const resolved = await oncePerCall(input, "tags", () => resolveUserTags(given, cur.tag ?? [], official));
+  if (given && tagLookup) {
+    const official = tagLookup.official;
+    const resolved = matchTags(given, cur.tag ?? [], tagLookup);
     notices.push(...resolved.notices);
     if (!resolved.ok) {
       const tagOptions = tagOptionsOf(official);
