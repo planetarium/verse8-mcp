@@ -11,8 +11,9 @@
  *     Japanese kana, CJK ideographs and spaces.
  *   - theme colors: the web sends `colors`, the dominant colors of the
  *     image's four quarters from POST /api/analyze-image, when the cover
- *     changes with no video, or a video is added or removed
- *     (PublishGameDialog / GameTabContent; see themeColorSource).
+ *     changes with no video, or a video file is added, or the video is removed
+ *     (PublishGameDialog / GameTabContent; see themeColorSource, which also
+ *     treats a hosted videoUrl as an added video — an MCP-only case).
  *
  * A list that cannot be read falls back to the built-in rules, reported as a
  * notice (not a warning: it says nothing about the listing itself). Then the
@@ -112,9 +113,9 @@ export const NEW_TAG_MAX = 15;
  * Characters the web lets a creator type into a new tag, from verse8-vibe
  * GameTagSelect (develop 3fd95339): Latin letters, Hangul syllables and jamo,
  * digits, hiragana U+3042–U+3093, katakana U+30A2–U+30F3 and CJK ideographs.
- * Those ranges leave out "ー", "ヴ", "ぁ", "ァ", "ヵ" and "ヶ" (the other small
- * kana fall inside them) and every accented Latin letter, so the web refuses
- * them too. The web's `\s` would also let a line break in; only a space, a tab
+ * Only U+3042–U+3093 and U+30A2–U+30F3 count as kana; everything else is
+ * refused by the web too: ぁ, ゔ, ゕ, ゖ, ァ, ヴ, ヵ, ヶ, ヷ–ヺ, "・", "ー", the
+ * small katakana extensions ㇰ–ㇿ, and every accented Latin letter. The web's `\s` would also let a line break in; only a space, a tab
  * and the ideographic space U+3000 are allowed here.
  */
 const NEW_TAG_CHAR = /[a-zA-Z가-힣ㄱ-ㅎㅏ-ㅣ0-9あ-んア-ン一-鿿 \t　]/u;
@@ -222,7 +223,7 @@ export async function resolveUserTags(given: readonly string[], onGame: readonly
   }
   if (searchFull.length > 0) {
     notices.push(
-      `The tag search returned its maximum of ${TAG_SEARCH_LIMIT} results without an exact match for ${searchFull.map((t) => `"${t}"`).join(", ")}, so an existing tag with that name may have been missed; it was sent as a new tag.`,
+      `The tag search returned its maximum of ${TAG_SEARCH_LIMIT} results without an exact match for ${searchFull.map((t) => `"${t}"`).join(", ")}, so an existing tag with that name may have been missed; those tags were treated as new tags.`,
     );
   }
   const rejected: Array<{ tag: string; reason: string }> = [];
@@ -232,8 +233,10 @@ export async function resolveUserTags(given: readonly string[], onGame: readonly
     const existing = known[i] ?? searched[i];
     let tag: string;
     if (existing !== undefined) {
-      tag = existing;
-      if (existing !== t) matched.push({ from: t, to: existing });
+      // The existing spelling, normalized the same way as a new tag
+      // (a server name with surrounding spaces is sent without them).
+      tag = normalizeTag(existing);
+      if (tag !== t) matched.push({ from: t, to: tag });
     } else {
       const problem = newTagProblem(t);
       if (problem) {
@@ -297,7 +300,10 @@ export type ThemeColorSource = { kind: "file"; path: string } | { kind: "url"; u
  *   - a new cover and no video after the change: the new cover.
  *   - the video removed: the cover (the new one, else the current one).
  *   - a new cover while a video stays: nothing — the colors stay with the video.
- * null when nothing the listing shows changes.
+ * A hosted `videoUrl` counts as a new video like a picked video file. The web
+ * can only take a file, so that case is the MCP's own choice, not the web's.
+ * null when nothing the listing shows changes, or when the rule calls for the
+ * cover and there is none.
  */
 export function themeColorSource(a: {
   newImagePath?: string;

@@ -60,17 +60,18 @@ import {
  *
  *   1. resolve mode   GET /v1/verse/verseId (404 → first, 200 → update)
  *   2. checkpoint     V8 commit of pending changes (playUrl pins the sha)
- *   3. media          thumbnailPath / videoPath → contents.verse8.io, and the
- *                     theme colors (POST /api/analyze-image) when the cover
- *                     changes with no video or a video is added — from the
- *                     new cover, else the current one (publishInfo)
+ *   3. media          thumbnailPath / videoPath → contents.verse8.io
  *   4. build          rm -rf dist → install → `bun run build --base ./`
  *                     → `@agent8/gameserver-node build` (gameserver projects)
  *                     — in the project folder, or with `buildFrom: "head"`
  *                     in a temporary clean checkout of the checkpoint's
  *                     HEAD (the sha playUrl records, read once)
  *   5. upload         `@agent8/deploy --prod --verse <id> --account <acct>`
- *   6. publish        POST /v1/verse/create | /v1/verse/update/:verseId
+ *   6. publish        theme colors (POST /api/analyze-image) when the cover
+ *                     changes with no video or a video is added — from the
+ *                     new cover, else the current one (publishInfo) — then,
+ *                     after an update re-reads the game,
+ *                     POST /v1/verse/create | /v1/verse/update/:verseId
  *
  * Before step 2 the run condition is checked (creatorOps RUN_RULES): a deploy
  * that widens who can see the game asks the user in the host's own prompt.
@@ -387,9 +388,11 @@ export interface PublishFields {
    * Theme colors (publishInfo themeColorSource): read when the cover changes
    * with no video, or a video is added, from the new cover or else the
    * current one. Left out otherwise (a new cover while a video stays, nothing
-   * shown changed) and when the read fails; the server keeps the stored
-   * colors then (g2-sync saves the update DTO spread over the current row),
-   * as with the web. A string is a dryRun placeholder.
+   * shown changed, the cover or video changed on the web during the build)
+   * and when the read fails. On an update the server then keeps the stored
+   * colors (g2-sync saves the update DTO spread over the current row), as
+   * with the web; a first deploy is created without them. A string is a
+   * dryRun placeholder.
    */
   colors?: ThemeColors | string;
 }
@@ -1380,11 +1383,12 @@ export async function runDeploy(
         "verse8_checkpoint (pending changes)",
         ...(input.thumbnailPath ? [`upload thumbnail ${input.thumbnailPath}`] : []),
         ...(input.videoPath ? [`upload video ${input.videoPath}`] : []),
-        ...(colorPlan ? ["read theme colors (POST /api/analyze-image)"] : []),
         input.buildFrom === "head"
           ? "git worktree add --detach <tmp> <checkpoint commit> (clean checkout; the steps below run there; the commit is HEAD when there is nothing to commit)"
           : "rm -rf dist",
         ...steps.map((s) => s.command),
+        // After the build and upload, before the game is read again for the publish.
+        ...(colorPlan ? ["read theme colors (POST /api/analyze-image)"] : []),
         mode === "first" ? "POST /v1/verse/create" : `POST /v1/verse/update/${verseId}`,
       ],
       // user_confirm: the real run asks the user in the host's own prompt
@@ -1580,15 +1584,18 @@ export async function runDeploy(
   }
   // Theme colors, by the rule judged against the game as it is now (the
   // reading just taken): a cover or video changed on the web during the
-  // build decides. Read before that reading when the start reading already
-  // asked for them (`earlyColors`, see above), so the game read stays the
-  // last request before the publish; read here only when the rule now points
-  // at another image. A failure does not stop the deploy (the server does
-  // not need colors): they are left out and the server keeps the stored ones.
+  // build decides. No request is made here — the game read must stay the
+  // last request before the publish, since the body re-sends the visibility
+  // it saw. The colors read before it (`earlyColors`) are used only when the
+  // rule still points at the same image; when it now points at another one,
+  // the colors are left out with a warning instead of being read now. A
+  // failure does not stop the deploy (the server does not need colors).
   const nowColorPlan = colorPlanFor(current);
   if (nowColorPlan) {
-    const same = earlyColors && JSON.stringify(earlyColors.plan) === JSON.stringify(nowColorPlan);
-    const read = same ? earlyColors.read : await readThemeColors(nowColorPlan.source, nowColorPlan.source.kind === "file" ? thumbnailBytes : undefined);
+    const same = earlyColors !== null && JSON.stringify(earlyColors.plan) === JSON.stringify(nowColorPlan);
+    const read = same
+      ? earlyColors.read
+      : { ok: false as const, reason: "the cover or video changed on the web during the build, so they were not recomputed" };
     if (read.ok) {
       fields.colors = read.colors;
       if (nowColorPlan.standsInForVideo) warnings.push(themeColorStandInWarning(`${getCreateBaseUrl()}/creations/${encodeURIComponent(verseId)}`));

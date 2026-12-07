@@ -20,6 +20,8 @@ import {
   tagOptionsOf,
   themeColorSource,
 } from "../../dist/tools/publishInfo.js";
+import { TAG_SEARCH_LIMIT } from "../../dist/api/v8MemeApi.js";
+import { MAX_IMAGE_BYTES } from "../../dist/api/verse8Web.js";
 
 const ALL_TYPES = ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"];
 const QUADS = ["#000000", "#111111", "#222222", "#333333"];
@@ -115,18 +117,28 @@ test("resolveUserTags: tags and server names are NFC-normalized before matching;
   assert.deepEqual(official.names, ["가"]);
 });
 
+test("resolveUserTags: an existing tag whose server name has surrounding spaces is sent without them", async () => {
+  const r = await withFetch(answer(200, { tags: [] }), () => resolveUserTags(["rpg"], [], { names: [" RPG "] }));
+  assert.deepEqual(r.tags, ["RPG"]);
+  assert.deepEqual(r.matched, [{ from: "rpg", to: "RPG" }]);
+});
+
 test("resolveUserTags: searches with the server's maximum page, and says when a full page may have hidden the tag", async () => {
   let limit;
-  const page = Array.from({ length: 100 }, (_, i) => ({ id: i, name: `rpg variant ${i}` }));
+  assert.equal(TAG_SEARCH_LIMIT, 100, "g2-sync caps the search at 100");
+  const page = Array.from({ length: TAG_SEARCH_LIMIT }, (_, i) => ({ id: i, name: `rpg variant ${i}` }));
   const handler = async (url) => {
     limit = new URL(url).searchParams.get("limit");
-    return json(200, { total: 100, tags: page });
+    return json(200, { total: TAG_SEARCH_LIMIT, tags: page });
   };
   const r = await withFetch(handler, () => resolveUserTags(["RPG"], [], { names: [] }));
-  assert.equal(limit, "100");
+  assert.equal(limit, String(TAG_SEARCH_LIMIT));
   assert.equal(r.ok, true);
   assert.deepEqual(r.tags, ["RPG"]);
-  assert.match(r.notices.join("\n"), /maximum of 100 results without an exact match for "RPG".*may have been missed/);
+  assert.match(r.notices.join("\n"), new RegExp(`maximum of ${TAG_SEARCH_LIMIT} results without an exact match for "RPG".*may have been missed; those tags were treated as new tags`));
+  // One short of a full page: nothing may be hidden.
+  const almost = await withFetch(answer(200, { tags: page.slice(1) }), () => resolveUserTags(["RPG"], [], { names: [] }));
+  assert.deepEqual(almost.notices, []);
   const short = await withFetch(answer(200, { total: 1, tags: [{ id: 1, name: "rpg variant" }] }), () => resolveUserTags(["RPG"], [], { names: [] }));
   assert.deepEqual(short.notices, []);
 });
@@ -280,18 +292,22 @@ test("readThemeColors: a hosted cover is downloaded over https without credentia
 });
 
 test("readThemeColors: an oversized cover is refused by its header and while it streams without one", async () => {
-  const declared = await withFetch(async () => new Response("x", { status: 200, headers: { "content-length": String(5_000_000) } }), () =>
+  const declared = await withFetch(async () => new Response("x", { status: 200, headers: { "content-length": String(MAX_IMAGE_BYTES + 1) } }), () =>
     readThemeColors({ kind: "url", url: "https://contents.verse8.io/big.png" }),
   );
   assert.equal(declared.ok, false);
-  assert.match(declared.reason, /larger than/);
-  // No Content-Length: chunks of 1 MB until past the 4 MB limit, then the read stops.
+  assert.match(declared.reason, new RegExp(`larger than ${MAX_IMAGE_BYTES} bytes`));
+  // No Content-Length: chunks of a quarter of the limit, so the read must stop
+  // right after the chunk that passes it (the fifth), plus at most the one
+  // the stream had queued ahead.
+  const CHUNK = Math.ceil(MAX_IMAGE_BYTES / 4);
+  const chunksToPass = Math.floor(MAX_IMAGE_BYTES / CHUNK) + 1;
   let pulled = 0;
   let cancelled = false;
   const stream = new ReadableStream({
     pull(c) {
       pulled++;
-      c.enqueue(new Uint8Array(1_000_000));
+      c.enqueue(new Uint8Array(CHUNK));
     },
     cancel() {
       cancelled = true;
@@ -300,7 +316,7 @@ test("readThemeColors: an oversized cover is refused by its header and while it 
   const streamed = await withFetch(async () => new Response(stream, { status: 200 }), () => readThemeColors({ kind: "url", url: "https://contents.verse8.io/endless.png" }));
   assert.equal(streamed.ok, false);
   assert.match(streamed.reason, /larger than/);
-  assert.ok(pulled <= 7, `stopped early (${pulled} chunks)`);
+  assert.ok(pulled <= chunksToPass + 1, `stopped early (${pulled} chunks)`);
   assert.equal(cancelled, true);
 });
 

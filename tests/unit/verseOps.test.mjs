@@ -341,7 +341,7 @@ test("update tags: the tag list cannot be read → the preview goes on and says 
   );
 });
 
-test("release_note_update: the release types cannot be read → the built-in list, and the warning reaches the result", async () => {
+test("release_note_update: the release types cannot be read → the built-in list, and the notice reaches the result", async () => {
   const dir = project();
   await withApi(
     {

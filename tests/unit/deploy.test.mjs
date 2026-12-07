@@ -847,7 +847,7 @@ test("runDeploy dryRun: a tag that is a system tag once trimmed is refused befor
   assert.deepEqual(calls, []);
 });
 
-test("runDeploy dryRun: the lists are down and a tag breaks the new-tag rule → refused, and the refusal carries the list warnings", async () => {
+test("runDeploy dryRun: the lists are down and a tag breaks the new-tag rule → refused, and the refusal carries the list notices", async () => {
   const dir = makeProject();
   const down = () => json(503, {});
   const { handler } = router(firstDeployRoutes({ "GET /v1/verse-tag/tags": down, "GET /v1/verse-tag/search": down }));
@@ -881,9 +881,16 @@ test("runDeploy dryRun update: re-sending the current cover or video reads no th
   assert.equal("colors" in same.publishBody, false);
   const newVideo = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...NOTES, videoUrl: "https://contents.verse8.io/new.mp4" }), dir)));
   assert.equal(newVideo.publishBody.colors, `<analyze:${live.imageUrl} (cover, standing in for the video)>`);
+  // No video on the listing: re-sending only the current cover is no new cover
+  // (without the comparison it would count as one and be analyzed).
+  const { videoUrl: _v, ...noVideo } = live;
+  const { handler: plain } = router({ "GET /v1/verse/verseId": () => json(200, noVideo) });
+  const cover = await withEnvToken(() => withFetch(plain, () => runDeploy(dryRunInput(dir, { ...NOTES, imageUrl: live.imageUrl }), dir)));
+  assert.equal(cover.ok, true, JSON.stringify(cover));
+  assert.equal("colors" in cover.publishBody, false);
 });
 
-test("runDeploy dryRun: the lists cannot be read → built-in rules with warnings, the deploy is not stopped", async () => {
+test("runDeploy dryRun: the lists cannot be read → built-in rules, reported as notices, not warnings; the deploy is not stopped", async () => {
   const dir = makeProject();
   const down = () => json(503, {});
   const { handler } = router(
