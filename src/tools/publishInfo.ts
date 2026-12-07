@@ -10,17 +10,21 @@
  *     can only be typed with ≤15 characters of Hangul, Latin letters, digits,
  *     Japanese kana, CJK ideographs and spaces.
  *   - theme colors: the web sends `colors`, the dominant colors of the
- *     cover's four quarters from POST /api/analyze-image, whenever the image
- *     the listing shows changes (PublishGameDialog / GameTabContent).
+ *     image's four quarters from POST /api/analyze-image, when the cover
+ *     changes with no video, or a video is added or removed
+ *     (PublishGameDialog / GameTabContent; see themeColorSource).
  *
- * A list that cannot be read falls back to the built-in rules with a warning;
- * colors that cannot be read are left out with a warning. Neither stops a
- * deploy: the server checks neither the tag spelling nor the colors.
+ * A list that cannot be read falls back to the built-in rules with a warning.
+ * Then the only tags still refused are ones that break the new-tag rule and
+ * could not be matched (an existing tag with other characters is among them,
+ * and the refusal says the lists were down). Colors that cannot be read are
+ * left out with a warning and never stop a deploy.
  */
 
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { getOfficialTags, getReleaseTypes, searchTags } from "../api/v8MemeApi.js";
-import { analyzeImageColors, MAX_IMAGE_BYTES, type ThemeColors } from "../api/verse8Web.js";
+import { analyzeImageColors, IMAGE_CONTENT_TYPES, MAX_IMAGE_BYTES, type ThemeColors } from "../api/verse8Web.js";
 import { safeHint } from "../util/redact.js";
 
 /**
@@ -39,23 +43,39 @@ export const RELEASE_NOTE_TYPES = [
   "BugFixes",
 ] as const;
 
+export type ReleaseNoteType = (typeof RELEASE_NOTE_TYPES)[number];
+
 export interface ReleaseTypeOptions {
-  types: string[];
-  /** false: the server list could not be read and `types` is RELEASE_NOTE_TYPES. */
+  /** Always a subset of RELEASE_NOTE_TYPES: the tool schemas accept nothing else. */
+  types: ReleaseNoteType[];
+  /** false: the server list could not be used and `types` is RELEASE_NOTE_TYPES. */
   fromServer: boolean;
   reason?: string;
 }
 
+const isKnownType = (t: string): t is ReleaseNoteType => (RELEASE_NOTE_TYPES as readonly string[]).includes(t);
+
+/**
+ * The types the server offers that the tool schemas also accept. A type the
+ * server lists first (it is deployed before the MCP learns it) is left out,
+ * so the agent is never told to send a value its schema refuses; when none of
+ * the server's values is known (another spelling, a new format), the
+ * built-in list is used with a warning instead of refusing every type.
+ */
 export async function readReleaseTypeOptions(): Promise<ReleaseTypeOptions> {
   const r = await getReleaseTypes();
-  if (r.ok) return { types: r.types, fromServer: true };
-  return { types: [...RELEASE_NOTE_TYPES], fromServer: false, reason: r.reason };
+  if (!r.ok) return { types: [...RELEASE_NOTE_TYPES], fromServer: false, reason: r.reason };
+  const types = r.types.filter(isKnownType);
+  if (types.length === 0) {
+    return { types: [...RELEASE_NOTE_TYPES], fromServer: false, reason: `GET /v1/verse/releaseType listed none of the known types (${r.types.slice(0, 6).join(", ")})` };
+  }
+  return { types, fromServer: true };
 }
 
 export function releaseTypeFallbackWarning(o: ReleaseTypeOptions): string | null {
   return o.fromServer
     ? null
-    : `The server's release note types could not be read (${o.reason}); releaseNoteTypes were checked against the built-in list (${RELEASE_NOTE_TYPES.join(", ")}).`;
+    : `The server's release note types could not be used (${o.reason}); releaseNoteTypes were checked against the built-in list (${RELEASE_NOTE_TYPES.join(", ")}).`;
 }
 
 /** The given types the server does not offer. */
@@ -65,7 +85,11 @@ export function unknownReleaseTypes(given: readonly string[] | undefined, option
 
 /** Longest new tag the web lets a creator type (GameTagSelect). */
 export const NEW_TAG_MAX = 15;
-/** Characters the web lets a creator type into a new tag (GameTagSelect). */
+/**
+ * Characters the web lets a creator type into a new tag: copied as is from
+ * verse8-vibe GameTagSelect (develop 3fd95339), gaps included — the web too
+ * refuses "ー", small kana and "ヴ", and its `\s` lets tabs and U+3000 in.
+ */
 const NEW_TAG_CHARS = /^[a-zA-Z가-힣ㄱ-ㅎㅏ-ㅣ0-9あ-んア-ン一-鿿\s]*$/;
 /** How many official tags a dryRun lists as candidates (most used first). */
 export const TAG_OPTIONS_SHOWN = 40;
@@ -88,7 +112,10 @@ export interface OfficialTags {
 export async function readOfficialTags(): Promise<OfficialTags> {
   const r = await getOfficialTags();
   if (!r.ok) return { names: null, reason: r.reason };
-  const sorted = [...r.tags].sort((a, b) => (b.usageCount ?? 0) - (a.usageCount ?? 0));
+  // System tags (`__…`) are left out like in the other two sources: the
+  // server leaves them out of this list today, and one must never be sent
+  // or offered as a user tag.
+  const sorted = r.tags.filter((t) => !t.name.trim().startsWith("__")).sort((a, b) => (b.usageCount ?? 0) - (a.usageCount ?? 0));
   return { names: sorted.map((t) => t.name) };
 }
 
@@ -119,7 +146,7 @@ export async function resolveUserTags(given: readonly string[], onGame: readonly
   const warnings: string[] = [];
   const lower = (s: string) => s.trim().toLowerCase();
   const find = (names: readonly string[] | null | undefined, t: string) => names?.find((n) => lower(n) === lower(t));
-  const known = given.map((t) => find(official.names, t) ?? find(onGame.filter((n) => !n.startsWith("__")), t));
+  const known = given.map((t) => find(official.names, t) ?? find(onGame.filter((n) => !n.trim().startsWith("__")), t));
   // Search only for what is still unknown, as the web does (≥2 characters).
   let searchFailed: string | null = null;
   const searched = await Promise.all(
@@ -130,12 +157,19 @@ export async function resolveUserTags(given: readonly string[], onGame: readonly
         searchFailed ??= r.reason;
         return undefined;
       }
-      return find(r.tags.map((x) => x.name).filter((n) => !n.startsWith("__")), t);
+      return find(r.tags.map((x) => x.name).filter((n) => !n.trim().startsWith("__")), t);
     }),
   );
-  if (official.names === null || searchFailed !== null) {
+  // Each failure says what was still matched, so the reader knows which
+  // spellings were checked.
+  if (official.names === null) {
     warnings.push(
-      `The server's tag list could not be read (${official.reason ?? searchFailed}); tags not already on the game were checked against the web's new-tag rule only, without matching existing spellings.`,
+      `The server's official tag list could not be read (${official.reason}); tags were matched only against the tags already on the game${searchFailed === null ? " and the server's tag search" : ""}.`,
+    );
+  }
+  if (searchFailed !== null) {
+    warnings.push(
+      `The server's tag search could not be read (${searchFailed}); tags were matched only against ${official.names === null ? "" : "the official tag list and "}the tags already on the game, and the rest were checked against the web's new-tag rule.`,
     );
   }
   const rejected: Array<{ tag: string; reason: string }> = [];
@@ -161,9 +195,23 @@ export async function resolveUserTags(given: readonly string[], onGame: readonly
   return { ok: true, tags: out, matched, warnings };
 }
 
-export function rejectedTagsHint(rejected: Array<{ tag: string; reason: string }>, options: string[] | null): string {
+/**
+ * The refusal text. `warnings` are the list-read failures of the same call:
+ * when the lists could not be read, a refused tag may be an existing one the
+ * MCP could not see, and the hint says so instead of reading as permanent.
+ */
+export function rejectedTagsHint(rejected: Array<{ tag: string; reason: string }>, options: string[] | null, warnings: readonly string[] = []): string {
   const listed = rejected.map((r) => `"${r.tag}" (${r.reason})`).join(", ");
-  return `The web could not create these tags: ${listed}. A new tag is at most ${NEW_TAG_MAX} characters of letters, digits and spaces; an existing tag can be used in any letter case.${options ? ` Existing tags: ${options.join(", ")}.` : ""}`;
+  const listsDown =
+    warnings.length > 0
+      ? " The server's tag lists could not be read just now, so an existing tag with other characters may have been taken for a new one; try again later, or pick a tag that follows the rule."
+      : "";
+  return `The web could not create these tags: ${listed}. A new tag is at most ${NEW_TAG_MAX} characters of letters, digits and spaces; an existing tag can be used in any letter case.${listsDown}${options ? ` Existing tags: ${options.join(", ")}.` : ""}`;
+}
+
+/** A given tag that is a system tag once its surrounding spaces go. */
+export function reservedTags(given: readonly string[] | undefined): string[] {
+  return (given ?? []).filter((t) => t.trim().startsWith("__"));
 }
 
 /** Where the theme colors are read from. */
@@ -208,25 +256,73 @@ export function themeColorPlaceholder(s: { source: ThemeColorSource; standsInFor
 /** How long downloading a hosted cover for the color read may take. */
 export const COVER_DOWNLOAD_TIMEOUT_MS = 15_000;
 
-async function downloadImage(url: string): Promise<{ ok: true; blob: Blob } | { ok: false; reason: string }> {
+/**
+ * Hosts a cover is never downloaded from: the URL comes from the agent (or a
+ * stored listing), and the bytes go on to verse8.io, so a local or private
+ * address must not be read. Names are not resolved; literal addresses and
+ * `localhost` are refused.
+ */
+export function isPrivateHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0") return true;
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (h.includes(":")) return h === "::" || h === "::1" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith("::ffff:");
+  return false;
+}
+
+/** The image content type of a file name or a response header, or "" when it is not one the upload accepts. */
+function imageTypeOf(name: string, header?: string | null): string {
+  const fromHeader = (header ?? "").split(";")[0].trim().toLowerCase();
+  if (Object.values(IMAGE_CONTENT_TYPES).includes(fromHeader)) return fromHeader;
+  return IMAGE_CONTENT_TYPES[path.extname(name).toLowerCase()] ?? "";
+}
+
+function imageFileName(type: string): string {
+  const ext = Object.entries(IMAGE_CONTENT_TYPES).find(([, t]) => t === type)?.[0] ?? ".png";
+  return `cover${ext}`;
+}
+
+async function downloadImage(url: string): Promise<{ ok: true; blob: Blob; filename: string } | { ok: false; reason: string }> {
   let u: URL;
   try {
     u = new URL(url);
   } catch {
     return { ok: false, reason: "not a URL" };
   }
-  if (u.protocol !== "https:" && u.protocol !== "http:") return { ok: false, reason: `unsupported scheme ${u.protocol}` };
+  if (u.protocol !== "https:") return { ok: false, reason: `only https covers are downloaded (got ${u.protocol})` };
+  if (isPrivateHost(u.hostname)) return { ok: false, reason: `a local or private host (${u.hostname}) is not downloaded from` };
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), COVER_DOWNLOAD_TIMEOUT_MS);
+  const tooLarge = { ok: false as const, reason: `image larger than ${MAX_IMAGE_BYTES} bytes` };
   try {
-    // A plain GET: no token or cookie goes to the image host.
-    const res = await fetch(u, { signal: ac.signal });
+    // A plain GET: no token or cookie goes to the image host. A redirect is
+    // not followed: it could lead to a host the check above refuses.
+    const res = await fetch(u, { signal: ac.signal, redirect: "error" });
     if (!res.ok) return { ok: false, reason: `download HTTP ${res.status}` };
-    const declared = Number(res.headers.get("content-length") ?? "0");
-    if (declared > MAX_IMAGE_BYTES) return { ok: false, reason: `image larger than ${MAX_IMAGE_BYTES} bytes` };
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > MAX_IMAGE_BYTES) return { ok: false, reason: `image larger than ${MAX_IMAGE_BYTES} bytes` };
-    return { ok: true, blob: new Blob([buf]) };
+    if (Number(res.headers.get("content-length") ?? "0") > MAX_IMAGE_BYTES) return tooLarge;
+    // Read chunk by chunk and stop past the limit: without a Content-Length
+    // the size is known only while reading.
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const reader = res.body?.getReader();
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_IMAGE_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return tooLarge;
+        }
+        chunks.push(value);
+      }
+    }
+    const type = imageTypeOf(u.pathname, res.headers.get("content-type"));
+    return { ok: true, blob: new Blob(chunks as BlobPart[], type ? { type } : {}), filename: imageFileName(type) };
   } catch (e) {
     return { ok: false, reason: ac.signal.aborted ? `download: no answer within ${COVER_DOWNLOAD_TIMEOUT_MS / 1000} s` : safeHint(`download failed: ${(e as Error).message}`) };
   } finally {
@@ -236,16 +332,20 @@ async function downloadImage(url: string): Promise<{ ok: true; blob: Blob } | { 
 
 /**
  * The theme colors of `source`. `bytes` are the file's bytes when the caller
- * already holds them (the ones it uploads), so both read the same image.
+ * already holds them (the ones it uploads), so both read the same image. The
+ * image goes out typed and with an extension, as a file the web picks would.
  */
 export async function readThemeColors(
   source: ThemeColorSource,
   bytes?: Uint8Array<ArrayBuffer>,
 ): Promise<{ ok: true; colors: ThemeColors } | { ok: false; reason: string }> {
   let image: Blob;
+  let filename: string;
   if (source.kind === "file") {
     try {
-      image = new Blob([bytes ?? fs.readFileSync(source.path)]);
+      const type = imageTypeOf(source.path);
+      image = new Blob([bytes ?? fs.readFileSync(source.path)], type ? { type } : {});
+      filename = imageFileName(type);
     } catch (e) {
       return { ok: false, reason: safeHint(`could not read ${source.path}: ${(e as Error).message}`) };
     }
@@ -253,11 +353,19 @@ export async function readThemeColors(
     const got = await downloadImage(source.url);
     if (!got.ok) return got;
     image = got.blob;
+    filename = got.filename;
   }
-  return analyzeImageColors(image);
+  return analyzeImageColors(image, filename);
 }
 
 /** Read in a result that succeeded: the listing was saved without new colors. */
 export function themeColorFailedWarning(reason: string): string {
   return `The theme colors could not be read from the cover (${reason}), so the listing was saved without new theme colors; the current ones (if any) stay.`;
 }
+
+/**
+ * Read in a result that succeeded, when a new video came with it: the web
+ * takes the colors from the video's first frame, which the MCP cannot read.
+ */
+export const THEME_COLOR_STAND_IN_WARNING =
+  "The theme colors were read from the cover, not from the new video's first frame as the web does (the MCP cannot read video frames), so they may not match the video. Re-save the listing in the web editor to take them from the video.";

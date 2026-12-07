@@ -12,6 +12,8 @@ import {
   readThemeColors,
   rejectedTagsHint,
   releaseTypeFallbackWarning,
+  reservedTags,
+  THEME_COLOR_STAND_IN_WARNING,
   RELEASE_NOTE_TYPES,
   resolveUserTags,
   tagOptionsOf,
@@ -245,7 +247,8 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
   if ([input.videoPath, input.videoUrl, input.clearVideo ? "x" : undefined].filter(Boolean).length > 1) {
     return opFail("invalid_input", "Pass only one of videoPath, videoUrl, clearVideo.");
   }
-  const reserved = (input.tags ?? []).filter((t) => t.startsWith("__"));
+  // Judged after trimming, as the tag matching is.
+  const reserved = reservedTags(input.tags);
   if (reserved.length > 0) return opFail("invalid_input", `Tags starting with '__' are reserved: ${reserved.join(", ")}`);
   for (const [field, kind] of [["thumbnailPath", "image"], ["videoPath", "video"]] as const) {
     const p = input[field];
@@ -272,7 +275,11 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     warnings.push(...resolved.warnings);
     if (!resolved.ok) {
       const tagOptions = tagOptionsOf(official);
-      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions), { rejectedTags: resolved.rejected, tagOptions });
+      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.warnings), {
+        rejectedTags: resolved.rejected,
+        tagOptions,
+        warnings: resolved.warnings,
+      });
     }
     tags = resolved.tags;
   }
@@ -364,24 +371,32 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     if (!up.ok) return opFail(up.error, `videoPath: ${up.hint}`);
     uploadedUrls.videoUrl = up.url;
   }
-  if (input.thumbnailPath || input.videoPath) {
-    // The uploads took time (a video up to 10 MiB), and the body re-sends
-    // the visibility read before them: read the game once more before the
-    // write, so a game set to Private on the web meanwhile is not put back.
-    // (Before the uploaded URLs go into the body: the plan holds the body
-    // as previewed.)
+  // The theme colors are read before the last check below, not between it
+  // and the write: the read can take up to 35 s (download + analysis). From
+  // the cover bytes the user's Run approved (and that were uploaded).
+  let colorRead: Awaited<ReturnType<typeof readThemeColors>> | undefined;
+  if (colorPlan) {
+    const bytes = colorPlan.source.kind === "file" && input.thumbnailPath ? gate.files.thumbnailPath : undefined;
+    colorRead = await readThemeColors(colorPlan.source, bytes);
+  }
+  if (input.thumbnailPath || input.videoPath || colorPlan) {
+    // The uploads and the color read took time (a video up to 10 MiB), and
+    // the body re-sends the visibility read before them: read the game once
+    // more right before the write, so a game set to Private on the web
+    // meanwhile is not put back. (Before the uploaded URLs and colors go into
+    // the body: the plan holds the body as previewed.)
     const still = await planStillHolds(plan, again, gate);
     if (!isApproved(still)) return still;
     Object.assign(body, uploadedUrls);
   }
-  if (colorPlan) {
-    // The cover bytes the user's Run approved (and that were uploaded).
-    const bytes = colorPlan.source.kind === "file" && input.thumbnailPath ? gate.files.thumbnailPath : undefined;
-    const read = await readThemeColors(colorPlan.source, bytes);
-    if (read.ok) body.colors = read.colors;
-    else {
+  if (colorPlan && colorRead) {
+    if (colorRead.ok) {
+      body.colors = colorRead.colors;
+      if (colorPlan.standsInForVideo) warnings.push(THEME_COLOR_STAND_IN_WARNING);
+    } else {
+      // The preview's placeholder must not be sent.
       delete body.colors;
-      warnings.push(themeColorFailedWarning(read.reason));
+      warnings.push(themeColorFailedWarning(colorRead.reason));
     }
   }
   const res = await updateVerse(verseId, body, token);

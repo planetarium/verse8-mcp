@@ -40,6 +40,8 @@ import {
   readThemeColors,
   rejectedTagsHint,
   releaseTypeFallbackWarning,
+  reservedTags,
+  THEME_COLOR_STAND_IN_WARNING,
   RELEASE_NOTE_TYPES,
   resolveUserTags,
   tagOptionsOf,
@@ -56,7 +58,9 @@ import {
  *   1. resolve mode   GET /v1/verse/verseId (404 → first, 200 → update)
  *   2. checkpoint     V8 commit of pending changes (playUrl pins the sha)
  *   3. media          thumbnailPath / videoPath → contents.verse8.io, and the
- *                     theme colors of a new cover (POST /api/analyze-image)
+ *                     theme colors (POST /api/analyze-image) when the cover
+ *                     changes with no video or a video is added — from the
+ *                     new cover, else the current one (publishInfo)
  *   4. build          rm -rf dist → install → `bun run build --base ./`
  *                     → `@agent8/gameserver-node build` (gameserver projects)
  *                     — in the project folder, or with `buildFrom: "head"`
@@ -236,7 +240,7 @@ export const deployInputSchema = checkpointInputSchema
       .boolean()
       .default(false)
       .describe(
-        "When true, only resolve first-vs-update, validate metadata and return the planned steps + publish body. No commit, upload, build or publish.",
+        "When true, only resolve first-vs-update, validate metadata and return the planned steps + publish body, plus the server's releaseNoteTypeOptions and tagOptions (existing tags) to pick from. No commit, upload, build, publish or theme color read.",
       ),
   })
   .strict();
@@ -371,9 +375,12 @@ export interface PublishFields {
   releaseNoteDescription?: string;
   sendNotificationToFollowers: boolean;
   /**
-   * Theme colors read from the new cover (publishInfo themeColorSource).
-   * Left out when the listing's image did not change — the server then keeps
-   * the current ones, as with the web. A string is a dryRun placeholder.
+   * Theme colors (publishInfo themeColorSource): read when the cover changes
+   * with no video, or a video is added, from the new cover or else the
+   * current one. Left out otherwise (a new cover while a video stays, nothing
+   * shown changed) and when the read fails; the server keeps the stored
+   * colors then (g2-sync saves the update DTO spread over the current row),
+   * as with the web. A string is a dryRun placeholder.
    */
   colors?: ThemeColors | string;
 }
@@ -1127,9 +1134,10 @@ export async function runDeploy(
   if (input.videoPath && input.videoUrl) {
     return fail("validate", "invalid_input", "Pass either videoPath or videoUrl, not both.");
   }
-  const reservedTags = (input.tags ?? []).filter((t) => t.startsWith("__"));
-  if (reservedTags.length > 0) {
-    return fail("validate", "invalid_input", `Tags starting with '__' are reserved: ${reservedTags.join(", ")}`);
+  // Judged after trimming: matching ignores surrounding spaces, so " __MSU" is a system tag too.
+  const reserved = reservedTags(input.tags);
+  if (reserved.length > 0) {
+    return fail("validate", "invalid_input", `Tags starting with '__' are reserved: ${reserved.join(", ")}`);
   }
   for (const [field, kind] of [["thumbnailPath", "image"], ["videoPath", "video"]] as const) {
     const given = input[field];
@@ -1187,15 +1195,21 @@ export async function runDeploy(
   // ── 4. Metadata (web publish dialog rules) ────────────────────────────
   // The lists the web dialog reads from the server: release note types and
   // existing tags (publishInfo). Either falls back to the built-in rules.
-  const [releaseTypeOptions, officialTags] = await Promise.all([readReleaseTypeOptions(), readOfficialTags()]);
-  const tagOptions = tagOptionsOf(officialTags);
+  const missing = missingPublishFields(mode, input, existing);
+  // The tag list is read only where it is used: shown (dryRun, the missing
+  // answer) or matched against (given tags).
+  const wantTagList = input.dryRun || missing.length > 0 || input.tags !== undefined;
+  const [releaseTypeOptions, officialTags] = await Promise.all([
+    readReleaseTypeOptions(),
+    wantTagList ? readOfficialTags() : Promise.resolve(null),
+  ]);
+  const tagOptions = officialTags ? tagOptionsOf(officialTags) : null;
   const typeFallback = releaseTypeFallbackWarning(releaseTypeOptions);
   if (typeFallback) warnings.push(typeFallback);
-  const missing = missingPublishFields(mode, input, existing);
   if (missing.length > 0) {
     const suggestedReleaseNote = suggestReleaseNote(cwd, mode, readDeployedSha(existing));
     const offered = suggestedReleaseNote.types.filter((t) => releaseTypeOptions.types.includes(t));
-    suggestedReleaseNote.types = (offered.length > 0 ? offered : releaseTypeOptions.types.slice(0, 1)) as ReleaseNoteType[];
+    suggestedReleaseNote.types = offered.length > 0 ? offered : releaseTypeOptions.types.slice(0, 1);
     return fail(
       "validate",
       "invalid_input",
@@ -1218,10 +1232,14 @@ export async function runDeploy(
   let userTags: string[] | undefined;
   let tagsMatched: Array<{ from: string; to: string }> = [];
   if (input.tags) {
-    const resolved = await resolveUserTags(input.tags, existing?.tag ?? [], officialTags);
+    const resolved = await resolveUserTags(input.tags, existing?.tag ?? [], officialTags ?? { names: null, reason: "not read" });
     warnings.push(...resolved.warnings);
     if (!resolved.ok) {
-      return fail("validate", "invalid_input", rejectedTagsHint(resolved.rejected, tagOptions), { rejectedTags: resolved.rejected, tagOptions });
+      return fail("validate", "invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.warnings), {
+        rejectedTags: resolved.rejected,
+        tagOptions,
+        warnings,
+      });
     }
     userTags = resolved.tags;
     tagsMatched = resolved.matched;
@@ -1256,11 +1274,13 @@ export async function runDeploy(
       : path.resolve(cwd, input.thumbnailPath)
     : undefined;
   // The theme colors are read again when the image the listing shows
-  // changes, as the web dialog does (publishInfo themeColorSource).
+  // changes, as the web dialog does (publishInfo themeColorSource). Only a
+  // value that differs from the live one counts, as in verse8_verse update:
+  // re-sending the current cover or video changes nothing on the listing.
   const colorPlan = themeColorSource({
     newImagePath: thumbnailAbs,
-    newImageUrl: input.imageUrl,
-    newVideo: !!(input.videoPath || input.videoUrl),
+    newImageUrl: input.imageUrl !== undefined && input.imageUrl !== existing?.imageUrl ? input.imageUrl : undefined,
+    newVideo: !!input.videoPath || (input.videoUrl !== undefined && input.videoUrl !== existing?.videoUrl),
     currentImageUrl: existing?.imageUrl,
     currentVideoUrl: existing?.videoUrl,
   });
@@ -1412,8 +1432,10 @@ export async function runDeploy(
     // A failure does not stop the deploy (the server does not need colors):
     // they are left out and the server keeps the current ones.
     const read = await readThemeColors(colorPlan.source, colorPlan.source.kind === "file" ? thumbnailBytes : undefined);
-    if (read.ok) fields.colors = read.colors;
-    else warnings.push(themeColorFailedWarning(read.reason));
+    if (read.ok) {
+      fields.colors = read.colors;
+      if (colorPlan.standsInForVideo) warnings.push(THEME_COLOR_STAND_IN_WARNING);
+    } else warnings.push(themeColorFailedWarning(read.reason));
   }
 
   // ── 7. Build + upload ─────────────────────────────────────────────────

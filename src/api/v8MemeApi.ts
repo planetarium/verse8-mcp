@@ -245,6 +245,9 @@ async function getPublicList<T>(pathname: string, query?: Record<string, string 
     // No token: the web reads these lists signed out (`auth: false`).
     const r = await v8Request<T>("GET", pathname, { query, signal: ac.signal });
     if (r.ok && r.data !== null) return { ok: true, data: r.data };
+    // The limit can fire while the body is read: v8Request then answers
+    // not-ok with the status that arrived (200), which is a timeout too.
+    if (ac.signal.aborted) return { ok: false, reason: `GET ${pathname}: no answer within ${PUBLISH_LIST_TIMEOUT_MS / 1000} s` };
     return { ok: false, reason: r.ok ? `GET ${pathname}: empty answer` : `GET ${pathname}: HTTP ${r.status}` };
   } catch (e) {
     return { ok: false, reason: ac.signal.aborted ? `GET ${pathname}: no answer within ${PUBLISH_LIST_TIMEOUT_MS / 1000} s` : safeHint(`GET ${pathname}: ${(e as Error).message}`) };

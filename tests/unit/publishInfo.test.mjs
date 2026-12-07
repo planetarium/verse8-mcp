@@ -1,32 +1,91 @@
 // publishInfo: the publish-dialog details the web fills in from the server —
-// the web's new-tag rule, when a media change reads the theme colors again,
-// and the color read itself. fetch is mocked.
+// the release note types and tags it lists, the web's new-tag rule, when a
+// media change reads the theme colors again, and the color read itself.
+// fetch is mocked.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  isPrivateHost,
   newTagProblem,
+  readOfficialTags,
+  readReleaseTypeOptions,
   readThemeColors,
+  rejectedTagsHint,
+  reservedTags,
   resolveUserTags,
+  tagOptionsOf,
   themeColorSource,
 } from "../../dist/tools/publishInfo.js";
 
-function withFetch(handler, fn) {
-  const saved = globalThis.fetch;
+const ALL_TYPES = ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"];
+const QUADS = ["#000000", "#111111", "#222222", "#333333"];
+
+async function withFetch(handler, fn) {
+  const saved = { fetch: globalThis.fetch, web: process.env.VERSE8_WEB_URL, api: process.env.VERSE8_API_URL };
   globalThis.fetch = handler;
-  return Promise.resolve(fn()).finally(() => {
-    globalThis.fetch = saved;
-  });
+  delete process.env.VERSE8_WEB_URL;
+  delete process.env.VERSE8_API_URL;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = saved.fetch;
+    for (const [k, v] of [["VERSE8_WEB_URL", saved.web], ["VERSE8_API_URL", saved.api]]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 }
+
+const answer = (status, body, headers = {}) => async () => new Response(JSON.stringify(body), { status, headers });
+
+// ── release note types ──
+
+test("readReleaseTypeOptions: only the server's types the tool schema accepts; none known or an odd answer → the built-in list", async () => {
+  const known = await withFetch(answer(200, { releaseType: ["New", "Hotfix", "BugFixes"] }), () => readReleaseTypeOptions());
+  assert.deepEqual(known, { types: ["New", "BugFixes"], fromServer: true }, "a type the server added first is not offered");
+  for (const body of [{ releaseType: ["new", "bugfixes"] }, { releaseType: [] }, { releaseType: [1] }, { types: ALL_TYPES }]) {
+    const r = await withFetch(answer(200, body), () => readReleaseTypeOptions());
+    assert.deepEqual(r.types, ALL_TYPES, JSON.stringify(body));
+    assert.equal(r.fromServer, false, JSON.stringify(body));
+    assert.ok(r.reason, JSON.stringify(body));
+  }
+});
+
+// ── tags ──
 
 test("newTagProblem: the web's rule — ≤15 characters of Hangul, Latin, digits, kana, CJK and spaces", () => {
   for (const ok of ["Action", "퍼즐 게임", "ぱずる", "カタカナ", "冒険", "Top 10", "x".repeat(15), "  padded  "]) {
     assert.equal(newTagProblem(ok), null, ok);
   }
   assert.match(newTagProblem("x".repeat(16)), /longer than 15/);
-  for (const bad of ["sci-fi", "C++", "🎮 game", "under_score", "a.b"]) assert.match(newTagProblem(bad), /only letters/, bad);
+  for (const bad of ["sci-fi", "C++", "🎮 game", "under_score", "a.b", "ゲーム"]) assert.match(newTagProblem(bad), /only letters/, bad);
   assert.equal(newTagProblem("   "), "empty");
+});
+
+test("readOfficialTags / tagOptionsOf: most used first, entries without a name and system tags left out", async () => {
+  const body = {
+    total: 5,
+    tags: [
+      { id: 1, name: "Puzzle", usageCount: 2 },
+      { id: 2, usageCount: 99 },
+      { id: 3, name: "__MSU", usageCount: 50 },
+      { id: 4, name: "Action", usageCount: 9 },
+      { id: 5, name: "Casual" },
+    ],
+  };
+  const official = await withFetch(answer(200, body), () => readOfficialTags());
+  assert.deepEqual(official.names, ["Action", "Puzzle", "Casual"]);
+  assert.deepEqual(tagOptionsOf(official), ["Action", "Puzzle", "Casual"]);
+  const down = await withFetch(answer(503, {}), () => readOfficialTags());
+  assert.equal(down.names, null);
+  assert.equal(tagOptionsOf(down), null);
+});
+
+test("reservedTags: a system tag is one after trimming", () => {
+  assert.deepEqual(reservedTags([" __MSU", "rpg", "__9C ", "a__b"]), [" __MSU", "__9C "]);
+  assert.deepEqual(reservedTags(undefined), []);
 });
 
 test("resolveUserTags: official tags, then the game's own tags, then the server search; a matched tag skips the new-tag rule", async () => {
@@ -36,69 +95,161 @@ test("resolveUserTags: official tags, then the game's own tags, then the server 
     searched.push(u.searchParams.get("tag"));
     return new Response(JSON.stringify({ total: 1, tags: [{ id: 1, name: "Hack-and-Slash", usageCount: 3 }, { id: 2, name: "__MSU", usageCount: 1 }] }), { status: 200 });
   };
-  const r = await withFetch(handler, () => resolveUserTags(["sci-fi", "MY TAG", "hack-and-slash", "__msu"], ["My Tag", "__review_required"], { names: ["Sci-Fi"] }));
-  // "__msu" would be refused by the callers before; here it must not match a system tag.
-  assert.equal(r.ok, false);
-  assert.deepEqual(r.rejected.map((x) => x.tag), ["__msu"]);
-  const ok = await withFetch(handler, () => resolveUserTags(["sci-fi", "MY TAG", "hack-and-slash"], ["My Tag"], { names: ["Sci-Fi"] }));
+  const ok = await withFetch(handler, () => resolveUserTags(["sci-fi", "MY TAG", "hack-and-slash", "a"], ["My Tag"], { names: ["Sci-Fi"] }));
   assert.equal(ok.ok, true, JSON.stringify(ok));
-  assert.deepEqual(ok.tags, ["Sci-Fi", "My Tag", "Hack-and-Slash"]);
+  assert.deepEqual(ok.tags, ["Sci-Fi", "My Tag", "Hack-and-Slash", "a"]);
   assert.deepEqual(ok.matched, [
     { from: "sci-fi", to: "Sci-Fi" },
     { from: "MY TAG", to: "My Tag" },
     { from: "hack-and-slash", to: "Hack-and-Slash" },
   ]);
-  assert.ok(!searched.includes("sci-fi") && !searched.includes("MY TAG"), "known tags are not searched for");
+  assert.deepEqual(searched, ["hack-and-slash"], "known tags and 1-character tags are not searched for");
   assert.deepEqual(ok.warnings, []);
 });
 
-test("themeColorSource: the web's rule for when a media change reads the theme colors again", () => {
-  const cover = "https://contents.verse8.io/verses/old.png";
-  // First deploy / no video: the new cover.
-  assert.deepEqual(themeColorSource({ newImagePath: "/p/c.png", newVideo: false }), { source: { kind: "file", path: "/p/c.png" }, standsInForVideo: false });
-  assert.deepEqual(themeColorSource({ newImageUrl: "https://x/c.png", newVideo: false, currentImageUrl: cover }), { source: { kind: "url", url: "https://x/c.png" }, standsInForVideo: false });
-  // A new video: the web reads its frame; the cover stands in.
-  assert.deepEqual(themeColorSource({ newVideo: true, currentImageUrl: cover }), { source: { kind: "url", url: cover }, standsInForVideo: true });
-  // The video removed: from the cover.
-  assert.deepEqual(themeColorSource({ newVideo: false, clearVideo: true, currentImageUrl: cover, currentVideoUrl: "https://v/a.mp4" }), { source: { kind: "url", url: cover }, standsInForVideo: false });
-  // A new cover while the video stays: nothing.
-  assert.equal(themeColorSource({ newImageUrl: "https://x/c.png", newVideo: false, currentImageUrl: cover, currentVideoUrl: "https://v/a.mp4" }), null);
-  // Nothing the listing shows changes.
-  assert.equal(themeColorSource({ newVideo: false, currentImageUrl: cover }), null);
+test("resolveUserTags: a system tag on the game or in the search never matches", async () => {
+  const handler = answer(200, { total: 1, tags: [{ id: 2, name: "__MSU", usageCount: 1 }] });
+  const r = await withFetch(handler, () => resolveUserTags(["__review_required", "__msu"], ["__review_required"], { names: [] }));
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.rejected.map((x) => x.tag), ["__review_required", "__msu"]);
 });
 
-test("readThemeColors: maps the four quarters to primary…quaternary; a 500 or an odd answer is a reason, not a throw", async () => {
-  const bytes = new Uint8Array([1, 2, 3]);
-  const answer = (status, body) => async () => new Response(JSON.stringify(body), { status });
-  const ok = await withFetch(answer(200, { imageQuadrants: ["#000000", "#111111", "#222222", "#333333"] }), () => readThemeColors({ kind: "file", path: "/unused" }, bytes));
+test("resolveUserTags: each failed list says what was still matched", async () => {
+  // Official list read, search down: official + on-game matches still apply.
+  const searchDown = await withFetch(answer(503, {}), () => resolveUserTags(["action", "brand new"], ["Mine"], { names: ["Action"] }));
+  assert.equal(searchDown.ok, true);
+  assert.deepEqual(searchDown.tags, ["Action", "brand new"]);
+  assert.equal(searchDown.warnings.length, 1);
+  assert.match(searchDown.warnings[0], /tag search could not be read \(GET \/v1\/verse-tag\/search: HTTP 503\); tags were matched only against the official tag list and the tags already on the game/);
+  // Official list down, search up: the search match still applies.
+  const officialDown = await withFetch(answer(200, { total: 1, tags: [{ id: 9, name: "Sci-Fi" }] }), () =>
+    resolveUserTags(["sci-fi"], [], { names: null, reason: "GET /v1/verse-tag/tags: HTTP 503" }),
+  );
+  assert.equal(officialDown.ok, true);
+  assert.deepEqual(officialDown.tags, ["Sci-Fi"]);
+  assert.equal(officialDown.warnings.length, 1);
+  assert.match(officialDown.warnings[0], /official tag list could not be read .*HTTP 503.*matched only against the tags already on the game and the server's tag search/);
+});
+
+test("rejectedTagsHint: says the lists were down when they were, so the refusal does not read as permanent", () => {
+  const rejected = [{ tag: "Sci-Fi", reason: "only letters" }];
+  assert.doesNotMatch(rejectedTagsHint(rejected, ["Action"]), /could not be read/);
+  assert.match(rejectedTagsHint(rejected, null, ["The server's tag search could not be read (x)"]), /could not be read just now/);
+});
+
+// ── theme colors: when ──
+
+test("themeColorSource: the web's rule for when a media change reads the theme colors again", () => {
+  const cover = "https://contents.verse8.io/verses/old.png";
+  const video = "https://v/a.mp4";
+  const cases = [
+    // [input, expected]
+    [{ newImagePath: "/p/c.png", newVideo: false }, { source: { kind: "file", path: "/p/c.png" }, standsInForVideo: false }],
+    [{ newImageUrl: "https://x/c.png", newVideo: false, currentImageUrl: cover }, { source: { kind: "url", url: "https://x/c.png" }, standsInForVideo: false }],
+    // A new video: the cover stands in for its first frame — the new cover first.
+    [{ newVideo: true, currentImageUrl: cover }, { source: { kind: "url", url: cover }, standsInForVideo: true }],
+    [{ newImageUrl: "https://x/c.png", newVideo: true, currentImageUrl: cover }, { source: { kind: "url", url: "https://x/c.png" }, standsInForVideo: true }],
+    [{ newVideo: true }, null],
+    // The video removed: from the cover, the new one first.
+    [{ newVideo: false, clearVideo: true, currentImageUrl: cover, currentVideoUrl: video }, { source: { kind: "url", url: cover }, standsInForVideo: false }],
+    [{ newImageUrl: "https://x/c.png", newVideo: false, clearVideo: true, currentImageUrl: cover, currentVideoUrl: video }, { source: { kind: "url", url: "https://x/c.png" }, standsInForVideo: false }],
+    // Clearing a video that was never there changes nothing.
+    [{ newVideo: false, clearVideo: true, currentImageUrl: cover }, null],
+    // A new cover while the video stays: the colors stay with the video.
+    [{ newImageUrl: "https://x/c.png", newVideo: false, currentImageUrl: cover, currentVideoUrl: video }, null],
+    [{ newVideo: false, currentImageUrl: cover }, null],
+  ];
+  for (const [input, expected] of cases) assert.deepEqual(themeColorSource(input), expected, JSON.stringify(input));
+});
+
+// ── theme colors: the read ──
+
+test("readThemeColors: maps the four quarters to primary…quaternary and sends a typed image file", async () => {
+  let sent;
+  const handler = async (url, init) => {
+    sent = { url: new URL(url), file: init.body.get("image"), auth: init.headers?.Authorization };
+    return new Response(JSON.stringify({ imageQuadrants: QUADS }), { status: 200 });
+  };
+  const ok = await withFetch(handler, () => readThemeColors({ kind: "file", path: "/p/cover.webp" }, new Uint8Array([1, 2, 3])));
   assert.deepEqual(ok, { ok: true, colors: { primary: "#000000", secondary: "#111111", tertiary: "#222222", quaternary: "#333333" } });
-  const bad = await withFetch(answer(500, { error: "Input buffer contains unsupported image format" }), () => readThemeColors({ kind: "file", path: "/unused" }, bytes));
+  assert.equal(sent.url.href, "https://verse8.io/api/analyze-image");
+  assert.equal(sent.auth, undefined);
+  assert.equal(sent.file.type, "image/webp");
+  assert.equal(sent.file.name, "cover.webp");
+});
+
+test("readThemeColors: a 500, an odd answer or a network error is a reason, not a throw", async () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const file = { kind: "file", path: "/p/c.png" };
+  const bad = await withFetch(answer(500, { error: "Input buffer contains unsupported image format" }), () => readThemeColors(file, bytes));
   assert.equal(bad.ok, false);
   assert.match(bad.reason, /HTTP 500/);
-  const odd = await withFetch(answer(200, { imageQuadrants: ["red"] }), () => readThemeColors({ kind: "file", path: "/unused" }, bytes));
-  assert.equal(odd.ok, false);
-  const thrown = await withFetch(async () => { throw new Error("ECONNRESET"); }, () => readThemeColors({ kind: "file", path: "/unused" }, bytes));
+  // Each check alone: four non-hex values, and three valid ones.
+  for (const q of [["red", "green", "blue", "gray"], QUADS.slice(0, 3)]) {
+    const odd = await withFetch(answer(200, { imageQuadrants: q }), () => readThemeColors(file, bytes));
+    assert.equal(odd.ok, false, JSON.stringify(q));
+    assert.match(odd.reason, /unexpected answer/);
+  }
+  const thrown = await withFetch(async () => { throw new Error("ECONNRESET"); }, () => readThemeColors(file, bytes));
   assert.equal(thrown.ok, false);
   assert.match(thrown.reason, /ECONNRESET/);
 });
 
-test("readThemeColors: a hosted cover is downloaded without credentials; non-http schemes and oversized images are not read", async () => {
+test("readThemeColors: a hosted cover is downloaded over https without credentials and redirects, typed from its answer", async () => {
   const seen = [];
   const handler = async (url, init = {}) => {
     const u = new URL(url);
-    seen.push({ path: u.pathname, auth: init.headers?.Authorization });
-    if (u.pathname === "/big.png") return new Response("x", { status: 200, headers: { "content-length": String(5_000_000) } });
-    if (u.pathname === "/c.png") return new Response(new Uint8Array([9, 9]), { status: 200 });
-    return new Response(JSON.stringify({ imageQuadrants: ["#000000", "#111111", "#222222", "#333333"] }), { status: 200 });
+    seen.push({ path: u.pathname, auth: init.headers?.Authorization, redirect: init.redirect, file: init.body instanceof FormData ? init.body.get("image") : null });
+    if (u.pathname === "/c") return new Response(new Uint8Array([9, 9]), { status: 200, headers: { "content-type": "image/jpeg" } });
+    return new Response(JSON.stringify({ imageQuadrants: QUADS }), { status: 200 });
   };
-  const ok = await withFetch(handler, () => readThemeColors({ kind: "url", url: "https://cdn.example.com/c.png" }));
+  const ok = await withFetch(handler, () => readThemeColors({ kind: "url", url: "https://cdn.example.com/c" }));
   assert.equal(ok.ok, true, JSON.stringify(ok));
-  assert.deepEqual(seen.map((s) => s.path), ["/c.png", "/api/analyze-image"]);
+  assert.deepEqual(seen.map((s) => s.path), ["/c", "/api/analyze-image"]);
   assert.ok(seen.every((s) => s.auth === undefined));
-  const big = await withFetch(handler, () => readThemeColors({ kind: "url", url: "https://cdn.example.com/big.png" }));
-  assert.equal(big.ok, false);
-  assert.match(big.reason, /larger than/);
-  const file = await withFetch(handler, () => readThemeColors({ kind: "url", url: "file:///etc/passwd" }));
-  assert.equal(file.ok, false);
-  assert.match(file.reason, /unsupported scheme/);
+  assert.equal(seen[0].redirect, "error");
+  assert.equal(seen[1].file.type, "image/jpeg");
+  assert.equal(seen[1].file.name, "cover.jpg");
+});
+
+test("readThemeColors: an oversized cover is refused by its header and while it streams without one", async () => {
+  const declared = await withFetch(async () => new Response("x", { status: 200, headers: { "content-length": String(5_000_000) } }), () =>
+    readThemeColors({ kind: "url", url: "https://cdn.example.com/big.png" }),
+  );
+  assert.equal(declared.ok, false);
+  assert.match(declared.reason, /larger than/);
+  // No Content-Length: chunks of 1 MB until past the 4 MB limit, then the read stops.
+  let pulled = 0;
+  let cancelled = false;
+  const stream = new ReadableStream({
+    pull(c) {
+      pulled++;
+      c.enqueue(new Uint8Array(1_000_000));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const streamed = await withFetch(async () => new Response(stream, { status: 200 }), () => readThemeColors({ kind: "url", url: "https://cdn.example.com/endless.png" }));
+  assert.equal(streamed.ok, false);
+  assert.match(streamed.reason, /larger than/);
+  assert.ok(pulled <= 7, `stopped early (${pulled} chunks)`);
+  assert.equal(cancelled, true);
+});
+
+test("readThemeColors: http, other schemes and local or private hosts are not downloaded from", async () => {
+  let called = 0;
+  const handler = async () => {
+    called++;
+    return new Response("{}", { status: 200 });
+  };
+  for (const url of ["http://cdn.example.com/c.png", "file:///etc/passwd", "https://127.0.0.1/c.png", "https://localhost/c.png", "https://169.254.169.254/latest", "https://[::1]/c.png", "https://192.168.0.2/c.png"]) {
+    const r = await withFetch(handler, () => readThemeColors({ kind: "url", url }));
+    assert.equal(r.ok, false, url);
+  }
+  assert.equal(called, 0);
+  assert.equal(isPrivateHost("contents.verse8.io"), false);
+  assert.equal(isPrivateHost("10.1.2.3"), true);
+  assert.equal(isPrivateHost("172.20.0.1"), true);
+  assert.equal(isPrivateHost("172.32.0.1"), false);
 });

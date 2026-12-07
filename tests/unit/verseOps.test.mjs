@@ -84,7 +84,9 @@ async function withApi(routes, f) {
 const USER_RUNS = { canAsk: true, ask: async () => ({ action: "accept", content: { choice: "Run" } }) };
 const run = (dir, input) => runVerseOps(verseOpsInputSchema.parse({ projectDir: dir, ...input }), dir, USER_RUNS);
 // The theme color read (POST /api/analyze-image) stores nothing: not a write.
+// It does send the cover out, so the tests count it on its own.
 const writes = (calls) => calls.filter((c) => c.method !== "GET" && c.path !== "/api/analyze-image");
+const analyzeCalls = (calls) => calls.filter((c) => c.path === "/api/analyze-image");
 
 // Preview, then run with the planId the preview returned (as a host does
 // after the user approved). Without a planId (refusal / no-op) the preview's
@@ -151,6 +153,7 @@ test("update without planId: preview only — changes listed, current visibility
     assert.match(r.publishBody.colors, /^<analyze:.*cover\.png>$/);
     assert.ok(!r.warnings.some((w) => /theme colors/.test(w)), JSON.stringify(r.warnings));
     assert.deepEqual(writes(calls), []);
+    assert.deepEqual(analyzeCalls(calls), [], "a preview sends the cover nowhere");
   });
 });
 
@@ -210,6 +213,111 @@ test("update tags: an existing tag in another letter case is sent with its spell
     assert.deepEqual(bad.tagOptions, ["Action"]);
     assert.deepEqual(writes(calls), []);
   });
+});
+
+test("update: the color read fails during the run (500) → the update goes out without colors (no placeholder), with a warning", async () => {
+  const dir = project();
+  await withApi(
+    {
+      "GET /v1/verse/verseId": () => json(200, LIVE),
+      "POST /api/upload": () => json(200, { publicUrl: "https://contents.verse8.io/verses/x/new.png" }),
+      "POST /api/analyze-image": () => json(500, { error: "Invalid image" }),
+      [`POST /v1/verse/update/${VERSE}`]: (_u, body) => json(201, { ...LIVE, ...body }),
+    },
+    async (calls) => {
+      const r = await runP(dir, { action: "update", title: "New title", thumbnailPath: "cover.png" });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      const post = calls.find((c) => c.path === `/v1/verse/update/${VERSE}`);
+      assert.deepEqual(post.body, {
+        visibility: "Private",
+        sendNotificationToFollowers: false,
+        title: "New title",
+        imageUrl: "https://contents.verse8.io/verses/x/new.png",
+      });
+      assert.ok(r.warnings.some((w) => /theme colors could not be read .*HTTP 500/.test(w)), JSON.stringify(r.warnings));
+    },
+  );
+});
+
+test("update: a planId that does not match the preview → refused, and the cover is sent nowhere", async () => {
+  const dir = project();
+  await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async (calls) => {
+    const r = await run(dir, { action: "update", title: "New title", thumbnailPath: "cover.png", planId: "v1.0000000000000000" });
+    assert.equal(r.ok, false);
+    assert.deepEqual(writes(calls), []);
+    assert.deepEqual(analyzeCalls(calls), []);
+  });
+});
+
+test("update: the color read happens before the last re-read, so the write follows the check right away", async () => {
+  const dir = project();
+  await withApi(
+    {
+      "GET /v1/verse/verseId": () => json(200, LIVE),
+      "GET /verses/x/hosted.png": () => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } }),
+      "POST /api/analyze-image": () => json(200, { imageQuadrants: ["#010203", "#040506", "#070809", "#0a0b0c"] }),
+      [`POST /v1/verse/update/${VERSE}`]: (_u, body) => json(201, { ...LIVE, ...body }),
+    },
+    async (calls) => {
+      // A hosted cover: no upload, so before this change nothing re-read the game after the color read.
+      const r = await runP(dir, { action: "update", imageUrl: "https://contents.verse8.io/verses/x/hosted.png" });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      const paths = calls.map((c) => `${c.method} ${c.path}`);
+      const analyze = paths.indexOf("POST /api/analyze-image");
+      const lastRead = paths.lastIndexOf("GET /v1/verse/verseId");
+      const write = paths.indexOf(`POST /v1/verse/update/${VERSE}`);
+      assert.ok(analyze < lastRead && lastRead < write, paths.join("\n"));
+    },
+  );
+});
+
+test("update: an imageUrl equal to the current cover reads no colors; a new videoUrl reads them from the cover standing in for it", async () => {
+  const dir = project();
+  await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async () => {
+    const same = await run(dir, { action: "update", title: "x title", imageUrl: LIVE.imageUrl });
+    assert.equal(same.ok, true, JSON.stringify(same));
+    assert.equal("colors" in same.publishBody, false);
+    const video = await run(dir, { action: "update", videoUrl: "https://contents.verse8.io/verses/x/v.mp4" });
+    assert.equal(video.publishBody.colors, `<analyze:${LIVE.imageUrl} (cover, standing in for the video)>`);
+  });
+});
+
+test("update tags: the same tags in another case are no change", async () => {
+  const dir = project();
+  await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async (calls) => {
+    const r = await run(dir, { action: "update", tags: ["rpg"] });
+    assert.equal(r.error, "invalid_input");
+    assert.match(r.hint, /Nothing to change/);
+    assert.deepEqual(writes(calls), []);
+  });
+});
+
+test("update tags: the tag list cannot be read → the preview goes on and says so", async () => {
+  const dir = project();
+  await withApi(
+    { "GET /v1/verse/verseId": () => json(200, LIVE), "GET /v1/verse-tag/tags": () => json(503, {}) },
+    async () => {
+      const r = await run(dir, { action: "update", tags: ["Brand new"] });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.ok(r.warnings.some((w) => /official tag list could not be read/.test(w)), JSON.stringify(r.warnings));
+    },
+  );
+});
+
+test("release_note_update: the release types cannot be read → the built-in list, and the warning reaches the result", async () => {
+  const dir = project();
+  await withApi(
+    {
+      "GET /v1/verse/releaseType": () => json(503, {}),
+      [`GET /v1/verse/${VERSE}/release-notes/version/3`]: () => json(200, NOTE),
+      "GET /v1/auth/verify": () => json(200, { userUid: 100012, walletAddress: "0xabc" }),
+    },
+    async () => {
+      const r = await run(dir, { action: "release_note_update", buildVersion: 3, releaseNoteTypes: ["BugFixes"] });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.ok(r.warnings.some((w) => /release note types could not be used/.test(w)), JSON.stringify(r.warnings));
+    },
+  );
 });
 
 test("update: a new cover while a preview video stays does not read the theme colors (they stay with the video, as on the web)", async () => {

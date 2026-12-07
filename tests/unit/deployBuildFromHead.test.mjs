@@ -240,9 +240,12 @@ function makeDeployableRepo() {
  */
 async function deployWithFakes(dir, extra, routes = {}, sent = []) {
   const { bin, uploaded } = fakeToolchain(dir);
-  const saved = { fetch: globalThis.fetch, tok: process.env.VERSE8_ACCESS_TOKEN, path: process.env.PATH };
+  const saved = { fetch: globalThis.fetch, tok: process.env.VERSE8_ACCESS_TOKEN, path: process.env.PATH, web: process.env.VERSE8_WEB_URL, api: process.env.VERSE8_API_URL };
   process.env.VERSE8_ACCESS_TOKEN = "test-token";
   process.env.PATH = bin + path.delimiter + process.env.PATH;
+  // The default hosts, whatever the machine running the tests points them at.
+  delete process.env.VERSE8_WEB_URL;
+  delete process.env.VERSE8_API_URL;
   globalThis.fetch = async (url, init) => {
     const u = new URL(url);
     const p = u.pathname;
@@ -278,8 +281,10 @@ async function deployWithFakes(dir, extra, routes = {}, sent = []) {
   } finally {
     globalThis.fetch = saved.fetch;
     process.env.PATH = saved.path;
-    if (saved.tok === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
-    else process.env.VERSE8_ACCESS_TOKEN = saved.tok;
+    for (const [k, v] of [["VERSE8_ACCESS_TOKEN", saved.tok], ["VERSE8_WEB_URL", saved.web], ["VERSE8_API_URL", saved.api]]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 }
 
@@ -334,6 +339,53 @@ test("runDeploy update with a new cover the color route cannot read (500): publi
   assert.equal(sent.length, 1, "the publish still happened");
   assert.equal("colors" in sent[0], false);
   assert.ok(res.warnings.some((w) => /theme colors could not be read .*HTTP 500/.test(w)), JSON.stringify(res.warnings));
+});
+
+test("runDeploy update with a local thumbnail: the uploaded bytes are the analyzed bytes, and the colors go into the body", async () => {
+  const { dir } = makeDeployableRepo();
+  const cover = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7]);
+  fs.writeFileSync(path.join(dir, "cover.png"), cover);
+  const seen = [];
+  const sent = [];
+  let uploadedBytes;
+  const routes = {
+    ...coverRoutes(() => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 }), seen),
+    "POST /api/upload": async (_u, init) => {
+      uploadedBytes = Buffer.from(await init.body.get("file").arrayBuffer());
+      return new Response(JSON.stringify({ publicUrl: "https://contents.verse8.io/verses/new.png" }), { status: 200 });
+    },
+  };
+  await deployWithFakes(dir, { thumbnailPath: "cover.png", files: ["game.js"] }, routes, sent);
+  const analyzed = Buffer.from(await seen[0].image.arrayBuffer());
+  assert.deepEqual(analyzed, cover);
+  assert.deepEqual(uploadedBytes, cover);
+  assert.equal(seen[0].image.type, "image/png");
+  assert.equal(sent[0].imageUrl, "https://contents.verse8.io/verses/new.png");
+  assert.equal(sent[0].colors.primary, "#112233");
+});
+
+test("runDeploy update with a new video: colors from the cover, and the result says they stand in for the video", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  const routes = {
+    ...coverRoutes(() => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 }), seen),
+    "GET /live.png": () => new Response(new Uint8Array([1, 2]), { status: 200, headers: { "content-type": "image/png" } }),
+  };
+  const { res } = await deployWithFakes(dir, { videoUrl: "https://contents.verse8.io/new.mp4" }, routes, sent);
+  assert.equal(sent[0].colors.primary, "#112233");
+  assert.ok(res.warnings.some((w) => /not from the new video's first frame/.test(w)), JSON.stringify(res.warnings));
+});
+
+test("runDeploy update with tags (real run): the existing spelling is what is published, not the given one", async () => {
+  const { dir } = makeDeployableRepo();
+  const sent = [];
+  const routes = {
+    "GET /v1/verse-tag/tags": () => new Response(JSON.stringify({ total: 1, tags: [{ id: 1, name: "Action", usageCount: 9 }] }), { status: 200 }),
+  };
+  const { res } = await deployWithFakes(dir, { tags: ["ACTION", "rpg"] }, routes, sent);
+  assert.deepEqual(sent[0].tag, ["Action", "rpg"]);
+  assert.deepEqual(res.tagsMatched, [{ from: "ACTION", to: "Action" }]);
 });
 
 test("runDeploy update without a new cover: no color read, and no colors sent (the server keeps the current ones)", async () => {

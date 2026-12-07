@@ -813,8 +813,55 @@ test("runDeploy dryRun: missing fields → the answer carries the server's types
   assert.equal(res.ok, false);
   assert.deepEqual(res.releaseNoteTypeOptions, ["Improvements", "BugFixes"]);
   assert.deepEqual(res.tagOptions, ["Action", "Puzzle"]);
-  // A first deploy's draft would be New; the server does not offer it here.
-  assert.ok(res.suggestedReleaseNote.types.every((t) => ["Improvements", "BugFixes"].includes(t)), JSON.stringify(res.suggestedReleaseNote.types));
+  // A first deploy's draft would be New; the server does not offer it here,
+  // so the first offered type replaces it.
+  assert.deepEqual(res.suggestedReleaseNote.types, ["Improvements"]);
+  // An offered draft type is kept, not replaced.
+  const { handler: offers } = router(firstDeployRoutes({ "GET /v1/verse/releaseType": () => json(200, { releaseType: ["BugFixes", "New"] }) }));
+  const kept = await withEnvToken(() => withFetch(offers, () => runDeploy(dryRunInput(dir), dir)));
+  assert.deepEqual(kept.suggestedReleaseNote.types, ["New"]);
+});
+
+test("runDeploy dryRun: a type the server lists that the tool schema does not know is not offered", async () => {
+  const dir = makeProject();
+  const { handler } = router(firstDeployRoutes({ "GET /v1/verse/releaseType": () => json(200, { releaseType: ["New", "Hotfix", "BugFixes"] }) }));
+  const res = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir), dir)));
+  assert.deepEqual(res.releaseNoteTypeOptions, ["New", "BugFixes"]);
+  // Another spelling of every type: the built-in list, not a refusal of every type.
+  const { handler: odd } = router(firstDeployRoutes({ "GET /v1/verse/releaseType": () => json(200, { releaseType: ["new", "bugfixes"] }) }));
+  const ok = await withEnvToken(() => withFetch(odd, () => runDeploy(dryRunInput(dir, FULL_FIRST), dir)));
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.ok(ok.warnings.some((w) => /release note types could not be used/.test(w)), JSON.stringify(ok.warnings));
+});
+
+test("runDeploy dryRun: a tag that is a system tag once trimmed is refused before any network call", async () => {
+  const dir = makeProject();
+  const { calls, handler } = router(firstDeployRoutes());
+  const res = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: [" __MSU"] }), dir)));
+  assert.equal(res.error, "invalid_input");
+  assert.match(res.hint, /reserved/);
+  assert.deepEqual(calls, []);
+});
+
+test("runDeploy dryRun: the lists are down and a tag breaks the new-tag rule → refused, and the refusal carries the list warnings", async () => {
+  const dir = makeProject();
+  const down = () => json(503, {});
+  const { handler } = router(firstDeployRoutes({ "GET /v1/verse-tag/tags": down, "GET /v1/verse-tag/search": down }));
+  const res = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["Sci-Fi"] }), dir)));
+  assert.equal(res.error, "invalid_input");
+  assert.match(res.hint, /could not be read just now/);
+  assert.ok(res.warnings.some((w) => /official tag list could not be read/.test(w)), JSON.stringify(res.warnings));
+});
+
+test("runDeploy dryRun update: re-sending the current cover or video reads no theme colors", async () => {
+  const dir = makeProject();
+  const live = { verseId: VERSE, isOwner: true, title: "Live Game", imageUrl: "https://contents.verse8.io/live.png", videoUrl: "https://contents.verse8.io/live.mp4", tag: ["rpg"], visibility: "Public" };
+  const { handler } = router({ "GET /v1/verse/verseId": () => json(200, live) });
+  const same = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...NOTES, imageUrl: live.imageUrl, videoUrl: live.videoUrl }), dir)));
+  assert.equal(same.ok, true, JSON.stringify(same));
+  assert.equal("colors" in same.publishBody, false);
+  const newVideo = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...NOTES, videoUrl: "https://contents.verse8.io/new.mp4" }), dir)));
+  assert.equal(newVideo.publishBody.colors, `<analyze:${live.imageUrl} (cover, standing in for the video)>`);
 });
 
 test("runDeploy dryRun: the lists cannot be read → built-in rules with warnings, the deploy is not stopped", async () => {
@@ -828,9 +875,10 @@ test("runDeploy dryRun: the lists cannot be read → built-in rules with warning
   assert.deepEqual(res.releaseNoteTypeOptions, ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"]);
   assert.equal(res.tagOptions, null);
   assert.deepEqual(res.publishBody.tag, ["action"], "kept as given: nothing to match against");
-  assert.equal(res.warnings.length, 2, JSON.stringify(res.warnings));
-  assert.ok(res.warnings.some((w) => /release note types could not be read/.test(w)));
-  assert.ok(res.warnings.some((w) => /tag list could not be read/.test(w)));
+  assert.equal(res.warnings.length, 3, JSON.stringify(res.warnings));
+  assert.ok(res.warnings.some((w) => /release note types could not be used/.test(w)));
+  assert.ok(res.warnings.some((w) => /official tag list could not be read/.test(w)));
+  assert.ok(res.warnings.some((w) => /tag search could not be read/.test(w)));
 });
 
 test("runDeploy dryRun: project matching both MSU and 9C → MSU tags only, nineChronicles false", async () => {

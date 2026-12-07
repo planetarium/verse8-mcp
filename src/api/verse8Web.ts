@@ -160,9 +160,10 @@ export const ANALYZE_IMAGE_TIMEOUT_MS = 20_000;
  * token is sent. It answers 500 for bytes it cannot read as an image.
  * Never throws: a failure is a reason for a warning, not for a failed deploy.
  */
-export async function analyzeImageColors(image: Blob): Promise<{ ok: true; colors: ThemeColors } | { ok: false; reason: string }> {
+export async function analyzeImageColors(image: Blob, filename = "cover.png"): Promise<{ ok: true; colors: ThemeColors } | { ok: false; reason: string }> {
   const form = new FormData();
-  form.append("image", image, "image");
+  // Like the web's useAnalyzeImage: the field `image`, a typed image file.
+  form.append("image", image, filename);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), ANALYZE_IMAGE_TIMEOUT_MS);
   try {
