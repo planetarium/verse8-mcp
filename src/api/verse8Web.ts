@@ -154,9 +154,11 @@ export const ANALYZE_IMAGE_TIMEOUT_MS = 20_000;
 
 /**
  * POST /api/analyze-image multipart {image} → {imageQuadrants: [4 hex]} —
- * the dominant color of each quarter of the image (top-left, top-right,
- * bottom-left, bottom-right), mapped to primary…quaternary the way the web's
- * useAnalyzeImage does. The route needs no login and stores nothing, so no
+ * the dominant color of each quarter of the image as "#rrggbb", in the
+ * order top-left, top-right, bottom-left, bottom-right (verse8-vibe develop
+ * 3fd95339 `src/app/(main)/api/analyze-image/route.ts` gridDominants, 2×2,
+ * left to right then top to bottom), mapped to primary…quaternary in that
+ * order as `src/hooks/useAnalyzeImage.ts` does (imageQuadrants[0]…[3]). The route needs no login and stores nothing, so no
  * token is sent. It answers 500 for bytes it cannot read as an image.
  * Never throws: a failure is a reason for a warning, not for a failed deploy.
  */

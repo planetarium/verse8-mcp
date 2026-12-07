@@ -28,6 +28,7 @@ import {
   unsafeInstallCommandTokens,
 } from "../../dist/tools/deploy.js";
 import { buildV8CommitMessage } from "../../dist/format/v8CommitMessage.js";
+import { resetPublishListCache } from "../../dist/tools/publishInfo.js";
 import { DEPLOY_TOOL, createServer } from "../../dist/server.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -133,6 +134,8 @@ const PUBLISH_LIST_ROUTES = {
 
 /** Records every request and answers from a route table keyed by "METHOD path". */
 function router(routes) {
+  // Each test's routes answer the release types, not a list cached earlier.
+  resetPublishListCache();
   const calls = [];
   const handler = async (url, init = {}) => {
     const u = new URL(url);
@@ -831,7 +834,8 @@ test("runDeploy dryRun: a type the server lists that the tool schema does not kn
   const { handler: odd } = router(firstDeployRoutes({ "GET /v1/verse/releaseType": () => json(200, { releaseType: ["new", "bugfixes"] }) }));
   const ok = await withEnvToken(() => withFetch(odd, () => runDeploy(dryRunInput(dir, FULL_FIRST), dir)));
   assert.equal(ok.ok, true, JSON.stringify(ok));
-  assert.ok(ok.warnings.some((w) => /release note types could not be used/.test(w)), JSON.stringify(ok.warnings));
+  assert.ok(ok.notices.some((w) => /release note types could not be used/.test(w)), JSON.stringify(ok.notices));
+  assert.deepEqual(ok.warnings, [], "a list fallback is a notice, not a warning that asks for confirmation");
 });
 
 test("runDeploy dryRun: a tag that is a system tag once trimmed is refused before any network call", async () => {
@@ -850,7 +854,22 @@ test("runDeploy dryRun: the lists are down and a tag breaks the new-tag rule →
   const res = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["Sci-Fi"] }), dir)));
   assert.equal(res.error, "invalid_input");
   assert.match(res.hint, /could not be read just now/);
-  assert.ok(res.warnings.some((w) => /official tag list could not be read/.test(w)), JSON.stringify(res.warnings));
+  assert.ok(res.notices.some((w) => /official tag list could not be read/.test(w)), JSON.stringify(res.notices));
+});
+
+test("runDeploy dryRun without tags, and the missing answer: a tag list that cannot be read is said in notices", async () => {
+  const dir = makeProject();
+  const { handler } = router(firstDeployRoutes({ "GET /v1/verse-tag/tags": () => json(503, {}) }));
+  const missing = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir), dir)));
+  assert.equal(missing.ok, false);
+  assert.equal(missing.tagOptions, null);
+  assert.ok(missing.notices.some((n) => /tag list could not be read .*tagOptions is null/.test(n)), JSON.stringify(missing.notices));
+  const live = { verseId: VERSE, isOwner: true, title: "Live Game", imageUrl: "https://contents.verse8.io/live.png", tag: ["rpg"], visibility: "Public" };
+  const { handler: upd } = router({ "GET /v1/verse/verseId": () => json(200, live), "GET /v1/verse-tag/tags": () => json(503, {}) });
+  const dry = await withEnvToken(() => withFetch(upd, () => runDeploy(dryRunInput(dir, NOTES), dir)));
+  assert.equal(dry.ok, true, JSON.stringify(dry));
+  assert.deepEqual(dry.warnings, []);
+  assert.ok(dry.notices.some((n) => /tag list could not be read/.test(n)), JSON.stringify(dry.notices));
 });
 
 test("runDeploy dryRun update: re-sending the current cover or video reads no theme colors", async () => {
@@ -875,10 +894,11 @@ test("runDeploy dryRun: the lists cannot be read → built-in rules with warning
   assert.deepEqual(res.releaseNoteTypeOptions, ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"]);
   assert.equal(res.tagOptions, null);
   assert.deepEqual(res.publishBody.tag, ["action"], "kept as given: nothing to match against");
-  assert.equal(res.warnings.length, 3, JSON.stringify(res.warnings));
-  assert.ok(res.warnings.some((w) => /release note types could not be used/.test(w)));
-  assert.ok(res.warnings.some((w) => /official tag list could not be read/.test(w)));
-  assert.ok(res.warnings.some((w) => /tag search could not be read/.test(w)));
+  assert.deepEqual(res.warnings, [], "list fallbacks do not ask for confirmation");
+  assert.equal(res.notices.length, 3, JSON.stringify(res.notices));
+  assert.ok(res.notices.some((w) => /release note types could not be used/.test(w)));
+  assert.ok(res.notices.some((w) => /official tag list could not be read/.test(w)));
+  assert.ok(res.notices.some((w) => /tag search could not be read/.test(w)));
 });
 
 test("runDeploy dryRun: project matching both MSU and 9C → MSU tags only, nineChronicles false", async () => {

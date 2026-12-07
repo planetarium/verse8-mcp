@@ -6,14 +6,16 @@ import { safeErrorHint } from "../util/redact.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import { apiFail, checkPlan, diff, isApproved, mediaPath, opFail, planGate, planIdField, planStillHolds, PROBED, rereadWith, withRejectedTokenHint, type ConfirmHost, type OpFail, type Plan, type PlanProbe } from "./creatorOps.js";
 import { WEB_PUBLISH_FORM } from "./deploy.js";
+import { getCreateBaseUrl } from "./preview.js";
 import {
   readOfficialTags,
   readReleaseTypeOptions,
   readThemeColors,
   rejectedTagsHint,
-  releaseTypeFallbackWarning,
+  oncePerCall,
+  releaseTypeFallbackNotice,
   reservedTags,
-  THEME_COLOR_STAND_IN_WARNING,
+  themeColorStandInWarning,
   RELEASE_NOTE_TYPES,
   resolveUserTags,
   tagOptionsOf,
@@ -265,23 +267,33 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
   if (!cur.visibility) {
     return opFail("upstream_error", "The verse record has no visibility; refusing to send an update that could change it.");
   }
-  const currentUserTags = (cur.tag ?? []).filter((t) => !t.startsWith("__"));
+  // NFC like the resolved tags, so the same tags compare equal.
+  const currentUserTags = (cur.tag ?? []).filter((t) => !t.startsWith("__")).map((t) => t.normalize("NFC"));
   const warnings: string[] = [];
-  // The tags as the web would save them (publishInfo resolveUserTags).
+  // What the server's lists could not tell; no confirmation is needed for these.
+  const notices: string[] = [];
+  // The tags as the web would save them (publishInfo resolveUserTags), looked
+  // up once per call: the re-reads of this run (after the user's Run, after
+  // the uploads) call runUpdate again with the same input and reuse them, so
+  // a list that fails for a moment cannot change the plan, and the game read
+  // stays the last request before the write.
   let tags: string[] | undefined;
+  let tagsMatched: Array<{ from: string; to: string }> = [];
   if (input.tags) {
-    const official = await readOfficialTags();
-    const resolved = await resolveUserTags(input.tags, cur.tag ?? [], official);
-    warnings.push(...resolved.warnings);
+    const given = input.tags;
+    const official = await oncePerCall(input, "officialTags", readOfficialTags);
+    const resolved = await oncePerCall(input, "tags", () => resolveUserTags(given, cur.tag ?? [], official));
+    notices.push(...resolved.notices);
     if (!resolved.ok) {
       const tagOptions = tagOptionsOf(official);
-      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.warnings), {
+      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.notices), {
         rejectedTags: resolved.rejected,
         tagOptions,
-        warnings: resolved.warnings,
+        notices: resolved.notices,
       });
     }
     tags = resolved.tags;
+    tagsMatched = resolved.matched;
   }
   const orientation = input.orientation === undefined ? undefined : input.orientation === "auto" ? null : input.orientation;
   const changes = diff([
@@ -356,6 +368,8 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     changes,
     ...(vis ? {} : { keptVisibility: cur.visibility }),
     warnings,
+    ...(notices.length > 0 ? { notices } : {}),
+    ...(tagsMatched.length > 0 ? { tagsMatched } : {}),
     publishBody: body,
   }, host, again);
   if (!isApproved(gate)) return gate;
@@ -392,7 +406,7 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
   if (colorPlan && colorRead) {
     if (colorRead.ok) {
       body.colors = colorRead.colors;
-      if (colorPlan.standsInForVideo) warnings.push(THEME_COLOR_STAND_IN_WARNING);
+      if (colorPlan.standsInForVideo) warnings.push(themeColorStandInWarning(`${getCreateBaseUrl()}/creations/${encodeURIComponent(verseId)}`));
     } else {
       // The preview's placeholder must not be sent.
       delete body.colors;
@@ -415,6 +429,8 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
         ? [`reviewStatus is now ${res.data.reviewStatus}: the game stays hidden from players until Verse8 review passes.`]
         : []),
     ],
+    ...(notices.length > 0 ? { notices } : {}),
+    ...(tagsMatched.length > 0 ? { tagsMatched } : {}),
   };
 }
 
@@ -453,17 +469,18 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
     if (!check.ok) return opFail(check.error, `releaseNoteImagePath: ${check.hint}`);
   }
   // The types the web's release note editor offers come from the server.
-  const typeWarnings: string[] = [];
+  // A fallback list is a notice: it needs no confirmation.
+  const notices: string[] = [];
   if (input.releaseNoteTypes) {
     const options = await readReleaseTypeOptions();
-    const fallback = releaseTypeFallbackWarning(options);
-    if (fallback) typeWarnings.push(fallback);
+    const fallback = releaseTypeFallbackNotice(options);
+    if (fallback) notices.push(fallback);
     const unknown = unknownReleaseTypes(input.releaseNoteTypes, options.types);
     if (unknown.length > 0) {
       return opFail(
         "invalid_input",
         `releaseNoteTypes has types the server does not offer: ${unknown.join(", ")}. Pick 1–${WEB_PUBLISH_FORM.RELEASE_NOTE_TYPES_MAX} of: ${options.types.join(", ")}.`,
-        { releaseNoteTypeOptions: options.types },
+        { releaseNoteTypeOptions: options.types, ...(notices.length > 0 ? { notices } : {}) },
       );
     }
   }
@@ -483,7 +500,7 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
   if (changes.length === 0) return opFail("invalid_input", "Nothing to change in this release note.");
 
   // Only the note's author may edit it (not every owner of the verse).
-  const warnings: string[] = [...typeWarnings];
+  const warnings: string[] = [];
   const me = await verifyToken(token);
   if (me.ok && me.profile.userUid !== undefined && String(me.profile.userUid) !== String(note.userUid)) {
     warnings.push("This note was written by another account; the server allows only its author to edit it, so this will be refused (403).");
@@ -508,6 +525,7 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
     releaseNote: { id: note.id, buildVersion: note.buildVersion },
     changes,
     warnings,
+    ...(notices.length > 0 ? { notices } : {}),
   });
   if (!isApproved(gate)) return gate;
   if (input.releaseNoteImagePath) {
@@ -517,7 +535,7 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
   }
   const r = await v8Request<ReleaseNote>("PUT", `/v1/release-notes/${note.id}`, { token, body });
   if (!r.ok) return apiFail(`PUT /v1/release-notes/${note.id}`, r);
-  return { ok: true, action: "release_note_update", dryRun: false, verseId, releaseNote: r.data ?? { id: note.id }, changes, warnings };
+  return { ok: true, action: "release_note_update", dryRun: false, verseId, releaseNote: r.data ?? { id: note.id }, changes, warnings, ...(notices.length > 0 ? { notices } : {}) };
 }
 
 /** Parse an ISO date input to epoch ms, or null when invalid. */

@@ -276,19 +276,29 @@ function readTagList(r: { ok: true; data: { tags?: unknown } } | { ok: false; re
   if (!r.ok) return r;
   const list = r.data.tags;
   if (!Array.isArray(list)) return { ok: false, reason: `GET ${pathname}: unexpected answer` };
+  // Names are NFC-normalized (so "가" typed as two jamo matches "가") and
+  // entries whose name is empty or only spaces are dropped.
   const tags = list
     .filter((t): t is { name: string; usageCount?: unknown } => !!t && typeof (t as { name?: unknown }).name === "string")
-    .map((t) => ({ name: t.name, ...(typeof t.usageCount === "number" ? { usageCount: t.usageCount } : {}) }));
+    .map((t) => ({ name: t.name.normalize("NFC"), ...(typeof t.usageCount === "number" ? { usageCount: t.usageCount } : {}) }))
+    .filter((t) => t.name.trim().length > 0);
   return { ok: true, tags };
 }
+
+/** The most results g2-sync's tag search returns (verseTag.service searchTags caps `limit` at 100). */
+export const TAG_SEARCH_LIMIT = 100;
 
 /** GET /v1/verse-tag/tags — the official tags the web tag picker lists (system tags left out by the server). */
 export async function getOfficialTags(): Promise<{ ok: true; tags: VerseTagEntry[] } | { ok: false; reason: string }> {
   return readTagList(await getPublicList<{ tags?: unknown }>("/v1/verse-tag/tags"), "/v1/verse-tag/tags");
 }
 
-/** GET /v1/verse-tag/search?tag=&limit= — existing tags whose name contains `tag` (≥2 chars), as the web picker searches. */
-export async function searchTags(tag: string, limit = 20): Promise<{ ok: true; tags: VerseTagEntry[] } | { ok: false; reason: string }> {
+/**
+ * GET /v1/verse-tag/search?tag=&limit= — existing tags whose name contains
+ * `tag` (≥2 chars, `LIKE %tag%`), official ones first, then by usage; system
+ * tags left out (g2-sync develop 105302d verseTag.service searchTags).
+ */
+export async function searchTags(tag: string, limit = TAG_SEARCH_LIMIT): Promise<{ ok: true; tags: VerseTagEntry[] } | { ok: false; reason: string }> {
   return readTagList(await getPublicList<{ tags?: unknown }>("/v1/verse-tag/search", { tag, limit }), "/v1/verse-tag/search");
 }
 

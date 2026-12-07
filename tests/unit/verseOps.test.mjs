@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { runVerseOps, verseOpsInputSchema } from "../../dist/tools/verseOps.js";
+import { resetPublishListCache } from "../../dist/tools/publishInfo.js";
 import { createServer } from "../../dist/server.js";
 
 const VERSE = "0xabcdef0000000000000000000000000000000001-1700000000000";
@@ -52,6 +53,7 @@ const LIVE = {
 };
 
 async function withApi(routes, f) {
+  resetPublishListCache();
   const saved = { fetch: globalThis.fetch, tok: process.env.VERSE8_ACCESS_TOKEN };
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
@@ -282,6 +284,40 @@ test("update: an imageUrl equal to the current cover reads no colors; a new vide
   });
 });
 
+test("update tags: the re-read after the user's Run reuses the call's tag lookup — a list that fails then neither changes the plan nor is asked again", async () => {
+  const dir = project();
+  let listReads = 0;
+  await withApi(
+    {
+      "GET /v1/verse/verseId": () => json(200, LIVE),
+      // The preview call and the run's own first lookup succeed; any later read fails.
+      "GET /v1/verse-tag/tags": () => (++listReads <= 2 ? json(200, { total: 1, tags: [{ id: 1, name: "Action", usageCount: 9 }] }) : json(503, {})),
+      [`POST /v1/verse/update/${VERSE}`]: (_u, body) => json(201, { ...LIVE, ...body }),
+    },
+    async (calls) => {
+      // Private → Public widens: the user is asked, and the game is read again after their Run.
+      const r = await runP(dir, { action: "update", tags: ["action"], visibility: "Public" });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.equal(listReads, 2, "one lookup per tool call");
+      const post = calls.find((c) => c.path === `/v1/verse/update/${VERSE}`);
+      assert.deepEqual(post.body.tag, ["Action"]);
+      assert.deepEqual(r.tagsMatched, [{ from: "action", to: "Action" }]);
+      // The game read is the last request before the write.
+      const i = calls.indexOf(post);
+      assert.equal(`${calls[i - 1].method} ${calls[i - 1].path}`, "GET /v1/verse/verseId", calls.map((c) => c.path).join("\n"));
+    },
+  );
+});
+
+test("update tags: the preview carries tagsMatched like verse8_deploy", async () => {
+  const dir = project();
+  await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async () => {
+    const r = await run(dir, { action: "update", tags: ["ACTION"] });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.deepEqual(r.tagsMatched, [{ from: "ACTION", to: "Action" }]);
+  });
+});
+
 test("update tags: the same tags in another case are no change", async () => {
   const dir = project();
   await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async (calls) => {
@@ -299,7 +335,8 @@ test("update tags: the tag list cannot be read → the preview goes on and says 
     async () => {
       const r = await run(dir, { action: "update", tags: ["Brand new"] });
       assert.equal(r.ok, true, JSON.stringify(r));
-      assert.ok(r.warnings.some((w) => /official tag list could not be read/.test(w)), JSON.stringify(r.warnings));
+      assert.ok(r.notices.some((w) => /official tag list could not be read/.test(w)), JSON.stringify(r));
+      assert.deepEqual(r.warnings, []);
     },
   );
 });
@@ -315,7 +352,8 @@ test("release_note_update: the release types cannot be read → the built-in lis
     async () => {
       const r = await run(dir, { action: "release_note_update", buildVersion: 3, releaseNoteTypes: ["BugFixes"] });
       assert.equal(r.ok, true, JSON.stringify(r));
-      assert.ok(r.warnings.some((w) => /release note types could not be used/.test(w)), JSON.stringify(r.warnings));
+      assert.ok(r.notices.some((w) => /release note types could not be used/.test(w)), JSON.stringify(r));
+      assert.ok(!r.warnings.some((w) => /release note types/.test(w)));
     },
   );
 });

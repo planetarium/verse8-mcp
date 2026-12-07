@@ -7,12 +7,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  isCoverHost,
   isPrivateHost,
   newTagProblem,
   readOfficialTags,
   readReleaseTypeOptions,
   readThemeColors,
   rejectedTagsHint,
+  resetPublishListCache,
   reservedTags,
   resolveUserTags,
   tagOptionsOf,
@@ -23,6 +25,7 @@ const ALL_TYPES = ["New", "Improvements", "Balance", "Events", "Compatibility", 
 const QUADS = ["#000000", "#111111", "#222222", "#333333"];
 
 async function withFetch(handler, fn) {
+  resetPublishListCache();
   const saved = { fetch: globalThis.fetch, web: process.env.VERSE8_WEB_URL, api: process.env.VERSE8_API_URL };
   globalThis.fetch = handler;
   delete process.env.VERSE8_WEB_URL;
@@ -38,7 +41,8 @@ async function withFetch(handler, fn) {
   }
 }
 
-const answer = (status, body, headers = {}) => async () => new Response(JSON.stringify(body), { status, headers });
+const json = (status, body, headers = {}) => new Response(JSON.stringify(body), { status, headers });
+const answer = (status, body, headers = {}) => async () => json(status, body, headers);
 
 // ── release note types ──
 
@@ -53,6 +57,26 @@ test("readReleaseTypeOptions: only the server's types the tool schema accepts; n
   }
 });
 
+test("readReleaseTypeOptions: a good answer is kept for the process; a failure is remembered for a minute, then retried", async () => {
+  let calls = 0;
+  const answers = [() => json(503, {}), () => json(200, { releaseType: ALL_TYPES })];
+  const handler = async () => {
+    calls++;
+    return answers[Math.min(calls - 1, answers.length - 1)]();
+  };
+  const t0 = 1_000_000;
+  await withFetch(handler, async () => {
+    const down = await readReleaseTypeOptions(t0);
+    assert.equal(down.fromServer, false);
+    assert.equal((await readReleaseTypeOptions(t0 + 30_000)).fromServer, false, "still the remembered failure");
+    assert.equal(calls, 1);
+    const up = await readReleaseTypeOptions(t0 + 61_000);
+    assert.equal(up.fromServer, true);
+    await readReleaseTypeOptions(t0 + 10_000_000);
+    assert.equal(calls, 2, "a good answer is not asked again");
+  });
+});
+
 // ── tags ──
 
 test("newTagProblem: the web's rule — ≤15 characters of Hangul, Latin, digits, kana, CJK and spaces", () => {
@@ -62,6 +86,49 @@ test("newTagProblem: the web's rule — ≤15 characters of Hangul, Latin, digit
   assert.match(newTagProblem("x".repeat(16)), /longer than 15/);
   for (const bad of ["sci-fi", "C++", "🎮 game", "under_score", "a.b", "ゲーム"]) assert.match(newTagProblem(bad), /only letters/, bad);
   assert.equal(newTagProblem("   "), "empty");
+});
+
+test("newTagProblem: names the characters the web refuses and says what to do", () => {
+  for (const [tag, ch] of [["ゲーム", "ー"], ["ヴァン", "ヴ"], ["ぁい", "ぁ"], ["ァイ", "ァ"], ["ヵ所", "ヵ"], ["ヶ月", "ヶ"], ["Café", "é"]]) {
+    const why = newTagProblem(tag);
+    assert.ok(why.includes(`"${ch}"`), `${tag}: ${why}`);
+    assert.match(why, /pick an existing tag or leave those characters out/);
+  }
+  // Small kana inside the web's ranges are fine.
+  assert.equal(newTagProblem("ちぃさい"), null);
+});
+
+test("newTagProblem: spaces are a space, a tab or U+3000 — a line break or other control is refused", () => {
+  for (const ok of ["a b", "a\tb", "a　b"]) assert.equal(newTagProblem(ok), null, JSON.stringify(ok));
+  for (const bad of ["a\nb", "a\rb", "a\u000bb", "a b", "a b"]) assert.match(newTagProblem(bad), /does not allow/, JSON.stringify(bad));
+});
+
+test("resolveUserTags: tags and server names are NFC-normalized before matching; blank server names are dropped", async () => {
+  const decomposed = "가나"; // 가나 as separate jamo
+  const r = await withFetch(answer(200, { total: 0, tags: [] }), () => resolveUserTags([decomposed], [], { names: ["가나"] }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.tags, ["가나"]);
+  // A new tag typed as jamo is sent composed.
+  const fresh = await withFetch(answer(200, { total: 0, tags: [] }), () => resolveUserTags([decomposed], [], { names: [] }));
+  assert.deepEqual(fresh.tags, ["가나"]);
+  const official = await withFetch(answer(200, { tags: [{ name: "   " }, { name: "" }, { name: "가", usageCount: 1 }] }), () => readOfficialTags());
+  assert.deepEqual(official.names, ["가"]);
+});
+
+test("resolveUserTags: searches with the server's maximum page, and says when a full page may have hidden the tag", async () => {
+  let limit;
+  const page = Array.from({ length: 100 }, (_, i) => ({ id: i, name: `rpg variant ${i}` }));
+  const handler = async (url) => {
+    limit = new URL(url).searchParams.get("limit");
+    return json(200, { total: 100, tags: page });
+  };
+  const r = await withFetch(handler, () => resolveUserTags(["RPG"], [], { names: [] }));
+  assert.equal(limit, "100");
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.tags, ["RPG"]);
+  assert.match(r.notices.join("\n"), /maximum of 100 results without an exact match for "RPG".*may have been missed/);
+  const short = await withFetch(answer(200, { total: 1, tags: [{ id: 1, name: "rpg variant" }] }), () => resolveUserTags(["RPG"], [], { names: [] }));
+  assert.deepEqual(short.notices, []);
 });
 
 test("readOfficialTags / tagOptionsOf: most used first, entries without a name and system tags left out", async () => {
@@ -104,7 +171,7 @@ test("resolveUserTags: official tags, then the game's own tags, then the server 
     { from: "hack-and-slash", to: "Hack-and-Slash" },
   ]);
   assert.deepEqual(searched, ["hack-and-slash"], "known tags and 1-character tags are not searched for");
-  assert.deepEqual(ok.warnings, []);
+  assert.deepEqual(ok.notices, []);
 });
 
 test("resolveUserTags: a system tag on the game or in the search never matches", async () => {
@@ -119,16 +186,16 @@ test("resolveUserTags: each failed list says what was still matched", async () =
   const searchDown = await withFetch(answer(503, {}), () => resolveUserTags(["action", "brand new"], ["Mine"], { names: ["Action"] }));
   assert.equal(searchDown.ok, true);
   assert.deepEqual(searchDown.tags, ["Action", "brand new"]);
-  assert.equal(searchDown.warnings.length, 1);
-  assert.match(searchDown.warnings[0], /tag search could not be read \(GET \/v1\/verse-tag\/search: HTTP 503\); tags were matched only against the official tag list and the tags already on the game/);
+  assert.equal(searchDown.notices.length, 1);
+  assert.match(searchDown.notices[0], /tag search could not be read \(GET \/v1\/verse-tag\/search: HTTP 503\); tags were matched only against the official tag list and the tags already on the game/);
   // Official list down, search up: the search match still applies.
   const officialDown = await withFetch(answer(200, { total: 1, tags: [{ id: 9, name: "Sci-Fi" }] }), () =>
     resolveUserTags(["sci-fi"], [], { names: null, reason: "GET /v1/verse-tag/tags: HTTP 503" }),
   );
   assert.equal(officialDown.ok, true);
   assert.deepEqual(officialDown.tags, ["Sci-Fi"]);
-  assert.equal(officialDown.warnings.length, 1);
-  assert.match(officialDown.warnings[0], /official tag list could not be read .*HTTP 503.*matched only against the tags already on the game and the server's tag search/);
+  assert.equal(officialDown.notices.length, 1);
+  assert.match(officialDown.notices[0], /official tag list could not be read .*HTTP 503.*matched only against the tags already on the game and the server's tag search/);
 });
 
 test("rejectedTagsHint: says the lists were down when they were, so the refusal does not read as permanent", () => {
@@ -203,7 +270,7 @@ test("readThemeColors: a hosted cover is downloaded over https without credentia
     if (u.pathname === "/c") return new Response(new Uint8Array([9, 9]), { status: 200, headers: { "content-type": "image/jpeg" } });
     return new Response(JSON.stringify({ imageQuadrants: QUADS }), { status: 200 });
   };
-  const ok = await withFetch(handler, () => readThemeColors({ kind: "url", url: "https://cdn.example.com/c" }));
+  const ok = await withFetch(handler, () => readThemeColors({ kind: "url", url: "https://contents.verse8.io/c" }));
   assert.equal(ok.ok, true, JSON.stringify(ok));
   assert.deepEqual(seen.map((s) => s.path), ["/c", "/api/analyze-image"]);
   assert.ok(seen.every((s) => s.auth === undefined));
@@ -214,7 +281,7 @@ test("readThemeColors: a hosted cover is downloaded over https without credentia
 
 test("readThemeColors: an oversized cover is refused by its header and while it streams without one", async () => {
   const declared = await withFetch(async () => new Response("x", { status: 200, headers: { "content-length": String(5_000_000) } }), () =>
-    readThemeColors({ kind: "url", url: "https://cdn.example.com/big.png" }),
+    readThemeColors({ kind: "url", url: "https://contents.verse8.io/big.png" }),
   );
   assert.equal(declared.ok, false);
   assert.match(declared.reason, /larger than/);
@@ -230,24 +297,38 @@ test("readThemeColors: an oversized cover is refused by its header and while it 
       cancelled = true;
     },
   });
-  const streamed = await withFetch(async () => new Response(stream, { status: 200 }), () => readThemeColors({ kind: "url", url: "https://cdn.example.com/endless.png" }));
+  const streamed = await withFetch(async () => new Response(stream, { status: 200 }), () => readThemeColors({ kind: "url", url: "https://contents.verse8.io/endless.png" }));
   assert.equal(streamed.ok, false);
   assert.match(streamed.reason, /larger than/);
   assert.ok(pulled <= 7, `stopped early (${pulled} chunks)`);
   assert.equal(cancelled, true);
 });
 
-test("readThemeColors: http, other schemes and local or private hosts are not downloaded from", async () => {
+test("readThemeColors: only https covers on a verse8 content host are downloaded", async () => {
   let called = 0;
   const handler = async () => {
     called++;
     return new Response("{}", { status: 200 });
   };
-  for (const url of ["http://cdn.example.com/c.png", "file:///etc/passwd", "https://127.0.0.1/c.png", "https://localhost/c.png", "https://169.254.169.254/latest", "https://[::1]/c.png", "https://192.168.0.2/c.png"]) {
+  for (const url of [
+    "https://cdn.example.com/c.png",
+    "https://verse8.io.evil.example/c.png",
+    "http://contents.verse8.io/c.png",
+    "file:///etc/passwd",
+    "https://127.0.0.1/c.png",
+    "https://localhost/c.png",
+    "https://169.254.169.254/latest",
+    "https://[::1]/c.png",
+    "https://192.168.0.2/c.png",
+  ]) {
     const r = await withFetch(handler, () => readThemeColors({ kind: "url", url }));
     assert.equal(r.ok, false, url);
+    assert.match(r.reason, /not on a verse8 content host/, url);
   }
   assert.equal(called, 0);
+  assert.equal(isCoverHost("contents.verse8.io"), true);
+  assert.equal(isCoverHost("verse8.io"), true);
+  assert.equal(isCoverHost("notverse8.io"), false);
   assert.equal(isPrivateHost("contents.verse8.io"), false);
   assert.equal(isPrivateHost("10.1.2.3"), true);
   assert.equal(isPrivateHost("172.20.0.1"), true);

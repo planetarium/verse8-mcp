@@ -14,16 +14,17 @@
  *     changes with no video, or a video is added or removed
  *     (PublishGameDialog / GameTabContent; see themeColorSource).
  *
- * A list that cannot be read falls back to the built-in rules with a warning.
- * Then the only tags still refused are ones that break the new-tag rule and
- * could not be matched (an existing tag with other characters is among them,
- * and the refusal says the lists were down). Colors that cannot be read are
- * left out with a warning and never stop a deploy.
+ * A list that cannot be read falls back to the built-in rules, reported as a
+ * notice (not a warning: it says nothing about the listing itself). Then the
+ * only tags still refused are ones that break the new-tag rule and could not
+ * be matched (an existing tag with other characters is among them, and the
+ * refusal says the lists were down). Colors that cannot be read are left out
+ * with a warning and never stop a deploy.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getOfficialTags, getReleaseTypes, searchTags } from "../api/v8MemeApi.js";
+import { getOfficialTags, getReleaseTypes, searchTags, TAG_SEARCH_LIMIT } from "../api/v8MemeApi.js";
 import { analyzeImageColors, IMAGE_CONTENT_TYPES, MAX_IMAGE_BYTES, type ThemeColors } from "../api/verse8Web.js";
 import { safeHint } from "../util/redact.js";
 
@@ -56,13 +57,34 @@ export interface ReleaseTypeOptions {
 const isKnownType = (t: string): t is ReleaseNoteType => (RELEASE_NOTE_TYPES as readonly string[]).includes(t);
 
 /**
+ * How long a failed read of the release types is remembered. The server
+ * returns its fixed enum (g2-sync verse.controller getReleaseTypes), so a
+ * good answer is kept for the life of the process; a failure is retried
+ * after this, so a short outage does not slow every call.
+ */
+export const RELEASE_TYPES_FAILURE_TTL_MS = 60_000;
+let releaseTypesCache: { options: ReleaseTypeOptions; until: number } | null = null;
+
+/** Forget the cached release types (tests). */
+export function resetPublishListCache(): void {
+  releaseTypesCache = null;
+}
+
+/**
  * The types the server offers that the tool schemas also accept. A type the
  * server lists first (it is deployed before the MCP learns it) is left out,
  * so the agent is never told to send a value its schema refuses; when none of
  * the server's values is known (another spelling, a new format), the
- * built-in list is used with a warning instead of refusing every type.
+ * built-in list is used instead of refusing every type.
  */
-export async function readReleaseTypeOptions(): Promise<ReleaseTypeOptions> {
+export async function readReleaseTypeOptions(now: number = Date.now()): Promise<ReleaseTypeOptions> {
+  if (releaseTypesCache && now < releaseTypesCache.until) return releaseTypesCache.options;
+  const options = await fetchReleaseTypeOptions();
+  releaseTypesCache = { options, until: options.fromServer ? Number.POSITIVE_INFINITY : now + RELEASE_TYPES_FAILURE_TTL_MS };
+  return options;
+}
+
+async function fetchReleaseTypeOptions(): Promise<ReleaseTypeOptions> {
   const r = await getReleaseTypes();
   if (!r.ok) return { types: [...RELEASE_NOTE_TYPES], fromServer: false, reason: r.reason };
   const types = r.types.filter(isKnownType);
@@ -72,7 +94,8 @@ export async function readReleaseTypeOptions(): Promise<ReleaseTypeOptions> {
   return { types, fromServer: true };
 }
 
-export function releaseTypeFallbackWarning(o: ReleaseTypeOptions): string | null {
+/** A notice (not a warning) when the built-in list stood in for the server's. */
+export function releaseTypeFallbackNotice(o: ReleaseTypeOptions): string | null {
   return o.fromServer
     ? null
     : `The server's release note types could not be used (${o.reason}); releaseNoteTypes were checked against the built-in list (${RELEASE_NOTE_TYPES.join(", ")}).`;
@@ -86,20 +109,33 @@ export function unknownReleaseTypes(given: readonly string[] | undefined, option
 /** Longest new tag the web lets a creator type (GameTagSelect). */
 export const NEW_TAG_MAX = 15;
 /**
- * Characters the web lets a creator type into a new tag: copied as is from
- * verse8-vibe GameTagSelect (develop 3fd95339), gaps included — the web too
- * refuses "ー", small kana and "ヴ", and its `\s` lets tabs and U+3000 in.
+ * Characters the web lets a creator type into a new tag, from verse8-vibe
+ * GameTagSelect (develop 3fd95339): Latin letters, Hangul syllables and jamo,
+ * digits, hiragana U+3042–U+3093, katakana U+30A2–U+30F3 and CJK ideographs.
+ * Those ranges leave out "ー", "ヴ", "ぁ", "ァ", "ヵ" and "ヶ" (the other small
+ * kana fall inside them) and every accented Latin letter, so the web refuses
+ * them too. The web's `\s` would also let a line break in; only a space, a tab
+ * and the ideographic space U+3000 are allowed here.
  */
-const NEW_TAG_CHARS = /^[a-zA-Z가-힣ㄱ-ㅎㅏ-ㅣ0-9あ-んア-ン一-鿿\s]*$/;
+const NEW_TAG_CHAR = /[a-zA-Z가-힣ㄱ-ㅎㅏ-ㅣ0-9あ-んア-ン一-鿿 \t　]/u;
 /** How many official tags a dryRun lists as candidates (most used first). */
 export const TAG_OPTIONS_SHOWN = 40;
 
+/** A tag as it is compared, checked and sent: NFC, surrounding spaces gone. */
+export function normalizeTag(tag: string): string {
+  return tag.normalize("NFC").trim();
+}
+
 /** Why the web could not create this tag, or null when it could. */
 export function newTagProblem(tag: string): string | null {
-  const t = tag.trim();
+  const t = normalizeTag(tag);
   if (t.length === 0) return "empty";
   if (t.length > NEW_TAG_MAX) return `longer than ${NEW_TAG_MAX} characters`;
-  if (!NEW_TAG_CHARS.test(t)) return "only letters (Hangul, Latin, kana, CJK), digits and spaces are allowed";
+  const bad = [...new Set([...t].filter((c) => !NEW_TAG_CHAR.test(c)))];
+  if (bad.length > 0) {
+    const shown = bad.map((c) => (/\s/u.test(c) ? JSON.stringify(c) : `"${c}"`)).join(", ");
+    return `the web does not allow ${shown} in a new tag (only letters — Hangul, Latin without accents, kana, CJK — digits and spaces); pick an existing tag or leave those characters out`;
+  }
   return null;
 }
 
@@ -124,6 +160,11 @@ export function tagOptionsOf(official: OfficialTags): string[] | null {
   return official.names ? official.names.slice(0, TAG_OPTIONS_SHOWN) : null;
 }
 
+/** A notice when the official list (the candidates) could not be read. */
+export function officialTagsNotice(official: OfficialTags): string | null {
+  return official.names === null ? `The server's tag list could not be read (${official.reason}), so tagOptions is null; existing tags could not be offered.` : null;
+}
+
 export type TagResolution =
   | {
       ok: true;
@@ -131,45 +172,57 @@ export type TagResolution =
       tags: string[];
       /** Given tags replaced by the spelling of an existing tag. */
       matched: Array<{ from: string; to: string }>;
-      warnings: string[];
+      /** List-read failures and search limits: what was not checked. */
+      notices: string[];
     }
-  | { ok: false; rejected: Array<{ tag: string; reason: string }>; warnings: string[] };
+  | { ok: false; rejected: Array<{ tag: string; reason: string }>; notices: string[] };
 
 /**
  * The user tags as the web would send them. Each given tag is matched,
- * ignoring letter case and surrounding spaces, against the official tags,
- * then the tags already on the game, then the server's search for it (the
- * places the web picker shows); a match is sent with the existing spelling.
- * A tag with no match is a new tag and must follow the web's new-tag rule.
+ * ignoring letter case and surrounding spaces (after NFC), against the
+ * official tags, then the tags already on the game, then the server's search
+ * for it (the places the web picker shows); a match is sent with the existing
+ * spelling. A tag with no match is a new tag and must follow the web's
+ * new-tag rule.
  */
 export async function resolveUserTags(given: readonly string[], onGame: readonly string[], official: OfficialTags): Promise<TagResolution> {
-  const warnings: string[] = [];
-  const lower = (s: string) => s.trim().toLowerCase();
+  const notices: string[] = [];
+  const lower = (s: string) => normalizeTag(s).toLowerCase();
   const find = (names: readonly string[] | null | undefined, t: string) => names?.find((n) => lower(n) === lower(t));
-  const known = given.map((t) => find(official.names, t) ?? find(onGame.filter((n) => !n.trim().startsWith("__")), t));
+  const gameTags = onGame.map((n) => n.normalize("NFC")).filter((n) => n.trim().length > 0 && !n.trim().startsWith("__"));
+  const known = given.map((t) => find(official.names, t) ?? find(gameTags, t));
   // Search only for what is still unknown, as the web does (≥2 characters).
   let searchFailed: string | null = null;
+  const searchFull: string[] = [];
   const searched = await Promise.all(
     given.map(async (t, i) => {
-      if (known[i] !== undefined || t.trim().length < 2) return undefined;
-      const r = await searchTags(t.trim());
+      if (known[i] !== undefined || normalizeTag(t).length < 2) return undefined;
+      const r = await searchTags(normalizeTag(t));
       if (!r.ok) {
         searchFailed ??= r.reason;
         return undefined;
       }
-      return find(r.tags.map((x) => x.name).filter((n) => !n.trim().startsWith("__")), t);
+      const hit = find(r.tags.map((x) => x.name).filter((n) => !n.trim().startsWith("__")), t);
+      // A full page with no exact match: the match may be past the page.
+      if (hit === undefined && r.tags.length >= TAG_SEARCH_LIMIT) searchFull.push(normalizeTag(t));
+      return hit;
     }),
   );
   // Each failure says what was still matched, so the reader knows which
   // spellings were checked.
   if (official.names === null) {
-    warnings.push(
+    notices.push(
       `The server's official tag list could not be read (${official.reason}); tags were matched only against the tags already on the game${searchFailed === null ? " and the server's tag search" : ""}.`,
     );
   }
   if (searchFailed !== null) {
-    warnings.push(
+    notices.push(
       `The server's tag search could not be read (${searchFailed}); tags were matched only against ${official.names === null ? "" : "the official tag list and "}the tags already on the game, and the rest were checked against the web's new-tag rule.`,
+    );
+  }
+  if (searchFull.length > 0) {
+    notices.push(
+      `The tag search returned its maximum of ${TAG_SEARCH_LIMIT} results without an exact match for ${searchFull.map((t) => `"${t}"`).join(", ")}, so an existing tag with that name may have been missed; it was sent as a new tag.`,
     );
   }
   const rejected: Array<{ tag: string; reason: string }> = [];
@@ -187,31 +240,50 @@ export async function resolveUserTags(given: readonly string[], onGame: readonly
         rejected.push({ tag: t, reason: problem });
         return;
       }
-      tag = t.trim();
+      tag = normalizeTag(t);
     }
     if (!out.some((o) => lower(o) === lower(tag))) out.push(tag);
   });
-  if (rejected.length > 0) return { ok: false, rejected, warnings };
-  return { ok: true, tags: out, matched, warnings };
+  if (rejected.length > 0) return { ok: false, rejected, notices };
+  return { ok: true, tags: out, matched, notices };
 }
 
 /**
- * The refusal text. `warnings` are the list-read failures of the same call:
+ * The tag lookups of one tool call, kept by its input object. A run reads the
+ * target again (confirmGate / planGate re-read, planStillHolds) by calling the
+ * same function with the same input: those re-reads reuse the first answer
+ * instead of asking the lists again, so a list that fails for a moment cannot
+ * turn into plan_mismatch or invalid_input, and the game read stays the last
+ * request before the write. A new tool call (a new input) looks them up anew.
+ */
+const lookupsByCall = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+export function oncePerCall<T>(call: object, key: string, read: () => Promise<T>): Promise<T> {
+  let m = lookupsByCall.get(call);
+  if (!m) {
+    m = new Map();
+    lookupsByCall.set(call, m);
+  }
+  if (!m.has(key)) m.set(key, read());
+  return m.get(key) as Promise<T>;
+}
+
+/**
+ * The refusal text. `notices` are the list-read failures of the same call:
  * when the lists could not be read, a refused tag may be an existing one the
  * MCP could not see, and the hint says so instead of reading as permanent.
  */
-export function rejectedTagsHint(rejected: Array<{ tag: string; reason: string }>, options: string[] | null, warnings: readonly string[] = []): string {
+export function rejectedTagsHint(rejected: Array<{ tag: string; reason: string }>, options: string[] | null, notices: readonly string[] = []): string {
   const listed = rejected.map((r) => `"${r.tag}" (${r.reason})`).join(", ");
-  const listsDown =
-    warnings.length > 0
-      ? " The server's tag lists could not be read just now, so an existing tag with other characters may have been taken for a new one; try again later, or pick a tag that follows the rule."
-      : "";
+  const listsDown = notices.some((n) => /could not be read/.test(n))
+    ? " The server's tag lists could not be read just now, so an existing tag with other characters may have been taken for a new one; try again later, or pick a tag that follows the rule."
+    : "";
   return `The web could not create these tags: ${listed}. A new tag is at most ${NEW_TAG_MAX} characters of letters, digits and spaces; an existing tag can be used in any letter case.${listsDown}${options ? ` Existing tags: ${options.join(", ")}.` : ""}`;
 }
 
 /** A given tag that is a system tag once its surrounding spaces go. */
 export function reservedTags(given: readonly string[] | undefined): string[] {
-  return (given ?? []).filter((t) => t.trim().startsWith("__"));
+  return (given ?? []).filter((t) => normalizeTag(t).startsWith("__"));
 }
 
 /** Where the theme colors are read from. */
@@ -257,10 +329,9 @@ export function themeColorPlaceholder(s: { source: ThemeColorSource; standsInFor
 export const COVER_DOWNLOAD_TIMEOUT_MS = 15_000;
 
 /**
- * Hosts a cover is never downloaded from: the URL comes from the agent (or a
- * stored listing), and the bytes go on to verse8.io, so a local or private
- * address must not be read. Names are not resolved; literal addresses and
- * `localhost` are refused.
+ * Literal local or private addresses, refused as a second check (the host
+ * must already be a verse8 content host, see isCoverHost). Names are not
+ * resolved.
  */
 export function isPrivateHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -272,6 +343,17 @@ export function isPrivateHost(hostname: string): boolean {
   }
   if (h.includes(":")) return h === "::" || h === "::1" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith("::ffff:");
   return false;
+}
+
+/**
+ * Hosts a cover is downloaded from: verse8's own content hosts
+ * (`*.verse8.io`, e.g. contents.verse8.io where uploads land). The URL comes
+ * from the agent or a stored listing and the bytes go on to verse8.io, so no
+ * other host is read; a cover elsewhere gets no new theme colors.
+ */
+export function isCoverHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (h === "verse8.io" || h.endsWith(".verse8.io")) && !isPrivateHost(h);
 }
 
 /** The image content type of a file name or a response header, or "" when it is not one the upload accepts. */
@@ -293,8 +375,9 @@ async function downloadImage(url: string): Promise<{ ok: true; blob: Blob; filen
   } catch {
     return { ok: false, reason: "not a URL" };
   }
-  if (u.protocol !== "https:") return { ok: false, reason: `only https covers are downloaded (got ${u.protocol})` };
-  if (isPrivateHost(u.hostname)) return { ok: false, reason: `a local or private host (${u.hostname}) is not downloaded from` };
+  if (u.protocol !== "https:" || !isCoverHost(u.hostname)) {
+    return { ok: false, reason: `the cover is not on a verse8 content host (https://*.verse8.io), so it was not downloaded: ${u.protocol}//${u.hostname}` };
+  }
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), COVER_DOWNLOAD_TIMEOUT_MS);
   const tooLarge = { ok: false as const, reason: `image larger than ${MAX_IMAGE_BYTES} bytes` };
@@ -366,6 +449,10 @@ export function themeColorFailedWarning(reason: string): string {
 /**
  * Read in a result that succeeded, when a new video came with it: the web
  * takes the colors from the video's first frame, which the MCP cannot read.
+ * The web recomputes them from the video only when a video file is picked and
+ * saved (verse8-vibe develop f8c8a6c GameTabContent handleSave, the
+ * `video instanceof File` branch), so that is the step named.
  */
-export const THEME_COLOR_STAND_IN_WARNING =
-  "The theme colors were read from the cover, not from the new video's first frame as the web does (the MCP cannot read video frames), so they may not match the video. Re-save the listing in the web editor to take them from the video.";
+export function themeColorStandInWarning(creatorPageUrl: string): string {
+  return `The theme colors were read from the cover, not from the new video's first frame as the web does (the MCP cannot read video frames). To take them from the video: on the game's creator page, General tab (${creatorPageUrl}), pick the video file again under "Preview Video" and press "Save Changes".`;
+}
