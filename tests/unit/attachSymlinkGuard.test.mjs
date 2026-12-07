@@ -146,10 +146,14 @@ test("attach: AGENTS.md as a dangling link out of the project is refused and not
       t.skip("file symlinks need privilege on this Windows host");
       return;
     }
-    assert.throws(() => attach(project), /AGENTS\.md is a link to .*\(missing\), which is outside the project folder/);
+    // Refused as a status (#74): the link is left alone, nothing is written
+    // through it, and the rest of attach (hooks) still runs.
+    const r = attach(project);
+    assert.equal(r.agentsDocFiles["AGENTS.md"], "refused-link");
+    assert.match(r.agentsDocWarning, /AGENTS\.md: it is a link that leads outside the project/);
     assert.equal(fs.existsSync(target), false);
-    // Rolled back: the hooks written in step 1 are gone again.
-    assert.equal(fs.existsSync(path.join(project, ".git", "hooks", "pre-commit")), false);
+    assert.equal(fs.lstatSync(path.join(project, "AGENTS.md")).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(path.join(project, ".git", "hooks", "pre-commit")), true);
   } finally {
     cleanup(base);
   }
@@ -286,6 +290,117 @@ test("attach: .env linked to an outside file is refused and the outside content 
 });
 
 // INV-14: Attach writes never leave the project folder
+test("attach: CLAUDE.md linked to an outside file is not read, its content is not copied into AGENTS.md, and attach still succeeds", (t) => {
+  const { base, project, outside } = setup();
+  try {
+    const target = path.join(outside, "CLAUDE.md");
+    // Already current-looking content: if the outside file were read, it would
+    // be a copy source for AGENTS.md. Only the read-time check stops that.
+    const body = "# shared notes from outside\n";
+    fs.writeFileSync(target, body);
+    if (!tryLinkFile(target, path.join(project, "CLAUDE.md"))) {
+      t.skip("file symlinks need privilege on this Windows host");
+      return;
+    }
+    const r = attach(project);
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "not-created", "CLAUDE.md": "refused-link" });
+    assert.equal(fs.existsSync(path.join(project, "AGENTS.md")), false);
+    assert.equal(fs.readFileSync(target, "utf8"), body);
+    assert.equal(fs.existsSync(path.join(project, ".git", "hooks", "pre-commit")), true);
+  } finally {
+    cleanup(base);
+  }
+});
+
+// INV-14: Attach writes never leave the project folder
+test("attach: AGENTS.md linked to a non-doc file inside the project (token, package.json) is not read, written or copied", (t) => {
+  for (const [rel, body] of [
+    [".verse8/token", "glpat-not-a-real-token\n"],
+    ["package.json", '{"name":"game"}\n'],
+  ]) {
+    const { base, project } = setup();
+    try {
+      fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
+      fs.writeFileSync(path.join(project, rel), body);
+      if (!tryLinkFile(rel, path.join(project, "AGENTS.md"))) {
+        t.skip("file symlinks need privilege on this Windows host");
+        return;
+      }
+      const r = attach(project);
+      assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "refused-link", "CLAUDE.md": "not-created" }, rel);
+      assert.match(r.agentsDocWarning, /AGENTS\.md: it is a link .* to a file that is not an AGENTS\.md \/ CLAUDE\.md/, rel);
+      assert.equal(fs.readFileSync(path.join(project, rel), "utf8"), body, `${rel} untouched`);
+      assert.equal(fs.existsSync(path.join(project, "CLAUDE.md")), false, `${rel}: its content is not copied`);
+    } finally {
+      cleanup(base);
+    }
+  }
+});
+
+// INV-14: Attach writes never leave the project folder
+// PR #86 review: the name check, the read and the write must resolve the
+// link the way the kernel does. Folding `sub/../CLAUDE.md` as text gives
+// the project's CLAUDE.md (allowed), while the kernel follows `sub` first
+// and lands on deep/CLAUDE.md → .verse8/token.
+test("attach: AGENTS.md → sub/../CLAUDE.md with sub → deep/a lands on the token, so it is refused and nothing changes", (t) => {
+  const { base, project } = setup();
+  try {
+    const token = "glpat-not-a-real-token\n";
+    fs.mkdirSync(path.join(project, ".verse8"), { recursive: true });
+    fs.writeFileSync(path.join(project, ".verse8", "token"), token);
+    fs.writeFileSync(path.join(project, "CLAUDE.md"), "# Mine\n");
+    // A first attach makes CLAUDE.md current (and copies it to AGENTS.md,
+    // which is then replaced by the link), so a correct second attach
+    // writes nothing at all.
+    attach(project);
+    fs.rmSync(path.join(project, "AGENTS.md"));
+    const claudeBefore = fs.readFileSync(path.join(project, "CLAUDE.md"));
+    fs.mkdirSync(path.join(project, "deep", "a"), { recursive: true });
+    if (
+      !tryLinkFile("deep/a", path.join(project, "sub"), "dir") ||
+      !tryLinkFile("../.verse8/token", path.join(project, "deep", "CLAUDE.md")) ||
+      !tryLinkFile("sub/../CLAUDE.md", path.join(project, "AGENTS.md"))
+    ) {
+      t.skip("file symlinks need privilege on this Windows host");
+      return;
+    }
+    const r = attach(project);
+    // On Windows it is not established whether `..` in a link target is
+    // applied after following `sub` or folded as text (see
+    // resolveCandidates): if Windows folds it, AGENTS.md really opens the
+    // root CLAUDE.md, and the statuses differ. What must hold everywhere is
+    // below: the token is untouched and never lands in CLAUDE.md.
+    if (!isWin) assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "refused-link", "CLAUDE.md": "unchanged" });
+    assert.equal(fs.readFileSync(path.join(project, ".verse8", "token"), "utf8"), token);
+    assert.ok(fs.readFileSync(path.join(project, "CLAUDE.md")).equals(claudeBefore), "CLAUDE.md bytes unchanged");
+    assert.ok(!fs.readFileSync(path.join(project, "CLAUDE.md"), "utf8").includes("glpat-"));
+  } finally {
+    cleanup(base);
+  }
+});
+
+// INV-14: Attach writes never leave the project folder
+test("attach: a dangling CLAUDE.md → sub/../AGENTS.md with sub → deep/a is judged where the kernel lands, not as the root AGENTS.md", (t) => {
+  const { base, project } = setup();
+  try {
+    fs.mkdirSync(path.join(project, "deep", "a"), { recursive: true });
+    if (
+      !tryLinkFile("deep/a", path.join(project, "sub"), "dir") ||
+      !tryLinkFile("sub/../AGENTS.md", path.join(project, "CLAUDE.md"))
+    ) {
+      t.skip("file symlinks need privilege on this Windows host");
+      return;
+    }
+    const r = attach(project);
+    // The kernel reads it as deep/AGENTS.md, which does not exist.
+    assert.deepEqual(r.agentsDocFiles, { "AGENTS.md": "created", "CLAUDE.md": "dangling-link" });
+    assert.equal(fs.existsSync(path.join(project, "deep", "AGENTS.md")), false);
+  } finally {
+    cleanup(base);
+  }
+});
+
+// INV-14: Attach writes never leave the project folder
 test("attach: .env linked outside that already holds both keys is left alone (already-present)", (t) => {
   const { base, project, outside } = setup();
   try {
@@ -399,7 +514,8 @@ test("attach: a link to a dangling link that points outside is refused", (t) => 
       t.skip("file symlinks need privilege on this Windows host");
       return;
     }
-    assert.throws(() => attach(project), /AGENTS\.md is a link to .*outside the project folder/);
+    // Refused as a status (#74): the doc is left alone and the rest of attach runs.
+    assert.equal(attach(project).agentsDocFiles["AGENTS.md"], "refused-link");
     assert.equal(fs.existsSync(target), false);
   } finally {
     cleanup(base);
@@ -432,7 +548,7 @@ for (const [label, subTarget, depth] of [
         t.skip("file symlinks need privilege on this Windows host");
         return;
       }
-      assert.throws(() => attach(project), /AGENTS\.md is a link to .*outside the project folder/);
+      assert.equal(attach(project).agentsDocFiles["AGENTS.md"], "refused-link");
       // Where the kernel would put it: `sub` leads to <base>/d0, `..` to <base>.
       assert.equal(fs.existsSync(path.join(base, "planted")), false);
     } finally {
@@ -507,7 +623,7 @@ test("attach: a dangling CLAUDE.md → s/../hooks/x with s → .git/info is refu
       t.skip("file symlinks need privilege on this Windows host");
       return;
     }
-    assert.throws(() => attach(project), /CLAUDE\.md is a link to .*inside the project's \.git folder/);
+    assert.equal(attach(project).agentsDocFiles["CLAUDE.md"], "refused-link");
     assert.equal(fs.existsSync(path.join(project, ".git", "hooks", "x")), false);
     assert.equal(fs.existsSync(path.join(project, "hooks", "x")), false);
   } finally {

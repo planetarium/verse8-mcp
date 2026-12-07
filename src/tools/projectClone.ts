@@ -8,7 +8,7 @@ import {
   tolerantJsonParse,
 } from "../api/agent8Backend.js";
 import { verifyToken } from "../api/v8MemeApi.js";
-import { applyAttachmentArtifacts } from "./attach.js";
+import { agentsDocReport, applyAttachmentArtifacts, type AgentsDocReport } from "./attach.js";
 import { redactHead, safeHint, stripUrlCredentials } from "../util/redact.js";
 import { creditSettingsUrl } from "../api/verse8Web.js";
 
@@ -214,7 +214,7 @@ export interface CloneAndAttachParams {
 }
 
 export type CloneAndAttachResult =
-  | { ok: true; projectDir: string; branch: string }
+  | { ok: true; projectDir: string; branch: string; agentsDoc: AgentsDocReport }
   | {
       ok: false;
       error: "invalid_parent";
@@ -351,12 +351,14 @@ export async function cloneAndAttach(
     /* best-effort */
   }
 
+  let agentsDoc: AgentsDocReport;
   try {
-    applyAttachmentArtifacts(projectDir, {
+    const installed = applyAttachmentArtifacts(projectDir, {
       overwrite: false,
       projectId: params.projectId,
       walletAddress,
     });
+    agentsDoc = agentsDocReport(installed);
   } catch (e) {
     // Defense-in-depth: applyAttachmentArtifacts touches filesystem paths
     // that may include the freshly-resolved projectDir. Route through
@@ -370,7 +372,7 @@ export async function cloneAndAttach(
     };
   }
 
-  return { ok: true, projectDir, branch: parsed.branch };
+  return { ok: true, projectDir, branch: parsed.branch, agentsDoc };
 }
 
 export type CloneTargetCheckResult =

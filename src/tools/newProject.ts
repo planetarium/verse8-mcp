@@ -17,6 +17,7 @@ import {
   grantCloneAccess,
   isCreditInsufficientError,
 } from "./projectClone.js";
+import type { AgentsDocReport } from "./attach.js";
 
 /**
  * `verse8_new_project_{start,confirm}` — two-phase project-creation flow.
@@ -90,6 +91,8 @@ export type NewProjectConfirmResult =
       gitUrl: string;
       branch: string;
       tokenExpiresAt?: string;
+      /** AGENTS.md / CLAUDE.md outcome of the attach step (#74). */
+      agentsDoc: AgentsDocReport;
       nextCallRequires: { projectDir: string };
     }
   | { ok: false; error: "not_logged_in"; hint: string }
@@ -388,6 +391,7 @@ export async function runNewProjectConfirm(
       gitUrl: access.gitUrl ?? "",
       branch: cloned.branch,
       tokenExpiresAt: access.tokenExpiresAt,
+      agentsDoc: cloned.agentsDoc,
       nextCallRequires: { projectDir: cloned.projectDir },
     };
   } finally {

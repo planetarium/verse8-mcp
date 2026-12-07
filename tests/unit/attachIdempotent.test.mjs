@@ -122,10 +122,13 @@ test("M1b guardrail: handwritten AGENTS.md / CLAUDE.md preserved (no clobber whe
     const r = applyAttachmentArtifacts(root, opts);
 
     // The writer must NOT overwrite when either doc already exists and
-    // overwrite is false.
-    assert.equal(r.agentsDoc, "skipped-existing");
-    assert.equal(fs.readFileSync(path.join(root, "AGENTS.md"), "utf8"), userAgents);
-    assert.equal(fs.readFileSync(path.join(root, "CLAUDE.md"), "utf8"), userClaude);
+    // overwrite is false: the user's text stays byte for byte and only the
+    // verse8-mcp section is appended after it (#74).
+    assert.equal(r.agentsDoc, "updated");
+    const agents = fs.readFileSync(path.join(root, "AGENTS.md"), "utf8");
+    const claude = fs.readFileSync(path.join(root, "CLAUDE.md"), "utf8");
+    assert.ok(agents.startsWith(`${userAgents}\n<!-- verse8-mcp:start`), agents.slice(0, 120));
+    assert.ok(claude.startsWith(`${userClaude}\n<!-- verse8-mcp:start`), claude.slice(0, 120));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

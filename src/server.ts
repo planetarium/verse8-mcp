@@ -73,8 +73,10 @@ import {
   callImageTool,
   discoverImageTools,
   cachedProxiedTool,
-  discoveryRejectedToken,
+  listProxiedTools,
+  staleTokenError,
   probeProxiedTools,
+  type ProxiedTool,
   type UpstreamTool,
 } from "./proxy/forward.js";
 import { splitProjectDirArg, upstreamDefinesProjectDir, withProjectDirParam } from "./proxy/projectDirArg.js";
@@ -97,7 +99,7 @@ import {
 
 const SERVER_INFO = {
   name: "@verse8/mcp",
-  version: "0.10.0",
+  version: "0.11.0",
 };
 
 /**
@@ -170,19 +172,19 @@ const BASE_TOOLS: Tool[] = [
   {
     name: "verse8_new_project_confirm",
     description:
-      "Phase 2 of the Verse8 new-project flow. Pass templateName/repo/path verbatim from verse8_new_project_start; plus title, projectRepo, and the returned startCallId. Creates the GitLab project, grants a 30-day token, clones the repo on branch `develop`, and installs the verse8 git hooks + AGENTS.md. Returns {projectDir, nextCallRequires:{projectDir}} — you MUST pass `projectDir` on every subsequent verse8_checkpoint / verse8_preview / image-proxy call in this session. On transient failures (token_grant_failed / clone_failed) the error envelope includes `projectPath`; retry by re-calling this tool with that `projectPath` to skip duplicate project creation.",
+      "Phase 2 of the Verse8 new-project flow. Pass templateName/repo/path verbatim from verse8_new_project_start; plus title, projectRepo, and the returned startCallId. Creates the GitLab project, grants a 30-day token, clones the repo on branch `develop`, and installs the verse8 git hooks + AGENTS.md. Returns {projectDir, agentsDoc, nextCallRequires:{projectDir}} (relay `agentsDoc.warning` if present) — you MUST pass `projectDir` on every subsequent verse8_checkpoint / verse8_preview / image-proxy call in this session. On transient failures (token_grant_failed / clone_failed) the error envelope includes `projectPath`; retry by re-calling this tool with that `projectPath` to skip duplicate project creation.",
     inputSchema: zodToJsonSchema(newProjectConfirmInputSchema),
   },
   {
     name: "verse8_open_project",
     description:
-      "Bring an EXISTING Verse8 game that is not cloned on this machine yet onto it to keep working locally — wherever it was made (the web editor, verse8_new_project_confirm on another machine, a local clone that was deleted). Pass `project` exactly as the user gave it: a project path like `owner/game-slug`, the web editor URL (`.../creator/editor?chat=owner/game-slug`), or a gitlab.verse8.io URL. Optional `targetDir` = parent folder (default: cwd). Grants a 30-day project token, clones branch `develop` into `<targetDir>/<slug>`, and installs the verse8 hooks + AGENTS.md (same as verse8_attach). Does NOT create a project — use verse8_new_project_start for a new game. Returns {projectDir, webEditor, nextCallRequires:{projectDir}} — pass `projectDir` on every later verse8_checkpoint / verse8_preview call. `clone_target_exists`: the folder is already there and was NOT overwritten — follow the hint (verse8_attach if it is the same project, else another targetDir). `token_check_failed` / `token_grant_failed` carry the backend's `status` and message: on a 4xx (e.g. the project belongs to someone else, or the token limit is reached) show the message to the user and do not retry — follow the hint; on a 5xx or a network error (`status` 0) you may retry once. `environment_mismatch`: the editor URL is from another Verse8 environment than this server.",
+      "Bring an EXISTING Verse8 game that is not cloned on this machine yet onto it to keep working locally — wherever it was made (the web editor, verse8_new_project_confirm on another machine, a local clone that was deleted). Pass `project` exactly as the user gave it: a project path like `owner/game-slug`, the web editor URL (`.../creator/editor?chat=owner/game-slug`), or a gitlab.verse8.io URL. Optional `targetDir` = parent folder (default: cwd). Grants a 30-day project token, clones branch `develop` into `<targetDir>/<slug>`, and installs the verse8 hooks + AGENTS.md (same as verse8_attach). Does NOT create a project — use verse8_new_project_start for a new game. Returns {projectDir, webEditor, agentsDoc, nextCallRequires:{projectDir}} (relay `agentsDoc.warning` if present) — pass `projectDir` on every later verse8_checkpoint / verse8_preview call. `clone_target_exists`: the folder is already there and was NOT overwritten — follow the hint (verse8_attach if it is the same project, else another targetDir). `token_check_failed` / `token_grant_failed` carry the backend's `status` and message: on a 4xx (e.g. the project belongs to someone else, or the token limit is reached) show the message to the user and do not retry — follow the hint; on a 5xx or a network error (`status` 0) you may retry once. `environment_mismatch`: the editor URL is from another Verse8 environment than this server.",
     inputSchema: zodToJsonSchema(openProjectInputSchema),
   },
   {
     name: "verse8_attach",
     description:
-      "Call this when `workflow.nextTool` from verse8_bootstrap / verse8_status is 'verse8_attach' (typically: user cd'd into a freshly cloned gitlab.verse8.io repo that lacks hooks). Idempotent — safe to re-run. Installs pre-commit + commit-msg hooks, writes AGENTS.md / CLAUDE.md with the dynamic skills catalog, copies each bundled skill to `<projectDir>/.claude/skills/<name>/SKILL.md` (hash-fingerprinted so user edits survive re-attach), and ensures .verse8/project.json exists. Optional flags: `overwriteAgentsDoc`, `overwriteAllSkills`, `pruneOrphanedSkills` (deletes only our unedited SKILL.md of skills no longer bundled; other files in the folder stay), `overwriteEnv`. After attach, re-call verse8_bootstrap to confirm `nextAction === 'ready'` before implementing anything.",
+      "Call this when `workflow.nextTool` from verse8_bootstrap / verse8_status is 'verse8_attach' (typically: user cd'd into a freshly cloned gitlab.verse8.io repo that lacks hooks). Idempotent — safe to re-run. Installs pre-commit + commit-msg hooks, writes AGENTS.md / CLAUDE.md with the dynamic skills catalog (an existing doc keeps its own text: the marked verse8-mcp section, refreshed on every attach, is appended after a blank line or refreshed in place, an older verse8-mcp's unmarked skills list is replaced by it (text it cannot recognise is kept or left alone), and a missing one is created as a copy of the other when that one could be updated — except that a CLAUDE.md that only imports @AGENTS.md is left as is and a missing AGENTS.md then gets the template; relay `installed.agentsDocWarning`), copies each bundled skill to `<projectDir>/.claude/skills/<name>/SKILL.md` (hash-fingerprinted so user edits survive re-attach), and ensures .verse8/project.json exists. Optional flags: `overwriteAgentsDoc`, `overwriteAllSkills`, `pruneOrphanedSkills` (deletes only our unedited SKILL.md of skills no longer bundled; other files in the folder stay), `overwriteEnv`. After attach, re-call verse8_bootstrap to confirm `nextAction === 'ready'` before implementing anything.",
     inputSchema: zodToJsonSchema(attachInputSchema),
   },
 ];
@@ -621,9 +623,19 @@ export function createServer(): Server {
       //    (probeProxiedTools), which changes no shared state. Only when the
       //    probe shows the value is ours is it committed to the cache; if the
       //    value is the upstream's the probe is dropped: it changes neither
-      //    this call's token and result nor the shared tool cache and
-      //    refusals. (Resolving that folder's token still registers the
+      //    this call's token and result nor the shared tool cache.
+      //    (Resolving that folder's token still registers the
       //    folder for verse8_logout, as any token lookup does.)
+      //  - before every send, callProxiedTool resolves the call's token again
+      //    (currentToken below): a call whose token changed while it waited
+      //    (re-login, logout, a token file) is not sent — token_changed, or
+      //    not_logged_in — even if a listing with the new token has refilled
+      //    the tool's owner meanwhile;
+      //  - matched, but an evict or reset dropped the tool's owner before the
+      //    call went out: callProxiedTool looks at the matched service only
+      //    (its cache, else one listing with the call's token) and runs the
+      //    call there; that call never evicts or fills the shared cache or
+      //    the tool owners.
       // Where the call is logged follows one decision, `ownedBy`: the local
       // projectDir once the schema shows the value is ours, else the cwd.
       const ownedBy = (s: { projectDir: string | undefined }): void => {
@@ -661,18 +673,23 @@ export function createServer(): Server {
       }
       if (!listAuth.token) return notLoggedIn(listAuth);
 
-      const imageTools = await discoverImageTools(listAuth.token);
-      let match = imageTools.find((t) => t.name === name);
+      const listing = await listProxiedTools(listAuth.token);
+      let match: ProxiedTool | undefined = listing.tools.find((t) => t.name === name);
       let rejected = "";
       if (!match) {
         // The name may be missing only because the asset services refused
-        // the token while listing their tools: then say which token. Read
-        // now — a second listing that fills the cache drops the refusal.
+        // the token while listing their tools: then say which token, and try
+        // the projectDir's token below. Taken from this listing's own answer,
+        // so neither a second listing that fills the cache, nor a reset that
+        // drops the record, nor tools the listing found in the current cache
+        // for another service hides it.
         const { token: listToken, ...listWhere } = listAuth;
-        const listRefused = !!listToken && discoveryRejectedToken(listToken);
+        const listRefused = listing.refused;
         rejected = listRefused
           ? ` The asset services refused the token while listing their tools (HTTP 401). ${rejectedTokenHint(listWhere)}`
-          : "";
+          : listing.failed
+            ? " Some asset services could not be listed just now; calling again may work."
+            : "";
         if (listRefused && !cached && rawProjectDir !== undefined && listAuth === cwdAuth) {
           const local = projectToken(rawProjectDir);
           // Same token as the cwd's (e.g. VERSE8_ACCESS_TOKEN): a second listing could only repeat the refusal.
@@ -716,6 +733,14 @@ export function createServer(): Server {
       if (!auth.token) return notLoggedIn(auth);
       const { token: authToken, ...tokenWhere } = auth;
       const token = authToken as string;
+      // The token was resolved before the listing wait: if a re-login, logout
+      // or token file change happened meanwhile, neither the top-up (for the
+      // previous login) nor the call goes out.
+      const currentToken = () => resolveTokenForCall(split.projectDir, cwd).token;
+      if (isAssetGenerationTool(name)) {
+        const stale = staleTokenError(token, currentToken());
+        if (stale) return { content: jsonContent({ error: stale.error, hint: stale.hint }), isError: true };
+      }
       const topupLine = isAssetGenerationTool(name)
         ? await topupJamCreditBeforeGeneration(split.projectDir ?? cwd, token, extra.signal)
         : null;
@@ -743,7 +768,12 @@ export function createServer(): Server {
       };
 
       const resp = await dispatchTool(name, () =>
-        callImageTool(name, split.forwardArgs, token),
+        callImageTool(name, split.forwardArgs, token, {
+          serviceUrl: match.serviceUrl,
+          signal: extra.signal,
+          // Read afresh (not the cached resolution above) before every send and listing for the call.
+          currentToken,
+        }),
       );
       if (!resp.ok) {
         const status = Number(/^upstream_http_(\d+)$/.exec(resp.error)?.[1] ?? 0);

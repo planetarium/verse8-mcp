@@ -5,13 +5,19 @@
 
 import { NEW_PROJECT_CONFIRM_STEPS } from "./newProjectSteps.js";
 
-// The VX Shop section is the template's LAST section, after the skills
-// catalog and the plugin rules (#66 review): hosts that read only the first
-// N bytes of AGENTS.md (Codex `project_doc_max_bytes`, 32 KiB by default)
-// cut it first instead of the rules before it, and the same flow is in the
-// verse8_vxshop tool description. For the same reason, notes that only
-// matter in rare cases (the preview `verseMismatch` line) go after the
-// catalog, not into the rules before it.
+// Hosts that read only the first N bytes of AGENTS.md (Codex
+// `project_doc_max_bytes`, 32 KiB by default) cut the end of the file. The
+// template text is about 20 KiB; the skills catalog and plugin rules that
+// replace `{{SKILLS_CATALOG}}` grow with the project's stack (past 12 KiB
+// on 3D stacks), and on the largest stacks the doc passes 32 KiB. Every
+// byte of template text before the placeholder pushes the plugin rules —
+// their P0 rules included — further toward that cut, so only the rules go
+// before it. The sections that matter least often go AFTER the
+// placeholder and are the first to be cut: the preview `verseMismatch`
+// note, then the VX Shop flow, which stays the last section (#66 / #77
+// review; the same flow is in the verse8_vxshop tool description). A new
+// rare-case note goes there too, never into the rules before the
+// placeholder.
 
 export const AGENTS_MD_TEMPLATE = `# Verse8 Project — Agent Instructions
 
@@ -344,17 +350,17 @@ A **3D** game with none of those (nor \`three\`) uses React Three Fiber
 1. \`bun add react@~19.3.1 react-dom@~19.3.1 "three@^0.187.0" "@react-three/fiber@^9.8.2" "@react-three/drei@^10.7.9" "@react-three/rapier@^2.2.0"\`
    and \`bun add -d @types/react@~19.3.0 @types/react-dom@~19.3.0 "@types/three@^0.187.0"\`.
    Had React 18? Type-check and run it after.
-2. Re-run \`verse8_attach\` with \`overwriteAgentsDoc: true\`.
+2. Re-run \`verse8_attach\` (it refreshes the skills section below).
 3. Read \`verse8://skill/r3f-rapier-essentials/SKILL.md\` before physics.
 
 A 2D game stays on the 2D stack (Phaser).
-
-{{SKILLS_CATALOG}}
 
 ## If you are not sure this project is attached
 
 Call \`verse8_status\`. If \`project.attached\` is false, call
 \`verse8_attach\` — it is idempotent.
+
+{{SKILLS_CATALOG}}
 
 ## Preview server upload and verse mismatch
 
