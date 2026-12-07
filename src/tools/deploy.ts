@@ -1257,7 +1257,7 @@ export async function runDeploy(
     );
     notices.push(...resolved.notices);
     if (!resolved.ok) {
-      return fail("validate", "invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.notices), {
+      return fail("validate", "invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.unsure), {
         rejectedTags: resolved.rejected,
         tagOptions,
         notices,

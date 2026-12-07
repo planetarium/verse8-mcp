@@ -184,6 +184,8 @@ test("update with the preview's planId: uploads the cover, then POSTs only chang
       const analyze = calls.find((c) => c.path === "/api/analyze-image");
       assert.equal(analyze.auth, undefined, "no token goes to the color route");
       assert.equal((await analyze.body.get("image").arrayBuffer()).byteLength, 8, "the cover file's bytes are analyzed");
+      // The result says which colors were saved.
+      assert.deepEqual(r.themeColors, post.body.colors);
       assert.equal(r.visibility, "Private");
       assert.ok(calls.findIndex((c) => c.path === "/api/upload") < calls.indexOf(post));
     },
@@ -237,6 +239,7 @@ test("update: the color read fails during the run (500) → the update goes out 
         imageUrl: "https://contents.verse8.io/verses/x/new.png",
       });
       assert.ok(r.warnings.some((w) => /theme colors could not be read .*HTTP 500/.test(w)), JSON.stringify(r.warnings));
+      assert.equal("themeColors" in r, false, "no colors were saved");
     },
   );
 });
@@ -340,6 +343,15 @@ test("update tags: the preview carries tagsMatched like verse8_deploy", async ()
     const r = await run(dir, { action: "update", tags: ["ACTION"] });
     assert.equal(r.ok, true, JSON.stringify(r));
     assert.deepEqual(r.tagsMatched, [{ from: "ACTION", to: "Action" }]);
+  });
+});
+
+test("update tags: a stored system tag with a leading space is still a system tag, not a user tag that changes", async () => {
+  const dir = project();
+  await withApi({ "GET /v1/verse/verseId": () => json(200, { ...LIVE, tag: ["RPG", " __x"] }) }, async () => {
+    const r = await run(dir, { action: "update", tags: ["RPG"] });
+    assert.equal(r.error, "invalid_input");
+    assert.match(r.hint, /Nothing to change/);
   });
 });
 

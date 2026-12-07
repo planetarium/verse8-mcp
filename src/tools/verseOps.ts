@@ -282,7 +282,8 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     return opFail("upstream_error", "The verse record has no visibility; refusing to send an update that could change it.");
   }
   // NFC like the resolved tags, so the same tags compare equal.
-  const currentUserTags = (cur.tag ?? []).filter((t) => !t.startsWith("__")).map((t) => t.normalize("NFC"));
+  // System tags judged after trimming, as in the matching (userTagsOf) and reservedTags.
+  const currentUserTags = (cur.tag ?? []).filter((t) => !t.trim().startsWith("__")).map((t) => t.normalize("NFC"));
   const warnings: string[] = [];
   // What the server's lists could not tell; no confirmation is needed for these.
   const notices: string[] = [];
@@ -295,7 +296,7 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     notices.push(...resolved.notices);
     if (!resolved.ok) {
       const tagOptions = tagOptionsOf(official);
-      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.notices), {
+      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.unsure), {
         rejectedTags: resolved.rejected,
         tagOptions,
         notices: resolved.notices,
@@ -430,6 +431,9 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     dryRun: false,
     verseId,
     changes: changes.map((c) => ({ ...c, to: body[c.field] })),
+    // The theme colors saved with the listing, when they were read (the
+    // preview showed only where they would come from).
+    ...(body.colors && typeof body.colors === "object" ? { themeColors: body.colors } : {}),
     visibility: res.data.visibility ?? body.visibility,
     reviewStatus: (res.data.reviewStatus as string | undefined) ?? null,
     warnings: [

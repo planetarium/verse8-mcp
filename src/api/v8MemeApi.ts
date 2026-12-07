@@ -248,7 +248,8 @@ async function getPublicList<T>(pathname: string, query?: Record<string, string 
     // The limit can fire while the body is read: v8Request then answers
     // not-ok with the status that arrived (200), which is a timeout too.
     if (ac.signal.aborted) return { ok: false, reason: `GET ${pathname}: no answer within ${PUBLISH_LIST_TIMEOUT_MS / 1000} s` };
-    return { ok: false, reason: r.ok ? `GET ${pathname}: empty answer` : `GET ${pathname}: HTTP ${r.status}` };
+    if (r.ok) return { ok: false, reason: `GET ${pathname}: ${r.notJson ? "the answer was not JSON" : "empty answer"} (HTTP ${r.status})` };
+    return { ok: false, reason: `GET ${pathname}: HTTP ${r.status}` };
   } catch (e) {
     return { ok: false, reason: ac.signal.aborted ? `GET ${pathname}: no answer within ${PUBLISH_LIST_TIMEOUT_MS / 1000} s` : safeHint(`GET ${pathname}: ${(e as Error).message}`) };
   } finally {
@@ -361,7 +362,7 @@ export async function v8Request<T>(
     /** Called with the status as soon as the response headers arrive, before the body is read. */
     onStatus?: (status: number) => void;
   } = {},
-): Promise<{ ok: true; status: number; data: T | null } | { ok: false; status: number; body: string }> {
+): Promise<{ ok: true; status: number; data: T | null; notJson?: true } | { ok: false; status: number; body: string }> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(opts.query ?? {})) {
     if (v !== undefined && v !== "") qs.set(k, String(v));
@@ -386,14 +387,18 @@ export async function v8Request<T>(
   }
   if (res.status >= 200 && res.status < 300) {
     let data: T | null = null;
+    let notJson = false;
     if (raw.length > 0) {
       try {
         data = JSON.parse(raw) as T;
       } catch {
         data = null;
+        notJson = true;
       }
     }
-    return { ok: true, status: res.status, data };
+    // `notJson`: a body came but was not JSON (an HTML proxy page, say) —
+    // told apart from an empty body for callers that report the cause.
+    return { ok: true, status: res.status, data, ...(notJson ? { notJson } : {}) };
   }
   // INV-13: redact the whole body here: callers cut it for a hint, and a JSON
   // shape cut before its closing quote no longer matches.

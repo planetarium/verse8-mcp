@@ -1209,6 +1209,40 @@ test("runDeploy update Private → Public: Run with nothing changed → the depl
   assert.equal(calls.filter((c) => c.key === "GET /v1/verse/verseId").length, 2);
 });
 
+test("runDeploy update Private → Public with tags: the re-read after Run reuses the call's tag lookup — a tag list that fails then does not stop the deploy at the confirmation", async () => {
+  const dir = makeProject();
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-deploy-bare-"));
+  execFileSync("git", ["init", "-q", "--bare"], { cwd: bare });
+  execFileSync("git", ["config", "remote.origin.pushurl", bare], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "t@example.invalid"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+  fs.writeFileSync(path.join(dir, "pending.txt"), "to commit\n");
+  let listReads = 0;
+  const { calls, handler } = router({
+    ...updateRoutes("Private"),
+    // Only the first read answers; a second read (the re-read after Run, if
+    // it asked again) would fail, and "Sci-Fi" would then be refused.
+    "GET /v1/verse-tag/tags": () => (++listReads === 1 ? json(200, { total: 1, tags: [{ id: 1, name: "Sci-Fi", usageCount: 9 }] }) : json(503, {})),
+    "GET /v1/verse-tag/search": () => json(503, {}),
+  });
+  const host = confirmHostThat({ action: "accept", content: { choice: "Run" } });
+  const real = deployInputSchema.parse({
+    projectDir: dir,
+    skipAttachCheck: true,
+    ...NOTES,
+    tags: ["sci-fi"],
+    visibility: "Public",
+    installCommand: "git this-subcommand-does-not-exist",
+    stepTimeoutMs: 20000,
+  });
+  const res = await withEnvToken(() => withFetch(handler, () => runDeploy(real, dir, host)));
+  assert.equal(host.asked.length, 1, "asked once");
+  assert.notEqual(res.stage, "confirm", JSON.stringify(res).slice(0, 600));
+  assert.ok(["checkpoint", "build"].includes(res.stage), `stopped at ${res.stage}: ${res.error}`);
+  assert.equal(calls.filter((c) => c.key === "GET /v1/verse-tag/tags").length, 1, "the tag list is read once per call");
+  assert.equal(calls.filter((c) => c.key === "GET /v1/verse/verseId").length, 2, "the game is read again after Run");
+});
+
 test("MCP: verse8_deploy is wired to the host — a widening deploy opens the host's prompt; cancel → stage confirm, nothing sent", async () => {
   const dir = makeProject();
   const { calls, handler } = router(updateRoutes("Private"));

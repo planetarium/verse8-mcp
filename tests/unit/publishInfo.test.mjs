@@ -17,6 +17,7 @@ import {
   resetPublishListCache,
   reservedTags,
   resolveUserTags,
+  TAG_OPTIONS_SHOWN,
   tagOptionsOf,
   themeColorSource,
 } from "../../dist/tools/publishInfo.js";
@@ -143,6 +144,17 @@ test("resolveUserTags: searches with the server's maximum page, and says when a 
   assert.deepEqual(short.notices, []);
 });
 
+test("tagOptionsOf: only the TAG_OPTIONS_SHOWN most used official tags are offered", async () => {
+  const n = TAG_OPTIONS_SHOWN + 5;
+  // Listed least used first, so the order has to come from the sort.
+  const tags = Array.from({ length: n }, (_, i) => ({ id: i, name: `tag${i}`, usageCount: i }));
+  const official = await withFetch(answer(200, { tags }), () => readOfficialTags());
+  const options = tagOptionsOf(official);
+  assert.equal(options.length, TAG_OPTIONS_SHOWN);
+  assert.equal(options[0], `tag${n - 1}`);
+  assert.equal(options.at(-1), `tag${n - TAG_OPTIONS_SHOWN}`);
+});
+
 test("readOfficialTags / tagOptionsOf: most used first, entries without a name and system tags left out", async () => {
   const body = {
     total: 5,
@@ -212,8 +224,18 @@ test("resolveUserTags: each failed list says what was still matched", async () =
 
 test("rejectedTagsHint: says the lists were down when they were, so the refusal does not read as permanent", () => {
   const rejected = [{ tag: "Sci-Fi", reason: "only letters" }];
-  assert.doesNotMatch(rejectedTagsHint(rejected, ["Action"]), /could not be read/);
-  assert.match(rejectedTagsHint(rejected, null, ["The server's tag search could not be read (x)"]), /could not be read just now/);
+  assert.doesNotMatch(rejectedTagsHint(rejected, ["Action"]), /could not be read|came back full/);
+  assert.match(rejectedTagsHint(rejected, null, { listsDown: true, maybeHidden: [] }), /could not be read just now/);
+  assert.match(rejectedTagsHint(rejected, null, { listsDown: false, maybeHidden: ["Sci-Fi"] }), /search came back full for "Sci-Fi".*pass it with its existing spelling exactly/);
+});
+
+test("resolveUserTags: a refused tag whose search came back full is flagged, so the refusal says it may exist", async () => {
+  const page = Array.from({ length: TAG_SEARCH_LIMIT }, (_, i) => ({ id: i, name: `sci-fi ${i}` }));
+  const r = await withFetch(answer(200, { tags: page }), () => resolveUserTags(["Sci-Fi"], [], { names: [] }));
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.unsure, { listsDown: false, maybeHidden: ["Sci-Fi"] });
+  const down = await withFetch(answer(503, {}), () => resolveUserTags(["Sci-Fi"], [], { names: [] }));
+  assert.deepEqual(down.unsure, { listsDown: true, maybeHidden: [] });
 });
 
 // ── theme colors: when ──
@@ -286,7 +308,7 @@ test("readThemeColors: a hosted cover is downloaded over https without credentia
   assert.equal(ok.ok, true, JSON.stringify(ok));
   assert.deepEqual(seen.map((s) => s.path), ["/c", "/api/analyze-image"]);
   assert.ok(seen.every((s) => s.auth === undefined));
-  assert.equal(seen[0].redirect, "error");
+  assert.equal(seen[0].redirect, "manual", "a redirect is not followed");
   assert.equal(seen[1].file.type, "image/jpeg");
   assert.equal(seen[1].file.name, "cover.jpg");
 });
@@ -349,4 +371,27 @@ test("readThemeColors: only https covers on a verse8 content host are downloaded
   assert.equal(isPrivateHost("10.1.2.3"), true);
   assert.equal(isPrivateHost("172.20.0.1"), true);
   assert.equal(isPrivateHost("172.32.0.1"), false);
+});
+
+// The private-address check is a second guard: every literal address and
+// `localhost` already fails the *.verse8.io check above, so it is asserted
+// on its own here, branch by branch.
+test("isPrivateHost: each local, private, link-local and CGNAT range, IPv4 and IPv6", () => {
+  for (const h of ["0.0.0.0", "localhost", "a.localhost", "127.0.0.1", "10.1.2.3", "169.254.1.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "::", "[::1]", "fd00::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1"]) {
+    assert.equal(isPrivateHost(h), true, h);
+  }
+  for (const h of ["100.128.0.1", "172.32.0.1", "8.8.8.8", "2001:db8::1", "contents.verse8.io"]) assert.equal(isPrivateHost(h), false, h);
+});
+
+test("readThemeColors: a cover URL that redirects is refused and said so; a non-JSON list answer is named as such", async () => {
+  const redirected = await withFetch(async () => new Response(null, { status: 302, headers: { location: "https://elsewhere.example/c.png" } }), () =>
+    readThemeColors({ kind: "url", url: "https://contents.verse8.io/c.png" }),
+  );
+  assert.equal(redirected.ok, false);
+  assert.match(redirected.reason, /redirects; redirects are not followed/);
+  const html = await withFetch(async () => new Response("<html>maintenance</html>", { status: 200 }), () => readReleaseTypeOptions());
+  assert.equal(html.fromServer, false);
+  assert.match(html.reason, /the answer was not JSON \(HTTP 200\)/);
+  const empty = await withFetch(async () => new Response("", { status: 200 }), () => readReleaseTypeOptions());
+  assert.match(empty.reason, /empty answer/);
 });

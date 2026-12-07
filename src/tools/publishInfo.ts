@@ -1,6 +1,9 @@
 /**
  * The publish-dialog details the web fills in from the server, filled in the
- * same way for verse8_deploy and verse8_verse `update`:
+ * same way by verse8_deploy (all three below), verse8_verse `update` (tags,
+ * theme colors) and verse8_verse `release_note_update` (release note types).
+ * The candidate lists are returned by the verse8_deploy dryRun and the
+ * `missing` answer, and by a refusal of a type or tag.
  *
  *   - release note types: the list the web offers comes from
  *     GET /v1/verse/releaseType (verse8-vibe useReleaseNoteType).
@@ -176,7 +179,21 @@ export type TagResolution =
       /** List-read failures and search limits: what was not checked. */
       notices: string[];
     }
-  | { ok: false; rejected: Array<{ tag: string; reason: string }>; notices: string[] };
+  | {
+      ok: false;
+      rejected: Array<{ tag: string; reason: string }>;
+      notices: string[];
+      /** Why a refused tag may still be an existing one (rejectedTagsHint says so). */
+      unsure: TagUnsure;
+    };
+
+/** What the lookup could not rule out for the tags it treated as new. */
+export interface TagUnsure {
+  /** The official list or the search could not be read. */
+  listsDown: boolean;
+  /** Tags whose search came back as a full page without an exact match. */
+  maybeHidden: string[];
+}
 
 /**
  * The user tags as the web would send them. Each given tag is matched,
@@ -280,7 +297,13 @@ export function matchTags(given: readonly string[], onGame: readonly string[], l
     }
     if (!out.some((o) => lower(o) === lower(tag))) out.push(tag);
   });
-  if (rejected.length > 0) return { ok: false, rejected, notices };
+  if (rejected.length > 0) {
+    const unsure: TagUnsure = {
+      listsDown: official.names === null || searchFailed !== null,
+      maybeHidden: rejected.filter((r) => searchFull.includes(normalizeTag(r.tag))).map((r) => r.tag),
+    };
+    return { ok: false, rejected, notices, unsure };
+  }
   return { ok: true, tags: out, matched, notices };
 }
 
@@ -305,16 +328,21 @@ export function oncePerCall<T>(call: object, key: string, read: () => Promise<T>
 }
 
 /**
- * The refusal text. `notices` are the list-read failures of the same call:
- * when the lists could not be read, a refused tag may be an existing one the
- * MCP could not see, and the hint says so instead of reading as permanent.
+ * The refusal text. `unsure` says when a refused tag may still be an existing
+ * one the MCP could not see — the lists could not be read, or the search for
+ * it came back full — and the hint then says so instead of reading as
+ * permanent.
  */
-export function rejectedTagsHint(rejected: Array<{ tag: string; reason: string }>, options: string[] | null, notices: readonly string[] = []): string {
+export function rejectedTagsHint(rejected: Array<{ tag: string; reason: string }>, options: string[] | null, unsure: TagUnsure = { listsDown: false, maybeHidden: [] }): string {
   const listed = rejected.map((r) => `"${r.tag}" (${r.reason})`).join(", ");
-  const listsDown = notices.some((n) => /could not be read/.test(n))
+  const listsDown = unsure.listsDown
     ? " The server's tag lists could not be read just now, so an existing tag with other characters may have been taken for a new one; try again later, or pick a tag that follows the rule."
     : "";
-  return `The web could not create these tags: ${listed}. A new tag is at most ${NEW_TAG_MAX} characters of letters, digits and spaces; an existing tag can be used in any letter case.${listsDown}${options ? ` Existing tags: ${options.join(", ")}.` : ""}`;
+  const hidden =
+    unsure.maybeHidden.length > 0
+      ? ` The tag search came back full for ${unsure.maybeHidden.map((t) => `"${t}"`).join(", ")}, so an existing tag with that name may lie past its results; if it exists, pass it with its existing spelling exactly.`
+      : "";
+  return `The web could not create these tags: ${listed}. A new tag is at most ${NEW_TAG_MAX} characters of letters, digits and spaces; an existing tag can be used in any letter case.${listsDown}${hidden}${options ? ` Existing tags: ${options.join(", ")}.` : ""}`;
 }
 
 /** A given tag that is a system tag once its surrounding spaces go. */
@@ -422,8 +450,13 @@ async function downloadImage(url: string): Promise<{ ok: true; blob: Blob; filen
   const tooLarge = { ok: false as const, reason: `image larger than ${MAX_IMAGE_BYTES} bytes` };
   try {
     // A plain GET: no token or cookie goes to the image host. A redirect is
-    // not followed: it could lead to a host the check above refuses.
-    const res = await fetch(u, { signal: ac.signal, redirect: "error" });
+    // not followed: it could lead to a host the check above refuses. It is
+    // reported as such (with `redirect: "error"` it would read "fetch failed").
+    const res = await fetch(u, { signal: ac.signal, redirect: "manual" });
+    if ((res.status >= 300 && res.status < 400) || res.type === "opaqueredirect") {
+      await res.body?.cancel().catch(() => undefined);
+      return { ok: false, reason: "the cover URL redirects; redirects are not followed" };
+    }
     if (!res.ok) return { ok: false, reason: `download HTTP ${res.status}` };
     if (Number(res.headers.get("content-length") ?? "0") > MAX_IMAGE_BYTES) return tooLarge;
     // Read chunk by chunk and stop past the limit: without a Content-Length
@@ -455,7 +488,9 @@ async function downloadImage(url: string): Promise<{ ok: true; blob: Blob; filen
 /**
  * The theme colors of `source`. `bytes` are the file's bytes when the caller
  * already holds them (the ones it uploads), so both read the same image. The
- * image goes out typed and with an extension, as a file the web picks would.
+ * image goes out typed and with an extension, as a file the web picks would;
+ * when its type cannot be told (no accepted content type, no known
+ * extension), it goes out untyped as `cover.png` and the route decides.
  */
 export async function readThemeColors(
   source: ThemeColorSource,
