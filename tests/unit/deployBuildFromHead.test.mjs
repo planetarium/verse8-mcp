@@ -233,18 +233,31 @@ function makeDeployableRepo() {
   return { repo, dir };
 }
 
-async function deployWithFakes(dir, extra) {
+/**
+ * `routes` ("METHOD path" → (url, init) => Response) answers further calls;
+ * `sent` collects every publish body. The publish-dialog lists answer as the
+ * server does.
+ */
+async function deployWithFakes(dir, extra, routes = {}, sent = []) {
   const { bin, uploaded } = fakeToolchain(dir);
   const saved = { fetch: globalThis.fetch, tok: process.env.VERSE8_ACCESS_TOKEN, path: process.env.PATH };
   process.env.VERSE8_ACCESS_TOKEN = "test-token";
   process.env.PATH = bin + path.delimiter + process.env.PATH;
   globalThis.fetch = async (url, init) => {
-    const p = new URL(url).pathname;
+    const u = new URL(url);
+    const p = u.pathname;
     const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    const route = routes[`${init?.method ?? "GET"} ${p}`];
+    if (route) return route(u, init);
     if (p === "/v1/verse/verseId") {
       return json({ verseId: VERSE, title: "Live", imageUrl: "https://contents.verse8.io/live.png", tag: ["rpg"], visibility: "Public", isOwner: true });
     }
-    if (p === `/v1/verse/update/${VERSE}` && init?.method === "POST") return json({ verseId: VERSE, title: "Live" });
+    if (p === "/v1/verse/releaseType") return json({ releaseType: ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"] });
+    if (p === "/v1/verse-tag/tags" || p === "/v1/verse-tag/search") return json({ total: 0, tags: [] });
+    if (p === `/v1/verse/update/${VERSE}` && init?.method === "POST") {
+      sent.push(JSON.parse(init.body));
+      return json({ verseId: VERSE, title: "Live" });
+    }
     return new Response("{}", { status: 599 });
   };
   try {
@@ -282,6 +295,55 @@ for (const buildFrom of ["head", "workingTree"]) {
     if (buildFrom === "head") assert.equal(worktreeCount(dir), 1, "checkout removed");
   });
 }
+
+// ── theme colors (publishInfo): a new cover sends `colors`, as the web does ──
+
+const QUADRANTS = ["#112233", "#445566", "#778899", "#aabbcc"];
+
+function coverRoutes(analyze, seen) {
+  return {
+    "GET /new.png": () => new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]), { status: 200 }),
+    "POST /api/analyze-image": (u, init) => {
+      seen.push({ host: u.host, auth: init?.headers?.Authorization, image: init?.body instanceof FormData ? init.body.get("image") : null });
+      return analyze();
+    },
+  };
+}
+
+test("runDeploy update with a new cover: the theme colors read from it go into the update body", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  const ok = () => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 });
+  const { res } = await deployWithFakes(dir, { imageUrl: "https://cdn.example.com/new.png" }, coverRoutes(ok, seen), sent);
+  assert.deepEqual(sent[0].colors, { primary: "#112233", secondary: "#445566", tertiary: "#778899", quaternary: "#aabbcc" });
+  assert.equal(sent[0].imageUrl, "https://cdn.example.com/new.png");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].host, "verse8.io", "the portal's color route");
+  assert.equal(seen[0].auth, undefined, "no token goes to the color route");
+  assert.equal((await seen[0].image.arrayBuffer()).byteLength, 7, "the downloaded cover is what is analyzed");
+  assert.ok(!res.warnings.some((w) => /theme colors/.test(w)), JSON.stringify(res.warnings));
+});
+
+test("runDeploy update with a new cover the color route cannot read (500): published without colors, with a warning", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  const fail = () => new Response(JSON.stringify({ error: "Invalid image" }), { status: 500 });
+  const { res } = await deployWithFakes(dir, { imageUrl: "https://cdn.example.com/new.png" }, coverRoutes(fail, seen), sent);
+  assert.equal(sent.length, 1, "the publish still happened");
+  assert.equal("colors" in sent[0], false);
+  assert.ok(res.warnings.some((w) => /theme colors could not be read .*HTTP 500/.test(w)), JSON.stringify(res.warnings));
+});
+
+test("runDeploy update without a new cover: no color read, and no colors sent (the server keeps the current ones)", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  await deployWithFakes(dir, {}, coverRoutes(() => new Response("{}", { status: 599 }), seen), sent);
+  assert.equal(seen.length, 0);
+  assert.equal("colors" in sent[0], false);
+});
 
 test("runDeploy (update, no dryRun): a stale .agent8.lock is reported after the publish, not as a question asked too late", async () => {
   const { dir } = makeDeployableRepo();

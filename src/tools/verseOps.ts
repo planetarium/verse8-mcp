@@ -5,7 +5,21 @@ import { getVerse, updateVerse, v8Request, verifyToken, type VerseInfo } from ".
 import { safeErrorHint } from "../util/redact.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import { apiFail, checkPlan, diff, isApproved, mediaPath, opFail, planGate, planIdField, planStillHolds, PROBED, rereadWith, withRejectedTokenHint, type ConfirmHost, type OpFail, type Plan, type PlanProbe } from "./creatorOps.js";
-import { RELEASE_NOTE_TYPES, WEB_PUBLISH_FORM } from "./deploy.js";
+import { WEB_PUBLISH_FORM } from "./deploy.js";
+import {
+  readOfficialTags,
+  readReleaseTypeOptions,
+  readThemeColors,
+  rejectedTagsHint,
+  releaseTypeFallbackWarning,
+  RELEASE_NOTE_TYPES,
+  resolveUserTags,
+  tagOptionsOf,
+  themeColorFailedWarning,
+  themeColorPlaceholder,
+  themeColorSource,
+  unknownReleaseTypes,
+} from "./publishInfo.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
 import { projectDirField, resolveVerseContext, verseIdField } from "./verseContext.js";
 
@@ -62,7 +76,9 @@ export const verseOpsInputSchema = z
       .min(1)
       .max(WEB_PUBLISH_FORM.TAGS_MAX)
       .optional()
-      .describe("update: user tags (1–5, no `__` prefix). System tags already on the verse are kept by the server."),
+      .describe(
+        "update: user tags (1–5, no `__` prefix). System tags already on the verse are kept by the server. An existing tag in another letter case is sent with its existing spelling; a new tag: ≤15 letters, digits or spaces, as on the web.",
+      ),
     thumbnailPath: z.string().min(1).optional().describe("update: local cover image (png/jpg/gif/webp ≤4 MB), uploaded when it runs."),
     imageUrl: z.string().url().optional().describe("update: already-hosted cover image URL."),
     videoPath: z.string().min(1).optional().describe("update: local preview video (mp4 ≤10 MiB), uploaded when it runs."),
@@ -84,7 +100,7 @@ export const verseOpsInputSchema = z
       .min(1)
       .max(WEB_PUBLISH_FORM.RELEASE_NOTE_TYPES_MAX)
       .optional()
-      .describe("release_note_update: 1–3 types."),
+      .describe("release_note_update: 1–3 types the server offers."),
     releaseNoteDescription: z.string().min(1).max(WEB_PUBLISH_FORM.RELEASE_NOTE_DESCRIPTION_MAX).optional().describe("release_note_update: body (≤1000)."),
     releaseNoteImagePath: z.string().min(1).optional().describe("release_note_update: local image, uploaded when it runs."),
     releaseNoteImageUrl: z.string().url().max(500).optional().describe("release_note_update: already-hosted image URL."),
@@ -247,12 +263,25 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     return opFail("upstream_error", "The verse record has no visibility; refusing to send an update that could change it.");
   }
   const currentUserTags = (cur.tag ?? []).filter((t) => !t.startsWith("__"));
+  const warnings: string[] = [];
+  // The tags as the web would save them (publishInfo resolveUserTags).
+  let tags: string[] | undefined;
+  if (input.tags) {
+    const official = await readOfficialTags();
+    const resolved = await resolveUserTags(input.tags, cur.tag ?? [], official);
+    warnings.push(...resolved.warnings);
+    if (!resolved.ok) {
+      const tagOptions = tagOptionsOf(official);
+      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions), { rejectedTags: resolved.rejected, tagOptions });
+    }
+    tags = resolved.tags;
+  }
   const orientation = input.orientation === undefined ? undefined : input.orientation === "auto" ? null : input.orientation;
   const changes = diff([
     ["title", cur.title, input.title],
     ["shortDescription", cur.shortDescription, input.shortDescription],
     ["description", cur.description, input.description],
-    ["tag", currentUserTags, input.tags],
+    ["tag", currentUserTags, tags],
     ["imageUrl", cur.imageUrl, input.thumbnailPath ? `<upload:${input.thumbnailPath}>` : input.imageUrl],
     ["videoUrl", cur.videoUrl, input.videoPath ? `<upload:${input.videoPath}>` : input.clearVideo ? null : input.videoUrl],
     ["allowRemix", cur.allowRemix, input.allowRemix],
@@ -262,15 +291,26 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
   ]);
   if (changes.length === 0) return opFail("invalid_input", "Nothing to change: every given value equals the current one (or no field was given).");
 
-  const warnings: string[] = [];
   const vis = changes.find((c) => c.field === "visibility");
   if (vis) warnings.push(...visibilityWarnings(cur, String(vis.to)));
-  if (changes.some((c) => c.field === "imageUrl" || c.field === "videoUrl")) {
-    warnings.push("The listing's theme colors are not recomputed from the new cover / video (the web editor's Save does that); they keep their current values.");
-  }
+  // A changed cover / video reads the theme colors again, as the web's Save
+  // does (publishInfo themeColorSource). Only a field that really changes
+  // counts: an imageUrl equal to the current one is not a new cover.
+  const changed = (f: string) => changes.some((c) => c.field === f);
+  const colorPlan = themeColorSource({
+    newImagePath: changed("imageUrl") && input.thumbnailPath ? mediaPath(projectDir, input.thumbnailPath) : undefined,
+    newImageUrl: changed("imageUrl") && !input.thumbnailPath ? input.imageUrl : undefined,
+    newVideo: changed("videoUrl") && !input.clearVideo,
+    clearVideo: changed("videoUrl") && input.clearVideo === true,
+    currentImageUrl: cur.imageUrl,
+    currentVideoUrl: cur.videoUrl,
+  });
   // visibility: always sent — the new one, or the current one (see the module comment).
   const body: Record<string, unknown> = { visibility: input.visibility ?? cur.visibility, sendNotificationToFollowers: false };
   for (const c of changes) body[c.field] = c.to;
+  // The preview shows where the colors will be read from; the run replaces
+  // the placeholder with them (or leaves them out when they cannot be read).
+  if (colorPlan) body.colors = themeColorPlaceholder(colorPlan);
 
   // The current value of every field asked about, and of what is always re-sent.
   // A visibility change also reads the title: the user confirmation of a
@@ -279,7 +319,7 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     ["title", input.title ?? input.visibility, cur.title],
     ["shortDescription", input.shortDescription, cur.shortDescription],
     ["description", input.description, cur.description],
-    ["tag", input.tags ?? input.visibility, cur.tag ?? []],
+    ["tag", tags ?? input.visibility, cur.tag ?? []],
     ["imageUrl", input.thumbnailPath ?? input.imageUrl, cur.imageUrl],
     ["videoUrl", input.videoPath ?? input.videoUrl ?? input.clearVideo, cur.videoUrl],
     ["allowRemix", input.allowRemix, cur.allowRemix],
@@ -334,6 +374,16 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     if (!isApproved(still)) return still;
     Object.assign(body, uploadedUrls);
   }
+  if (colorPlan) {
+    // The cover bytes the user's Run approved (and that were uploaded).
+    const bytes = colorPlan.source.kind === "file" && input.thumbnailPath ? gate.files.thumbnailPath : undefined;
+    const read = await readThemeColors(colorPlan.source, bytes);
+    if (read.ok) body.colors = read.colors;
+    else {
+      delete body.colors;
+      warnings.push(themeColorFailedWarning(read.reason, true));
+    }
+  }
   const res = await updateVerse(verseId, body, token);
   if (!res.ok) return apiFail(`POST /v1/verse/update/${verseId}`, res);
   return {
@@ -387,6 +437,21 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
     const check = validateLocalMedia(mediaPath(projectDir, input.releaseNoteImagePath), "image");
     if (!check.ok) return opFail(check.error, `releaseNoteImagePath: ${check.hint}`);
   }
+  // The types the web's release note editor offers come from the server.
+  const typeWarnings: string[] = [];
+  if (input.releaseNoteTypes) {
+    const options = await readReleaseTypeOptions();
+    const fallback = releaseTypeFallbackWarning(options);
+    if (fallback) typeWarnings.push(fallback);
+    const unknown = unknownReleaseTypes(input.releaseNoteTypes, options.types);
+    if (unknown.length > 0) {
+      return opFail(
+        "invalid_input",
+        `releaseNoteTypes has types the server does not offer: ${unknown.join(", ")}. Pick 1–${WEB_PUBLISH_FORM.RELEASE_NOTE_TYPES_MAX} of: ${options.types.join(", ")}.`,
+        { releaseNoteTypeOptions: options.types },
+      );
+    }
+  }
   const found = await findReleaseNote(verseId, input);
   if (!found.ok) return found;
   const note = found.note;
@@ -403,7 +468,7 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
   if (changes.length === 0) return opFail("invalid_input", "Nothing to change in this release note.");
 
   // Only the note's author may edit it (not every owner of the verse).
-  const warnings: string[] = [];
+  const warnings: string[] = [...typeWarnings];
   const me = await verifyToken(token);
   if (me.ok && me.profile.userUid !== undefined && String(me.profile.userUid) !== String(note.userUid)) {
     warnings.push("This note was written by another account; the server allows only its author to edit it, so this will be refused (403).");

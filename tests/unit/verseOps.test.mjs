@@ -24,6 +24,13 @@ function json(status, body) {
   return new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
+/** The publish-dialog lists an update reads (publishInfo), answered as the server does unless a test routes them. */
+const PUBLISH_LIST_ROUTES = {
+  "GET /v1/verse/releaseType": () => json(200, { releaseType: ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"] }),
+  "GET /v1/verse-tag/tags": () => json(200, { total: 1, tags: [{ id: 1, name: "Action", usageCount: 9 }] }),
+  "GET /v1/verse-tag/search": () => json(200, { total: 0, tags: [] }),
+};
+
 const LIVE = {
   verseId: VERSE,
   verseShortId: "abc1234",
@@ -59,7 +66,7 @@ async function withApi(routes, f) {
       }
     }
     calls.push({ method, path: u.pathname, query: u.searchParams, body, auth: init.headers?.Authorization });
-    const r = routes[`${method} ${u.pathname}`];
+    const r = routes[`${method} ${u.pathname}`] ?? PUBLISH_LIST_ROUTES[`${method} ${u.pathname}`];
     return r ? r(u, body) : json(599, { message: `unrouted ${method} ${u.pathname}` });
   };
   process.env.VERSE8_ACCESS_TOKEN = "tok";
@@ -138,7 +145,10 @@ test("update without planId: preview only — changes listed, current visibility
     assert.equal(r.publishBody.playUrl, undefined);
     assert.match(r.next, /planId/);
     assert.match(r.planId, /^v1\./);
-    assert.ok(r.warnings.some((w) => /theme colors/.test(w)));
+    // A new cover reads the theme colors again when it runs; the preview
+    // says from where instead of warning that they stay.
+    assert.match(r.publishBody.colors, /^<analyze:.*cover\.png>$/);
+    assert.ok(!r.warnings.some((w) => /theme colors/.test(w)), JSON.stringify(r.warnings));
     assert.deepEqual(writes(calls), []);
   });
 });
@@ -149,6 +159,7 @@ test("update with the preview's planId: uploads the cover, then POSTs only chang
     {
       "GET /v1/verse/verseId": () => json(200, LIVE),
       "POST /api/upload": () => json(200, { publicUrl: "https://contents.verse8.io/verses/x/new.png" }),
+      "POST /api/analyze-image": () => json(200, { imageQuadrants: ["#010203", "#040506", "#070809", "#0a0b0c"] }),
       [`POST /v1/verse/update/${VERSE}`]: (_u, body) => json(201, { ...LIVE, ...body, reviewStatus: "PASSED" }),
     },
     async (calls) => {
@@ -161,7 +172,12 @@ test("update with the preview's planId: uploads the cover, then POSTs only chang
         title: "New title",
         imageUrl: "https://contents.verse8.io/verses/x/new.png",
         allowRemix: true,
+        // The new cover's theme colors, as the web editor's Save sends them.
+        colors: { primary: "#010203", secondary: "#040506", tertiary: "#070809", quaternary: "#0a0b0c" },
       });
+      const analyze = calls.find((c) => c.path === "/api/analyze-image");
+      assert.equal(analyze.auth, undefined, "no token goes to the color route");
+      assert.equal((await analyze.body.get("image").arrayBuffer()).byteLength, 8, "the cover file's bytes are analyzed");
       assert.equal(r.visibility, "Private");
       assert.ok(calls.findIndex((c) => c.path === "/api/upload") < calls.indexOf(post));
     },
@@ -178,6 +194,41 @@ test("update: clearVideo sends videoUrl null; input checks run before any networ
     assert.equal((await run(dir, { action: "update", thumbnailPath: "cover.png", imageUrl: "https://x/y.png" })).error, "invalid_input");
     assert.equal((await run(dir, { action: "update", videoPath: "nope.mp4" })).error, "file_not_found");
     assert.equal(calls.length, n);
+  });
+});
+
+test("update tags: an existing tag in another letter case is sent with its spelling; a tag the web could not create is refused before any write", async () => {
+  const dir = project();
+  await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async (calls) => {
+    const r = await run(dir, { action: "update", tags: ["action", " RPG  ", "rpg"] });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.deepEqual(r.publishBody.tag, ["Action", "RPG"], "official spelling, trimmed, case-insensitive duplicates dropped");
+    const bad = await run(dir, { action: "update", tags: ["Sixteen chars xx", "sci-fi"] });
+    assert.equal(bad.error, "invalid_input");
+    assert.deepEqual(bad.rejectedTags.map((t) => t.tag), ["Sixteen chars xx", "sci-fi"]);
+    assert.deepEqual(bad.tagOptions, ["Action"]);
+    assert.deepEqual(writes(calls), []);
+  });
+});
+
+test("update: a new cover while a preview video stays does not read the theme colors (they stay with the video, as on the web)", async () => {
+  const dir = project();
+  await withApi({ "GET /v1/verse/verseId": () => json(200, { ...LIVE, videoUrl: "https://v/old.mp4" }) }, async () => {
+    const r = await run(dir, { action: "update", imageUrl: "https://contents.verse8.io/verses/x/other.png" });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal("colors" in r.publishBody, false);
+    const cleared = await run(dir, { action: "update", clearVideo: true });
+    assert.match(cleared.publishBody.colors, /^<analyze:https:\/\/contents\.verse8\.io\/.*>$/, "removing the video reads them from the cover");
+  });
+});
+
+test("release_note_update: a type the server no longer offers is refused before the note is read", async () => {
+  const dir = project();
+  await withApi({ "GET /v1/verse/releaseType": () => json(200, { releaseType: ["New", "BugFixes"] }) }, async (calls) => {
+    const r = await run(dir, { action: "release_note_update", buildVersion: 1, releaseNoteTypes: ["Events"] });
+    assert.equal(r.error, "invalid_input");
+    assert.deepEqual(r.releaseNoteTypeOptions, ["New", "BugFixes"]);
+    assert.deepEqual(calls.map((c) => c.path), ["/v1/verse/releaseType"]);
   });
 });
 

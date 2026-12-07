@@ -121,6 +121,16 @@ function json(status, body) {
   });
 }
 
+/**
+ * The publish-dialog lists every deploy reads (publishInfo), answered as the
+ * server does unless a test routes them itself.
+ */
+const PUBLISH_LIST_ROUTES = {
+  "GET /v1/verse/releaseType": () => json(200, { releaseType: ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"] }),
+  "GET /v1/verse-tag/tags": () => json(200, { total: 2, tags: [{ id: 1, name: "Action", usageCount: 9 }, { id: 2, name: "Puzzle", usageCount: 5 }] }),
+  "GET /v1/verse-tag/search": () => json(200, { total: 0, tags: [] }),
+};
+
 /** Records every request and answers from a route table keyed by "METHOD path". */
 function router(routes) {
   const calls = [];
@@ -128,7 +138,7 @@ function router(routes) {
     const u = new URL(url);
     const key = `${init.method ?? "GET"} ${u.pathname}`;
     calls.push({ key, url: u, init });
-    const route = routes[key];
+    const route = routes[key] ?? PUBLISH_LIST_ROUTES[key];
     if (!route) return json(599, { error: `unrouted ${key}` });
     return route(u, init);
   };
@@ -741,6 +751,86 @@ test("runDeploy dryRun: first deploy of a 9C project carries the tags in the cre
   assert.equal(res.nineChronicles, true);
   assert.deepEqual(res.publishBody.tag, ["rpg", "__9C", "__review_required"]);
   assert.deepEqual(res.warnings, []);
+});
+
+// ── publish-dialog lists from the server (publishInfo) ──
+
+const firstDeployRoutes = (extra = {}) => ({
+  "GET /v1/verse/verseId": () => json(404, {}),
+  "GET /v1/verse/id-available": () => json(200, { verseId: VERSE, available: true }),
+  ...extra,
+});
+
+test("runDeploy dryRun: lists the server's release note types and existing tags; tags take the existing spelling; a new cover's colors are planned", async () => {
+  const dir = makeProject();
+  const { calls, handler } = router(firstDeployRoutes());
+  const res = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["ACTION", "my game"] }), dir)));
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.releaseNoteTypeOptions, ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"]);
+  assert.deepEqual(res.tagOptions, ["Action", "Puzzle"]);
+  assert.deepEqual(res.publishBody.tag, ["Action", "my game"]);
+  assert.deepEqual(res.tagsMatched, [{ from: "ACTION", to: "Action" }]);
+  assert.match(res.publishBody.colors, /^<analyze:.*thumb\.png>$/);
+  assert.ok(res.plannedSteps.includes("read theme colors (POST /api/analyze-image)"));
+  assert.deepEqual(res.warnings, []);
+  // The lists are read without the token, as the web does.
+  for (const c of calls.filter((x) => /releaseType|verse-tag/.test(x.key))) assert.equal(c.init.headers.Authorization, undefined);
+  assert.equal(calls.filter((c) => c.key === "POST /api/analyze-image").length, 0, "a dryRun reads no colors");
+});
+
+test("runDeploy dryRun: a tag matching a search result (not an official tag) takes its spelling; a tag the web could not create is refused", async () => {
+  const dir = makeProject();
+  const { handler } = router(
+    firstDeployRoutes({
+      "GET /v1/verse-tag/search": (u) =>
+        json(200, { total: 1, tags: u.searchParams.get("tag") === "roguelike" ? [{ id: 9, name: "Roguelike", usageCount: 2 }, { id: 10, name: "Roguelike RPG", usageCount: 1 }] : [] }),
+    }),
+  );
+  const ok = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["roguelike"] }), dir)));
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.deepEqual(ok.publishBody.tag, ["Roguelike"]);
+  const bad = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["rpg", "Sci-Fi!", "a tag longer than fifteen"] }), dir)));
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error, "invalid_input");
+  assert.deepEqual(bad.rejectedTags.map((t) => t.tag), ["Sci-Fi!", "a tag longer than fifteen"]);
+  assert.match(bad.hint, /Existing tags: Action, Puzzle/);
+});
+
+test("runDeploy dryRun: a release note type the server no longer offers is refused with the server's list", async () => {
+  const dir = makeProject();
+  const { handler } = router(firstDeployRoutes({ "GET /v1/verse/releaseType": () => json(200, { releaseType: ["New", "BugFixes"] }) }));
+  const res = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, releaseNoteTypes: ["New", "Events"] }), dir)));
+  assert.equal(res.ok, false);
+  assert.equal(res.error, "invalid_input");
+  assert.match(res.hint, /does not offer: Events/);
+  assert.deepEqual(res.releaseNoteTypeOptions, ["New", "BugFixes"]);
+});
+
+test("runDeploy dryRun: missing fields → the answer carries the server's types and tags to draft from", async () => {
+  const dir = makeProject();
+  const { handler } = router(firstDeployRoutes({ "GET /v1/verse/releaseType": () => json(200, { releaseType: ["Improvements", "BugFixes"] }) }));
+  const res = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir), dir)));
+  assert.equal(res.ok, false);
+  assert.deepEqual(res.releaseNoteTypeOptions, ["Improvements", "BugFixes"]);
+  assert.deepEqual(res.tagOptions, ["Action", "Puzzle"]);
+  // A first deploy's draft would be New; the server does not offer it here.
+  assert.ok(res.suggestedReleaseNote.types.every((t) => ["Improvements", "BugFixes"].includes(t)), JSON.stringify(res.suggestedReleaseNote.types));
+});
+
+test("runDeploy dryRun: the lists cannot be read → built-in rules with warnings, the deploy is not stopped", async () => {
+  const dir = makeProject();
+  const down = () => json(503, {});
+  const { handler } = router(
+    firstDeployRoutes({ "GET /v1/verse/releaseType": down, "GET /v1/verse-tag/tags": down, "GET /v1/verse-tag/search": down }),
+  );
+  const res = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["action"] }), dir)));
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.releaseNoteTypeOptions, ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"]);
+  assert.equal(res.tagOptions, null);
+  assert.deepEqual(res.publishBody.tag, ["action"], "kept as given: nothing to match against");
+  assert.equal(res.warnings.length, 2, JSON.stringify(res.warnings));
+  assert.ok(res.warnings.some((w) => /release note types could not be read/.test(w)));
+  assert.ok(res.warnings.some((w) => /tag list could not be read/.test(w)));
 });
 
 test("runDeploy dryRun: project matching both MSU and 9C → MSU tags only, nineChronicles false", async () => {

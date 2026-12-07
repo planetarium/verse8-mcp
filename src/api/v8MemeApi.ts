@@ -232,6 +232,64 @@ export async function updateVerse(
 }
 
 /**
+ * How long one of the publish-dialog lists below may take. They decide only
+ * which values are offered and accepted; a list that does not come in time
+ * falls back to the built-in rules instead of holding the deploy back.
+ */
+export const PUBLISH_LIST_TIMEOUT_MS = 10_000;
+
+async function getPublicList<T>(pathname: string, query?: Record<string, string | number>): Promise<{ ok: true; data: T } | { ok: false; reason: string }> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), PUBLISH_LIST_TIMEOUT_MS);
+  try {
+    // No token: the web reads these lists signed out (`auth: false`).
+    const r = await v8Request<T>("GET", pathname, { query, signal: ac.signal });
+    if (r.ok && r.data !== null) return { ok: true, data: r.data };
+    return { ok: false, reason: r.ok ? `GET ${pathname}: empty answer` : `GET ${pathname}: HTTP ${r.status}` };
+  } catch (e) {
+    return { ok: false, reason: ac.signal.aborted ? `GET ${pathname}: no answer within ${PUBLISH_LIST_TIMEOUT_MS / 1000} s` : safeHint(`GET ${pathname}: ${(e as Error).message}`) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** GET /v1/verse/releaseType — the release note types the web publish dialog offers. */
+export async function getReleaseTypes(): Promise<{ ok: true; types: string[] } | { ok: false; reason: string }> {
+  const r = await getPublicList<{ releaseType?: unknown }>("/v1/verse/releaseType");
+  if (!r.ok) return r;
+  const list = r.data.releaseType;
+  if (!Array.isArray(list) || list.length === 0 || !list.every((t) => typeof t === "string" && t.length > 0)) {
+    return { ok: false, reason: "GET /v1/verse/releaseType: unexpected answer" };
+  }
+  return { ok: true, types: list as string[] };
+}
+
+export interface VerseTagEntry {
+  name: string;
+  usageCount?: number;
+}
+
+function readTagList(r: { ok: true; data: { tags?: unknown } } | { ok: false; reason: string }, pathname: string): { ok: true; tags: VerseTagEntry[] } | { ok: false; reason: string } {
+  if (!r.ok) return r;
+  const list = r.data.tags;
+  if (!Array.isArray(list)) return { ok: false, reason: `GET ${pathname}: unexpected answer` };
+  const tags = list
+    .filter((t): t is { name: string; usageCount?: unknown } => !!t && typeof (t as { name?: unknown }).name === "string")
+    .map((t) => ({ name: t.name, ...(typeof t.usageCount === "number" ? { usageCount: t.usageCount } : {}) }));
+  return { ok: true, tags };
+}
+
+/** GET /v1/verse-tag/tags — the official tags the web tag picker lists (system tags left out by the server). */
+export async function getOfficialTags(): Promise<{ ok: true; tags: VerseTagEntry[] } | { ok: false; reason: string }> {
+  return readTagList(await getPublicList<{ tags?: unknown }>("/v1/verse-tag/tags"), "/v1/verse-tag/tags");
+}
+
+/** GET /v1/verse-tag/search?tag=&limit= — existing tags whose name contains `tag` (≥2 chars), as the web picker searches. */
+export async function searchTags(tag: string, limit = 20): Promise<{ ok: true; tags: VerseTagEntry[] } | { ok: false; reason: string }> {
+  return readTagList(await getPublicList<{ tags?: unknown }>("/v1/verse-tag/search", { tag, limit }), "/v1/verse-tag/search");
+}
+
+/**
  * POST /v1/activity/upload-asset `{count}` — the upload activity record of
  * planetarium/agent8 apps/frontend/src/lib/api/verse8.ts
  * `sendActivityUploadAsset`. The web panel sends it once after a batch with
