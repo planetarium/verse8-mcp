@@ -199,7 +199,7 @@ test("preview: sends nothing, lists the files that go out and everything left ou
       ...(fileLink ? { "linked-file.txt": "link" } : {}),
       "packages/a/node_modules/": "dependencies",
     });
-    assert.match(r.confirmation, /^Upload this local folder to Verse8 as a NEW project\? Folder: ".*my-game" \/ Sends 4 files \(94 B\) to a new project titled "My Game!"; files with known secret names \(not a content scan\), dependencies, build output, history and links are left out/);
+    assert.match(r.confirmation, /^Upload this local folder to Verse8 as a NEW project\? Folder: ".*my-game" \/ Sends 4 files \(94 B\) to a new project titled "My Game!"; no \.gitignore was applied, so only the name rules decided what is left out: files with known secret names \(not a content scan\), dependencies, build output, history and links are left out/);
     assert.ok(!JSON.stringify(r).includes(SECRET));
   });
 });
@@ -1025,11 +1025,19 @@ test("a source folder that is or sits inside .config/gcloud, .config/gh or AppDa
   assert.equal(refusedSource(path.join(base, ".config/app"), home), null);
 });
 
-test("secret extensions count as the last one only: a game's own piano.key.mid, door.key.dds, level.env.yaml go up (a .gitignore decides the rest)", () => {
-  for (const n of ["config.env.ts", "app.env.js", "door.key.png", "player.key.json", "monkey.ts", "key.ts", "env.d.ts", "piano.key.mid", "door.key.dds", "level.env.yaml", "x.p12.png", "prod.env.local", "server.key.txt"]) {
+test("secret extensions: last, or before a deployment stage or a text extension — env and key files are left out, a game's own piano.key.mid, door.key.dds, level.env.yaml go up", () => {
+  for (const n of ["config.env.ts", "app.env.js", "door.key.png", "player.key.json", "monkey.ts", "key.ts", "env.d.ts", "piano.key.mid", "door.key.dds", "level.env.yaml", "x.p12.png"]) {
     assert.equal(excludedFile(n), null, n);
   }
   for (const n of ["server.key", "prod.env", "a.pem", "x.p12", "prod.tfvars"]) assert.equal(excludedFile(n), "secret", n);
+  for (const n of ["prod.env.local", "staging.env.production", "api.env.dev", "server.key.txt", "server.key.1", "tls.key.copy", "web.pem.staging"]) assert.equal(excludedFile(n), "secret", n);
+});
+
+test("a source folder inside a copy of a secret or history folder is refused; a copy of a build folder is not", () => {
+  const base = tmp("verse8-upload-copysrc-");
+  const home = path.join(base, "not-home");
+  for (const rel of [".verse8.bak/game", ".ssh copy", ".git (2)/x"]) assert.ok(refusedSource(path.join(base, rel), home), rel);
+  assert.equal(refusedSource(path.join(base, "dist.old"), home), null);
 });
 
 test("a secret name is not escaped by a backup or copy suffix, Finder's and Explorer's included", () => {
@@ -1138,23 +1146,43 @@ test("record reads: a passing EBUSY is tried again; a lasting one says 'just now
 
 // ── .gitignore ──
 
-/** What git itself says about `rel` in the test's own fixture repository (never a folder from elsewhere). */
+/**
+ * git run on the test's own fixture repository only (never a folder from
+ * elsewhere), with nothing inherited: no GIT_* variable (a git hook running
+ * the tests sets GIT_DIR / GIT_INDEX_FILE), no global or system config, no
+ * global excludes file — the upload reads none of those either.
+ */
+function fixtureGit(root, args) {
+  // An empty file, not os.devNull: git on Windows cannot open `\\.\nul` as a config file.
+  const empty = path.join(tmp("verse8-upload-gitcfg-"), "empty");
+  fs.writeFileSync(empty, "");
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/^GIT_/i.test(k)) delete env[k];
+  env.GIT_CONFIG_GLOBAL = empty;
+  env.GIT_CONFIG_SYSTEM = empty;
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  return spawnSync("git", ["-c", "core.excludesFile=", ...args], { cwd: root, env });
+}
+
+/** What git itself says about `rel` in the test's own fixture repository. */
 function gitIgnores(root, rel) {
-  const r = spawnSync("git", ["check-ignore", "-q", "--no-index", rel], { cwd: root });
+  const r = fixtureGit(root, ["check-ignore", "-q", "--no-index", rel]);
   if (r.status !== 0 && r.status !== 1) throw new Error(`git check-ignore failed: ${r.stderr}`);
   return r.status === 0;
 }
 
 test(".gitignore: the top and nested files, `!`, folder patterns and a deeper file's precedence decide as git does", async () => {
   const root = plainFolder(0, "ignored-game");
-  write(root, ".gitignore", ["*.log", "!keep.log", "secrets/", "!secrets/ok.txt", "/top-only.txt", "saves/*", "!saves/default.json", "*.wav", ""].join("\n"));
-  write(root, "sub/.gitignore", ["!b.log", "local.txt", "!*.wav", ""].join("\n"));
+  write(root, ".gitignore", ["*.log", "!keep.log", "secrets/", "!secrets/ok.txt", "/top-only.txt", "saves/*", "!saves/default.json", "*.wav", "gen/", ""].join("\n"));
+  write(root, "sub/.gitignore", ["!b.log", "local.txt", "!*.wav", "!gen/", ""].join("\n"));
   const paths = [
     "index.html", "a.log", "keep.log", "secrets/x.txt", "secrets/ok.txt", "sub/secrets/y.txt", "top-only.txt", "sub/top-only.txt",
     "saves/slot1.json", "saves/default.json", "sub/b.log", "sub/c.log", "sub/local.txt", "local.txt", "music.wav", "sub/music.wav",
+    // A folder a deeper .gitignore re-includes: its files go up, as git commits them.
+    "gen/x.js", "sub/gen/a.js",
   ];
   for (const p of paths) write(root, p, `${p}\n`);
-  spawnSync("git", ["init", "-q"], { cwd: root });
+  assert.equal(fixtureGit(root, ["init", "-q"]).status, 0, "git init");
   await withBackend(async () => {
     const r = await run(root);
     assert.equal(r.ok, true, JSON.stringify(r));
@@ -1170,7 +1198,9 @@ test(".gitignore: the top and nested files, `!`, folder patterns and a deeper fi
     assert.ok(listed.has(".gitignore") && listed.has("sub/.gitignore"), "the .gitignore files themselves go up, as git commits them");
     assert.deepEqual(r.gitignore.read.sort(), [".gitignore", "sub/.gitignore"]);
     assert.equal(r.excluded.byReason.gitignore >= 5, true);
-    assert.equal((r.warnings ?? []).some((w) => /no \.gitignore/.test(w)), false);
+    assert.equal((r.warnings ?? []).some((w) => /no \.gitignore/i.test(w)), false);
+    assert.match(r.confirmation, /what the folder's \.gitignore files leave out, and files with known secret names/);
+    assert.ok(listed.has("sub/gen/a.js") && !listed.has("gen/x.js"));
   });
 });
 
@@ -1216,5 +1246,7 @@ test(".gitignore: one that is a link is not followed or applied, and the preview
     assert.deepEqual(r.gitignore.notRead, [{ path: ".gitignore", why: "it is a link, and links are not followed" }]);
     assert.ok(r.files.list.includes("notes.txt"), "the link's patterns are not applied");
     assert.match(r.warnings.join("\n"), /\.gitignore was not read \(it is a link/);
+    assert.doesNotMatch(r.warnings.join("\n"), /has no \.gitignore/, "there is one; it was not applied");
+    assert.match(r.warnings.join("\n"), /No \.gitignore of this folder was applied/);
   });
 });

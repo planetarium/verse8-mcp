@@ -188,7 +188,7 @@ const NEVER_SOURCE_DIRS = new Set(
 
 /**
  * The name rules below are the ones that are certain. Everything a project
- * keeps out of git is its .gitignore's to say (gitignoredBy), and these
+ * keeps out of git is its .gitignore's to say (gitignored), and these
  * rules apply on top of it — also to a file a .gitignore re-includes with
  * `!`, and in a folder without a .gitignore.
  */
@@ -207,6 +207,10 @@ const SECRET_FILE_NAMES = new Set([
 ]);
 /** Key, certificate-store and secret-variable files, by their last extension (after copy suffixes are dropped). */
 const SECRET_LAST_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "env", "tfvars", "tfstate"]);
+/** Deployment stages that follow `.env.` / `.key.` in env and key file names. */
+const STAGE_WORDS = new Set(["local", "dev", "development", "prod", "production", "staging", "stage", "test", "testing", "qa"]);
+/** Plain-text last extensions a key or env file is saved under. */
+const TEXT_LAST_EXTS = new Set(["txt", "text"]);
 /** `service-account.json`, `my-firebase-adminsdk-x.json`, `client_secret_123.json`. */
 const SECRET_NAME_RE = /(service[-_]?account|firebase-adminsdk|client_secret).*\.json$/;
 const SYSTEM_FILE_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
@@ -253,6 +257,15 @@ export function excludedFile(name: string): ExcludeReason | null {
   if (SECRET_FILE_NAMES.has(o) || SECRET_NAME_RE.test(o)) return "secret";
   const dot = o.lastIndexOf(".");
   if (dot > 0 && SECRET_LAST_EXTS.has(o.slice(dot + 1))) return "secret";
+  // A secret extension before the last one, in the shapes env and key files
+  // take: followed by a deployment stage (`prod.env.local`,
+  // `staging.env.production`, `api.env.dev`) or ending in a text extension
+  // (`server.key.txt`). A game's own `level.env.yaml`, `piano.key.mid` and
+  // `door.key.dds` are neither and go up.
+  const segs = o.split(".").slice(1);
+  for (let i = 0; i < segs.length - 1; i++) {
+    if (SECRET_LAST_EXTS.has(segs[i]) && (STAGE_WORDS.has(segs[i + 1]) || TEXT_LAST_EXTS.has(segs[segs.length - 1]))) return "secret";
+  }
   if (SYSTEM_FILE_NAMES.has(n)) return "system_file";
   if (n === ".eslintcache") return "cache";
   return null;
@@ -404,9 +417,9 @@ const MAX_GITIGNORE_BYTES = 1024 * 1024;
 function readGitignore(root: string, relDir: string, seen: GitignoreSeen): GitignoreLevel | null {
   const rel = relDir === "" ? ".gitignore" : `${posixRel(relDir)}/.gitignore`;
   const file = path.join(root, relDir, ".gitignore");
-  let st: fs.Stats;
+  let st: fs.BigIntStats;
   try {
-    st = fs.lstatSync(file);
+    st = fs.lstatSync(file, { bigint: true });
   } catch {
     return null;
   }
@@ -414,31 +427,50 @@ function readGitignore(root: string, relDir: string, seen: GitignoreSeen): Gitig
     seen.notRead.push({ path: rel, why: "it is a link, and links are not followed" });
     return null;
   }
-  if (!st.isFile() || st.size > MAX_GITIGNORE_BYTES) {
+  if (!st.isFile() || st.size > BigInt(MAX_GITIGNORE_BYTES)) {
     seen.notRead.push({ path: rel, why: st.isFile() ? "it is over 1 MB" : "it is not a regular file" });
     return null;
   }
-  let text: string;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch {
-    seen.notRead.push({ path: rel, why: "it could not be read" });
+  // Read like an uploaded file: only if the file opened is still the one
+  // examined, never through a link swapped in since.
+  const bytes = readExamined({ rel, abs: file, size: Number(st.size), dev: st.dev, ino: st.ino, installSettings: false });
+  if (bytes === null) {
+    seen.notRead.push({ path: rel, why: "it could not be read as the file that was examined" });
     return null;
   }
   seen.read.push(rel);
-  return { base: relDir === "" ? "" : posixRel(relDir), ig: ignore({ ignorecase: caseless }).add(text) };
+  return { base: relDir === "" ? "" : posixRel(relDir), ig: ignore({ ignorecase: caseless }).add(bytes.toString("utf8")) };
+}
+
+type RuleTest = (p: string, checkUnignored: boolean, mode: string) => { ignored: boolean; unignored: boolean };
+
+/**
+ * This file's own patterns against the path itself, as git matches them.
+ * `Ignore.test` also answers "ignored" when one of the file's patterns
+ * matches a parent folder, but git judges a path's parent folders only
+ * while walking — and the walk has already let this path's folders in
+ * (a deeper `.gitignore` may re-include one, as `!build/` under a
+ * top-level `build/`). So the rule list is asked for the path alone. It is
+ * an internal of the pinned `ignore` 7.0.5; were it ever missing, the public
+ * test is used, which can only leave out more.
+ */
+function ownVerdict(ig: Ignore, p: string): { ignored: boolean; unignored: boolean } {
+  const rules = (ig as unknown as { _rules?: { test?: RuleTest } })._rules;
+  return rules && typeof rules.test === "function" ? rules.test.call(rules, p, true, "regex") : ig.test(p);
 }
 
 /**
  * Whether git would leave `relPosix` out under these .gitignore files
  * (shallowest first): each file that has a matching pattern decides, and a
- * deeper one decides last. `isDir`: match folder-only patterns too.
+ * deeper one decides last. `isDir`: match folder-only patterns too. The
+ * path's folders are not judged here: the walk only gets here for a path
+ * whose folders were all let in.
  */
 export function gitignored(levels: Array<{ base: string; ig: Ignore }>, relPosix: string, isDir: boolean): boolean {
   let out = false;
   for (const l of levels) {
     const sub = l.base === "" ? relPosix : relPosix.slice(l.base.length + 1);
-    const t = l.ig.test(isDir ? `${sub}/` : sub);
+    const t = ownVerdict(l.ig, isDir ? `${sub}/` : sub);
     if (t.ignored) out = true;
     else if (t.unignored) out = false;
   }
@@ -1012,6 +1044,7 @@ function planOf(s: Scanned, title: string, projectRepo: string, account: string,
       fileCount: s.manifest.length,
       rawBytes: s.rawBytes,
       verse8Project,
+      gitignoreApplied: s.gitignore.read.length > 0,
       earlier,
     },
   };
@@ -1391,8 +1424,10 @@ export async function runUploadProject(input: UploadProjectInput, cwd: string = 
         : `This folder ${verse8Project}. Only if it is a clone of a Verse8 project does uploading make a separate copy of it; ask the user if unsure.`,
     );
   }
-  if (s.gitignore.read.length === 0) {
+  if (s.gitignore.read.length === 0 && s.gitignore.notRead.length === 0) {
     warnings.push("This folder has no .gitignore, so only the name rules were applied (dependencies, build output, history, caches and files with known secret names). Check the file list for anything else that should not go up.");
+  } else if (s.gitignore.read.length === 0) {
+    warnings.push("No .gitignore of this folder was applied (see the next warnings), so only the name rules were. Check the file list for anything else that should not go up.");
   }
   for (const g of s.gitignore.notRead) warnings.push(`${g.path} was not read (${g.why}), so its patterns were not applied.`);
   if (s.installSettingsLeftOut.length > 0) {
