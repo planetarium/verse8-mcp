@@ -232,6 +232,78 @@ export async function updateVerse(
 }
 
 /**
+ * How long one of the publish-dialog lists below may take. They decide only
+ * which values are offered and accepted; a list that does not come in time
+ * falls back to the built-in rules instead of holding the deploy back.
+ */
+export const PUBLISH_LIST_TIMEOUT_MS = 10_000;
+
+async function getPublicList<T>(pathname: string, query?: Record<string, string | number>): Promise<{ ok: true; data: T } | { ok: false; reason: string }> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), PUBLISH_LIST_TIMEOUT_MS);
+  try {
+    // No token: the web reads these lists signed out (`auth: false`).
+    const r = await v8Request<T>("GET", pathname, { query, signal: ac.signal });
+    if (r.ok && r.data !== null) return { ok: true, data: r.data };
+    // The limit can fire while the body is read: v8Request then answers
+    // not-ok with the status that arrived (200), which is a timeout too.
+    if (ac.signal.aborted) return { ok: false, reason: `GET ${pathname}: no answer within ${PUBLISH_LIST_TIMEOUT_MS / 1000} s` };
+    if (r.ok) return { ok: false, reason: `GET ${pathname}: ${r.notJson ? "the answer was not JSON" : "empty answer"} (HTTP ${r.status})` };
+    return { ok: false, reason: `GET ${pathname}: HTTP ${r.status}` };
+  } catch (e) {
+    return { ok: false, reason: ac.signal.aborted ? `GET ${pathname}: no answer within ${PUBLISH_LIST_TIMEOUT_MS / 1000} s` : safeHint(`GET ${pathname}: ${(e as Error).message}`) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** GET /v1/verse/releaseType — the release note types the web publish dialog offers. */
+export async function getReleaseTypes(): Promise<{ ok: true; types: string[] } | { ok: false; reason: string }> {
+  const r = await getPublicList<{ releaseType?: unknown }>("/v1/verse/releaseType");
+  if (!r.ok) return r;
+  const list = r.data.releaseType;
+  if (!Array.isArray(list) || list.length === 0 || !list.every((t) => typeof t === "string" && t.length > 0)) {
+    return { ok: false, reason: "GET /v1/verse/releaseType: unexpected answer" };
+  }
+  return { ok: true, types: list as string[] };
+}
+
+export interface VerseTagEntry {
+  name: string;
+  usageCount?: number;
+}
+
+function readTagList(r: { ok: true; data: { tags?: unknown } } | { ok: false; reason: string }, pathname: string): { ok: true; tags: VerseTagEntry[] } | { ok: false; reason: string } {
+  if (!r.ok) return r;
+  const list = r.data.tags;
+  if (!Array.isArray(list)) return { ok: false, reason: `GET ${pathname}: unexpected answer` };
+  // Names are NFC-normalized (so "가" typed as two jamo matches "가") and
+  // entries whose name is empty or only spaces are dropped.
+  const tags = list
+    .filter((t): t is { name: string; usageCount?: unknown } => !!t && typeof (t as { name?: unknown }).name === "string")
+    .map((t) => ({ name: t.name.normalize("NFC"), ...(typeof t.usageCount === "number" ? { usageCount: t.usageCount } : {}) }))
+    .filter((t) => t.name.trim().length > 0);
+  return { ok: true, tags };
+}
+
+/** The most results g2-sync's tag search returns (verseTag.service searchTags caps `limit` at 100). */
+export const TAG_SEARCH_LIMIT = 100;
+
+/** GET /v1/verse-tag/tags — the official tags the web tag picker lists (system tags left out by the server). */
+export async function getOfficialTags(): Promise<{ ok: true; tags: VerseTagEntry[] } | { ok: false; reason: string }> {
+  return readTagList(await getPublicList<{ tags?: unknown }>("/v1/verse-tag/tags"), "/v1/verse-tag/tags");
+}
+
+/**
+ * GET /v1/verse-tag/search?tag=&limit= — existing tags whose name contains
+ * `tag` (≥2 chars, `LIKE %tag%`), official ones first, then by usage; system
+ * tags left out (g2-sync develop 105302d verseTag.service searchTags).
+ */
+export async function searchTags(tag: string, limit = TAG_SEARCH_LIMIT): Promise<{ ok: true; tags: VerseTagEntry[] } | { ok: false; reason: string }> {
+  return readTagList(await getPublicList<{ tags?: unknown }>("/v1/verse-tag/search", { tag, limit }), "/v1/verse-tag/search");
+}
+
+/**
  * POST /v1/activity/upload-asset `{count}` — the upload activity record of
  * planetarium/agent8 apps/frontend/src/lib/api/verse8.ts
  * `sendActivityUploadAsset`. The web panel sends it once after a batch with
@@ -290,7 +362,7 @@ export async function v8Request<T>(
     /** Called with the status as soon as the response headers arrive, before the body is read. */
     onStatus?: (status: number) => void;
   } = {},
-): Promise<{ ok: true; status: number; data: T | null } | { ok: false; status: number; body: string }> {
+): Promise<{ ok: true; status: number; data: T | null; notJson?: true } | { ok: false; status: number; body: string }> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(opts.query ?? {})) {
     if (v !== undefined && v !== "") qs.set(k, String(v));
@@ -315,14 +387,18 @@ export async function v8Request<T>(
   }
   if (res.status >= 200 && res.status < 300) {
     let data: T | null = null;
+    let notJson = false;
     if (raw.length > 0) {
       try {
         data = JSON.parse(raw) as T;
       } catch {
         data = null;
+        notJson = true;
       }
     }
-    return { ok: true, status: res.status, data };
+    // `notJson`: a body came but was not JSON (an HTML proxy page, say) —
+    // told apart from an empty body for callers that report the cause.
+    return { ok: true, status: res.status, data, ...(notJson ? { notJson } : {}) };
   }
   // INV-13: redact the whole body here: callers cut it for a hint, and a JSON
   // shape cut before its closing quote no longer matches.

@@ -29,10 +29,11 @@ import {
 } from "./checkpoint.js";
 import {
   buildWebEditorLink,
+  getCreateBaseUrl,
   deriveProjectPathFromOrigin,
   detectGameserver,
 } from "./preview.js";
-import { confirmGate, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
+import { confirmGate, isCancelledNow, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
 import {
   DEPLOYED_FILE,
@@ -46,6 +47,28 @@ import {
   type CheckedFolder,
   type CommittedFile,
 } from "./deployGuard.js";
+import type { ThemeColors } from "../api/verse8Web.js";
+import {
+  readOfficialTags,
+  readReleaseTypeOptions,
+  readThemeColors,
+  rejectedTagsHint,
+  officialTagsNotice,
+  lookUpTags,
+  matchTags,
+  type OfficialTags,
+  type ReleaseTypeOptions,
+  type TagLookup,
+  releaseTypeFallbackNotice,
+  reservedTags,
+  themeColorStandInWarning,
+  RELEASE_NOTE_TYPES,
+  tagOptionsOf,
+  themeColorFailedWarning,
+  themeColorPlaceholder,
+  themeColorSource,
+  unknownReleaseTypes,
+} from "./publishInfo.js";
 
 /**
  * verse8_deploy — publish the project to Verse8 (first deploy or update),
@@ -60,7 +83,11 @@ import {
  *                     in a temporary clean checkout of the checkpoint's
  *                     HEAD (the sha playUrl records, read once)
  *   5. upload         `@agent8/deploy --prod --verse <id> --account <acct>`
- *   6. publish        POST /v1/verse/create | /v1/verse/update/:verseId
+ *   6. publish        theme colors (POST /api/analyze-image) when the cover
+ *                     changes with no video or a video is added — from the
+ *                     new cover, else the current one (publishInfo) — then,
+ *                     after an update re-reads the game,
+ *                     POST /v1/verse/create | /v1/verse/update/:verseId
  *
  * Before step 2 the run condition is checked (creatorOps RUN_RULES): a deploy
  * that widens who can see the game asks the user in the host's own prompt.
@@ -106,14 +133,7 @@ const JAM_SYSTEM_TAGS: Record<NonNullable<JamProject>, string[]> = {
 const CHECKPOINT_PATHS_SHOWN = 10;
 const NINE_CHRONICLES_REVIEW_WARNING =
   "This update adds `__review_required`, which sends the game to review and may hide it until it is approved. Confirm with the user before deploying.";
-export const RELEASE_NOTE_TYPES = [
-  "New",
-  "Improvements",
-  "Balance",
-  "Events",
-  "Compatibility",
-  "BugFixes",
-] as const;
+export { RELEASE_NOTE_TYPES };
 export type ReleaseNoteType = (typeof RELEASE_NOTE_TYPES)[number];
 /**
  * Field limits of the web publish dialog (verse8-vibe
@@ -188,10 +208,12 @@ export const deployInputSchema = checkpointInputSchema
       .optional()
       .describe("Public (listed), Unlisted (link only), Private (owner only). First deploy default Public; update keeps the current value."),
     tags: z
-      .array(z.string().min(1))
+      .array(z.string().min(1).max(50))
       .max(WEB_PUBLISH_FORM.TAGS_MAX)
       .optional()
-      .describe("User tags (1–5, no `__` prefix). First deploy needs at least one; update keeps the current user tags when omitted."),
+      .describe(
+        "User tags (1–5, each ≤50 characters with no comma, no `__` prefix). First deploy needs at least one; update keeps the current user tags when omitted. Prefer existing tags (dryRun lists them as tagOptions); one that matches an existing tag in another letter case is sent with the existing spelling. A new tag the web could not type (over 15 characters, characters other than letters, digits and spaces) is still sent, with a notice.",
+      ),
     allowRemix: z.boolean().optional(),
     isMobileSupported: z.boolean().optional(),
     releaseNoteTitle: z
@@ -205,7 +227,7 @@ export const deployInputSchema = checkpointInputSchema
       .min(1)
       .max(WEB_PUBLISH_FORM.RELEASE_NOTE_TYPES_MAX)
       .optional()
-      .describe("1–3 of New / Improvements / Balance / Events / Compatibility / BugFixes. Required on every deploy."),
+      .describe("1–3 release note types the server offers (dryRun returns them as releaseNoteTypeOptions). Required on every deploy."),
     releaseNoteDescription: z
       .string()
       .min(1)
@@ -238,7 +260,7 @@ export const deployInputSchema = checkpointInputSchema
       .boolean()
       .default(false)
       .describe(
-        "When true, only resolve first-vs-update, validate metadata and return the planned steps + publish body. No commit, upload, build or publish.",
+        "When true, only resolve first-vs-update, validate metadata and return the planned steps + publish body, plus the server's releaseNoteTypeOptions and tagOptions (existing tags) to pick from. No commit, upload, build, publish or theme color read.",
       ),
   })
   .strict();
@@ -268,12 +290,24 @@ export type DeployResult =
       runCondition?: "preview" | "user_confirm";
       /** dryRun: the one-line prompt the user is asked before a user_confirm run. */
       confirmation?: string;
+      /** dryRun: the release note types the server offers (the web dialog's list). */
+      releaseNoteTypeOptions?: string[];
+      /** dryRun: the most used existing tags (the web tag picker's list); null when it could not be read. */
+      tagOptions?: string[] | null;
+      /** Given tags sent with the spelling of an existing tag. */
+      tagsMatched?: Array<{ from: string; to: string }>;
       commit?: CheckpointResult;
       steps?: DeployStepResult[];
       verse?: VerseInfo;
       msu: boolean;
       nineChronicles: boolean;
       warnings: string[];
+      /**
+       * What the server's lists could not tell (a list that could not be
+       * read, a search that may have missed a tag). Unlike `warnings`, these
+       * say nothing about the listing and need no confirmation.
+       */
+      notices?: string[];
     }
   | {
       ok: false;
@@ -366,6 +400,21 @@ export interface PublishFields {
   releaseNoteTypes?: string[];
   releaseNoteDescription?: string;
   sendNotificationToFollowers: boolean;
+  /**
+   * Theme colors (publishInfo themeColorSource): read when the cover changes
+   * with no video, or a video is added, from the new cover or else the
+   * current one. Left out otherwise (a new cover while a video stays, nothing
+   * shown changed, the cover or video changed on the web during the build)
+   * and when the read fails. On an update the server then keeps the stored
+   * colors (g2-sync saves the update DTO spread over the current row). The
+   * web's update paths leave `colors` out the same way when they have none:
+   * the editor's publish dialog goes through updateGame, which sends
+   * `colors` only when set (verse8-vibe services/api.ts), and the General tab
+   * likewise. Only the web's first publish (publishGame) sends `colors: null`;
+   * a first deploy here is created without them. A string is a dryRun
+   * placeholder.
+   */
+  colors?: ThemeColors | string;
 }
 
 /** Request body for /v1/verse/create (first) or /v1/verse/update/:id. */
@@ -387,6 +436,7 @@ export function buildPublishBody(args: {
     releaseNoteTypes: fields.releaseNoteTypes,
     releaseNoteDescription: fields.releaseNoteDescription,
     sendNotificationToFollowers: fields.sendNotificationToFollowers,
+    colors: fields.colors,
   };
   if (mode === "first") {
     return dropUndefined({
@@ -635,13 +685,13 @@ function gitOut(cwd: string, args: string[]): string {
 
 /**
  * Mode and object id by path, from `git ls-files -s -z` (`index`: records are
- * `<mode> <sha> <stage>	<path>`, unmerged entries left out) or
- * `git ls-tree -z` (`tree`: `<mode> <type> <sha>	<path>`).
+ * `<mode> <sha> <stage>\t<path>`, unmerged entries left out) or
+ * `git ls-tree -z` (`tree`: `<mode> <type> <sha>\t<path>`).
  */
 function gitEntries(out: string, from: "index" | "tree"): Map<string, { mode: string; sha: string }> {
   const entries = new Map<string, { mode: string; sha: string }>();
-  for (const record of out.split(" ")) {
-    const tab = record.indexOf("	");
+  for (const record of out.split("\0")) {
+    const tab = record.indexOf("\t");
     if (tab < 0) continue;
     const [mode, second, third] = record.slice(0, tab).split(" ");
     if (from === "index" && third !== "0") continue;
@@ -677,7 +727,7 @@ export function filesAsCommitted(cwd: string, files?: string[]): Record<string, 
     const index = gitEntries(gitOut(cwd, ["ls-files", "-s", "-z", "--", ...names]), "index");
     if (index.size === 0) return committed;
     const pathspec = files && files.length > 0 ? files : ["."];
-    const restaged = new Set(gitOut(cwd, ["diff-files", "--name-only", "--relative", "-z", "--", ...pathspec]).split(" "));
+    const restaged = new Set(gitOut(cwd, ["diff-files", "--name-only", "--relative", "-z", "--", ...pathspec]).split("\0"));
     for (const name of names) {
       let entry = index.get(name);
       if (!entry) continue;
@@ -1155,6 +1205,8 @@ export async function runDeploy(
   serverCwd: string = process.cwd(),
   host?: ConfirmHost,
   probe?: PlanProbe,
+  /** What the first pass of this call already read; the re-read after the user's Run reuses it. */
+  known?: { releaseTypeOptions: ReleaseTypeOptions; officialTags: OfficialTags | null; tagLookup: TagLookup | null },
 ): Promise<DeployResult> {
   const cwd = path.resolve(input.projectDir ?? serverCwd);
   const warnings: string[] = [];
@@ -1231,9 +1283,10 @@ export async function runDeploy(
   if (input.videoPath && input.videoUrl) {
     return fail("validate", "invalid_input", "Pass either videoPath or videoUrl, not both.");
   }
-  const reservedTags = (input.tags ?? []).filter((t) => t.startsWith("__"));
-  if (reservedTags.length > 0) {
-    return fail("validate", "invalid_input", `Tags starting with '__' are reserved: ${reservedTags.join(", ")}`);
+  // Judged after trimming: matching ignores surrounding spaces, so " __MSU" is a system tag too.
+  const reserved = reservedTags(input.tags);
+  if (reserved.length > 0) {
+    return fail("validate", "invalid_input", `Tags starting with '__' are reserved: ${reserved.join(", ")}`);
   }
   for (const [field, kind] of [["thumbnailPath", "image"], ["videoPath", "video"]] as const) {
     const given = input[field];
@@ -1289,20 +1342,73 @@ export async function runDeploy(
   }
 
   // ── 4. Metadata (web publish dialog rules) ────────────────────────────
+  // The lists the web dialog reads from the server: release note types and
+  // existing tags (publishInfo). Either falls back to the built-in rules.
   const missing = missingPublishFields(mode, input, existing);
+  // The tag list is read only where it is used: shown (dryRun, the missing
+  // answer) or matched against (given tags).
+  const wantTagList = input.dryRun || missing.length > 0 || input.tags !== undefined;
+  // Read once per call: the re-read after the user's Run (confirmGate) is
+  // handed these answers (`known`) instead of asking the lists again, so a
+  // list that fails for a moment cannot change what the user confirmed.
+  const [releaseTypeOptions, officialTags] = known
+    ? [known.releaseTypeOptions, known.officialTags]
+    : await Promise.all([readReleaseTypeOptions(), wantTagList ? readOfficialTags() : Promise.resolve(null)]);
+  const tagOptions = officialTags ? tagOptionsOf(officialTags) : null;
+  // List fallbacks are notices, not warnings: they say nothing about the
+  // listing, so they must not make the agent stop to confirm an update.
+  const notices: string[] = [];
+  const typeFallback = releaseTypeFallbackNotice(releaseTypeOptions);
+  if (typeFallback) notices.push(typeFallback);
+  const tagListDown = officialTags && !input.tags ? officialTagsNotice(officialTags) : null;
+  if (tagListDown) notices.push(tagListDown);
   if (missing.length > 0) {
     const suggestedReleaseNote = suggestReleaseNote(cwd, mode, readDeployedSha(existing));
+    const offered = suggestedReleaseNote.types.filter((t) => releaseTypeOptions.types.includes(t));
+    suggestedReleaseNote.types = offered.length > 0 ? offered : releaseTypeOptions.types.slice(0, 1);
     return fail(
       "validate",
       "invalid_input",
-      `${mode === "first" ? "First deploy" : "Update"} of ${verseId} requires: ${missing.join(", ")} (same fields as the web publish dialog). Do not ask the user for them — draft every missing value from the project: title/tags/description from the game itself, release note from suggestedReleaseNote, cover via image_asset_generate from the game's theme (pass the result as imageUrl, or download it and pass thumbnailPath). Values the user already gave are used as-is. Then re-run dryRun. ${mode === "first" ? "First deploy: show the user that one dryRun result and deploy after they approve (they may swap the cover or title there); skip the confirmation only if they said to deploy without asking." : "Update: deploy right away without a confirmation step and report playUrl + the release note; confirm first only if the user asked to see it before publishing or the dryRun returns warnings."}`,
-      { mode, missing, suggestedReleaseNote },
+      `${mode === "first" ? "First deploy" : "Update"} of ${verseId} requires: ${missing.join(", ")} (same fields as the web publish dialog). Do not ask the user for them — draft every missing value from the project: title/description from the game itself, tags from tagOptions where one fits (a new tag ideally ≤15 letters, digits or spaces, as the web can type), release note from suggestedReleaseNote (types from releaseNoteTypeOptions), cover via image_asset_generate from the game's theme (pass the result as imageUrl, or download it and pass thumbnailPath). Values the user already gave are used as-is. Then re-run dryRun. ${mode === "first" ? "First deploy: show the user that one dryRun result and deploy after they approve (they may swap the cover or title there); skip the confirmation only if they said to deploy without asking." : "Update: deploy right away without a confirmation step and report playUrl + the release note; confirm first only if the user asked to see it before publishing or the dryRun returns warnings (notices need no confirmation)."}`,
+      { mode, missing, suggestedReleaseNote, releaseNoteTypeOptions: releaseTypeOptions.types, tagOptions, notices },
     );
+  }
+  const unknownTypes = unknownReleaseTypes(input.releaseNoteTypes, releaseTypeOptions.types);
+  if (unknownTypes.length > 0) {
+    return fail(
+      "validate",
+      "invalid_input",
+      `releaseNoteTypes has types the server does not offer: ${unknownTypes.join(", ")}. Pick 1–${WEB_PUBLISH_FORM.RELEASE_NOTE_TYPES_MAX} of: ${releaseTypeOptions.types.join(", ")}.`,
+      { releaseNoteTypeOptions: releaseTypeOptions.types, notices },
+    );
+  }
+  // The user tags as the web would send them: existing spellings, and only
+  // new tags the web lets a creator type. Omitted on an update = keep the
+  // current ones untouched (buildPublishTags).
+  // The same two steps as verse8_verse update (publishInfo lookUpTags, then
+  // matchTags in memory); the lookup is the part a re-read reuses.
+  let userTags: string[] | undefined;
+  let tagsMatched: Array<{ from: string; to: string }> = [];
+  const tagLookup = input.tags
+    ? known?.tagLookup ?? (await lookUpTags(input.tags, officialTags ?? { names: null, reason: "not read" }, existing?.tag ?? []))
+    : null;
+  if (input.tags && tagLookup) {
+    const resolved = matchTags(input.tags, existing?.tag ?? [], tagLookup);
+    notices.push(...resolved.notices);
+    if (!resolved.ok) {
+      return fail("validate", "invalid_input", rejectedTagsHint(resolved.rejected, tagOptions), {
+        rejectedTags: resolved.rejected,
+        tagOptions,
+        notices,
+      });
+    }
+    userTags = resolved.tags;
+    tagsMatched = resolved.matched;
   }
   const jam = resolveJamProject(cwd);
   const msu = jam === "MSU";
   const nineChronicles = jam === "9C";
-  const tags = buildPublishTags(input.tags, existing?.tag, jam);
+  const tags = buildPublishTags(userTags, existing?.tag, jam);
   if (mode === "update" && nineChronicles && !existing?.tag?.includes("__review_required")) {
     warnings.push(NINE_CHRONICLES_REVIEW_WARNING);
   }
@@ -1323,6 +1429,27 @@ export async function runDeploy(
     releaseNoteDescription: input.releaseNoteDescription,
     sendNotificationToFollowers: input.sendNotificationToFollowers,
   };
+  const thumbnailAbs = input.thumbnailPath
+    ? path.isAbsolute(input.thumbnailPath)
+      ? input.thumbnailPath
+      : path.resolve(cwd, input.thumbnailPath)
+    : undefined;
+  // The theme colors are read again when the image the listing shows
+  // changes, as the web dialog does (publishInfo themeColorSource). Only a
+  // value that differs from the live one counts, as in verse8_verse update:
+  // re-sending the current cover or video changes nothing on the listing.
+  // Judged against a reading of the game: the start one for the dryRun, the
+  // one taken right before the publish (step 8) for the real run, so a cover
+  // or video changed on the web during the build is what the rule sees.
+  const colorPlanFor = (seen: VerseInfo | null) =>
+    themeColorSource({
+      newImagePath: thumbnailAbs,
+      newImageUrl: input.imageUrl !== undefined && input.imageUrl !== seen?.imageUrl ? input.imageUrl : undefined,
+      newVideo: !!input.videoPath || (input.videoUrl !== undefined && input.videoUrl !== seen?.videoUrl),
+      currentImageUrl: seen?.imageUrl,
+      currentVideoUrl: seen?.videoUrl,
+    });
+  const colorPlan = colorPlanFor(existing);
   const baseEnv: NodeJS.ProcessEnv = {
     ...sanitizeChildEnv(),
     // Vite bakes VITE_* into the bundle; @verse8/platform (VX Shop
@@ -1363,7 +1490,7 @@ export async function runDeploy(
   // changed on the web while the prompt was open ends the deploy here.
   const confirmed = await confirmGate(visibilityPlan, host, {
     ask: !input.dryRun,
-    reread: rereadWith((pr) => runDeploy(input, serverCwd, undefined, pr)),
+    reread: rereadWith((pr) => runDeploy(input, serverCwd, undefined, pr, { releaseTypeOptions, officialTags, tagLookup })),
   });
   if (!isConfirmed(confirmed)) {
     // The refusal happened at the confirmation, whatever step of the second
@@ -1381,6 +1508,7 @@ export async function runDeploy(
       ...fields,
       imageUrl: input.thumbnailPath ? `<upload:${input.thumbnailPath}>` : fields.imageUrl,
       videoUrl: input.videoPath ? `<upload:${input.videoPath}>` : fields.videoUrl,
+      ...(colorPlan ? { colors: themeColorPlaceholder(colorPlan) } : {}),
     };
     const playUrl = buildPlayUrl(verseId, "<checkpoint commit>", projectPath, Date.now());
     return {
@@ -1398,14 +1526,20 @@ export async function runDeploy(
           ? "git worktree add --detach <tmp> <checkpoint commit> (clean checkout; the steps below run there; the commit is HEAD when there is nothing to commit)"
           : "rm -rf dist",
         ...steps.map((s) => s.command),
+        // After the build and upload, before the game is read again for the publish.
+        ...(colorPlan ? ["read theme colors (POST /api/analyze-image)"] : []),
         mode === "first" ? "POST /v1/verse/create" : `POST /v1/verse/update/${verseId}`,
       ],
       // user_confirm: the real run asks the user in the host's own prompt
       // (the `confirmation` text) before anything is committed or built.
       ...runCondition,
+      releaseNoteTypeOptions: releaseTypeOptions.types,
+      tagOptions,
+      ...(tagsMatched.length > 0 ? { tagsMatched } : {}),
       msu,
       nineChronicles,
       warnings,
+      notices,
     };
   }
 
@@ -1443,9 +1577,16 @@ export async function runDeploy(
   }
 
   // ── 6. Media uploads ──────────────────────────────────────────────────
-  if (input.thumbnailPath) {
-    const abs = path.isAbsolute(input.thumbnailPath) ? input.thumbnailPath : path.resolve(cwd, input.thumbnailPath);
-    const up = await uploadLocalMedia(abs, token, "image");
+  // The cover's bytes, read once: the upload and the theme color read get
+  // the same image.
+  let thumbnailBytes: Buffer<ArrayBuffer> | undefined;
+  if (thumbnailAbs) {
+    try {
+      thumbnailBytes = fs.readFileSync(thumbnailAbs);
+    } catch {
+      // uploadLocalMedia reads it itself and reports why it cannot.
+    }
+    const up = await uploadLocalMedia(thumbnailAbs, token, "image", undefined, thumbnailBytes);
     if (!up.ok) return { ...up, ok: false, stage: "media", error: up.error, hint: up.hint };
     fields.imageUrl = up.url;
   }
@@ -1515,6 +1656,11 @@ export async function runDeploy(
   // visibility changed on the web meanwhile is kept, not put back. (The
   // update API has no "leave the visibility alone": a body without it
   // makes the game Public, so the current value is always sent.)
+  // The colors the start reading asks for, read now, before the game is read
+  // again (see the color step right before the publish).
+  const earlyColors = colorPlan
+    ? { plan: colorPlan, read: await readThemeColors(colorPlan.source, colorPlan.source.kind === "file" ? thumbnailBytes : undefined) }
+    : null;
   let current = existing;
   let publishTags = tags;
   if (mode === "update") {
@@ -1561,7 +1707,7 @@ export async function runDeploy(
       );
     }
     current = again.data;
-    publishTags = buildPublishTags(input.tags, current.tag, jam);
+    publishTags = buildPublishTags(userTags, current.tag, jam);
     // INV-17: the same rule as at the start (creatorOps RUN_RULES), against
     // the game as it is now. If publishing would widen who can see it and
     // that is not exactly the change the user confirmed — it was never
@@ -1581,7 +1727,38 @@ export async function runDeploy(
       );
     }
   }
+  // Theme colors, by the rule judged against the game as it is now (the
+  // reading just taken): a cover or video changed on the web during the
+  // build decides. No request is made here — the game read must stay the
+  // last request before the publish, since the body re-sends the visibility
+  // it saw. The colors read before it (`earlyColors`) are used only when the
+  // rule still points at the same image; when it now points at another one,
+  // the colors are left out with a warning instead of being read now. A
+  // failure does not stop the deploy (the server does not need colors).
+  const nowColorPlan = colorPlanFor(current);
+  if (nowColorPlan) {
+    const same = earlyColors !== null && JSON.stringify(earlyColors.plan) === JSON.stringify(nowColorPlan);
+    const read = same
+      ? earlyColors.read
+      : { ok: false as const, reason: "the cover or video changed on the web during the build, so they were not recomputed" };
+    if (read.ok) {
+      fields.colors = read.colors;
+      if (nowColorPlan.standsInForVideo) warnings.push(themeColorStandInWarning(`${getCreateBaseUrl()}/creations/${encodeURIComponent(verseId)}`));
+    } else warnings.push(themeColorFailedWarning(read.reason));
+  }
   const publishBody = buildPublishBody({ mode, verseId, playUrl, fields, tags: publishTags, existing: current, parentVerseId });
+  // A call the host has already given up on (its tool timeout passed during
+  // the build) must not write the verse record behind the agent's back: the
+  // agent has reported a failure and may run the deploy again. The files are
+  // uploaded by now, so the result says so (filesLive).
+  if (isCancelledNow(host)) {
+    return fail(
+      "publish",
+      "confirm_unavailable",
+      `The host cancelled this tool call while the deploy was still running (its tool timeout is shorter than the build), so the verse record was not written. The game files are already uploaded at ${playUrl}; only the verse record was not updated. Raise the host's tool timeout for this server (Claude Code: MCP_TIMEOUT; Codex: tool_timeout_sec) and run verse8_deploy again.`,
+      { steps: completed, playUrl, filesLive: true },
+    );
+  }
   let published;
   try {
     published = mode === "first" ? await createVerse(publishBody, token) : await updateVerse(verseId, publishBody, token);
@@ -1619,8 +1796,10 @@ export async function runDeploy(
     commit,
     steps: completed,
     verse: published.data,
+    ...(tagsMatched.length > 0 ? { tagsMatched } : {}),
     msu,
     nineChronicles,
     warnings,
+    notices,
   };
 }
