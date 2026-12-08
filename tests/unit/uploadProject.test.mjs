@@ -1426,7 +1426,7 @@ test("files a checkpoint never commits (.secret, .deployed) stay out, by the che
   await withBackend(async () => {
     const r = await run(root);
     const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
-    assert.equal(ex[".secret"], "never_commit");
+    assert.equal(ex[".secret"], "secret", ".secret is a secret name too");
     assert.equal(ex[".deployed"], "never_commit");
     assert.ok(!JSON.stringify(r).includes(SECRET));
   });
@@ -1508,5 +1508,120 @@ test(".gitignore matcher: a run of three or more stars is one `**`, as in git", 
     const r = await run(root);
     const listed = new Set(r.files.list);
     for (const p of paths) assert.equal(!listed.has(p), gitIgnores(root, p), `${p}: upload ${listed.has(p)}, git ignores ${gitIgnores(root, p)}`);
+  });
+});
+
+// ── second review on PR #96 (kimwz): rules that looked at the top only ──
+
+test(".secret is a secret name and .deployed a never-commit name at any depth, in any letter case and behind a copy suffix, as the agent8 snapshot leaves them out", async () => {
+  const root = plainFolder(1, "secret-depth-game");
+  write(root, "server/.secret", SECRET);
+  write(root, ".secret.bak", SECRET);
+  write(root, ".secret copy", SECRET);
+  write(root, "a/.SECRET", SECRET);
+  write(root, "Build/.secret", SECRET);
+  write(root, "sub/.deployed", "{}");
+  write(root, ".deployed.bak", "{}");
+  write(root, "b/.DEPLOYED", "{}");
+  await withBackend(async () => {
+    const r = await run(root);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    for (const p of ["server/.secret", ".secret.bak", ".secret copy", "a/.SECRET", "Build/.secret"]) assert.equal(ex[p], "secret", p);
+    for (const p of ["sub/.deployed", ".deployed.bak", "b/.DEPLOYED"]) assert.equal(ex[p], "never_commit", p);
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+});
+
+test("a copy of a root identity file is left out like the file (.agent8.lock.bak)", async () => {
+  const root = plainFolder(1, "identity-copy-game");
+  write(root, ".agent8.lock.bak", "VITE_AGENT8_VERSE=original\n");
+  write(root, ".Agent8.lock (2)", "VITE_AGENT8_VERSE=original\n");
+  await withBackend(async () => {
+    const r = await run(root);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    assert.equal(ex[".agent8.lock.bak"], "verse_identity");
+    assert.equal(ex[".Agent8.lock (2)"], "verse_identity");
+  });
+});
+
+test("without a package.json only a top-level build/ goes up; dist/, .next/, .vercel/, .netlify/ and coverage/ stay out", async () => {
+  const root = plainFolder(0, "no-package-game");
+  write(root, "index.html", "<html></html>");
+  for (const d of ["Build", "dist", ".next", ".vercel", ".netlify", "coverage"]) write(root, `${d}/x.js`, "x");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.ok(r.files.list.includes("Build/x.js"));
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    for (const d of ["dist/", ".next/", ".vercel/", ".netlify/", "coverage/"]) assert.equal(ex[d], "build_output", d);
+  });
+});
+
+test("bare repositories are told by their HEAD: a worktree inside one is a checkout; a folder that only has HEAD, objects/ and refs/ is not one; one without refs/ is", async () => {
+  const base = tmp("verse8-upload-bare2-");
+  const home = path.join(base, "not-home");
+  const bare = path.join(base, "game.git");
+  write(bare, "HEAD", "ref: refs/heads/main\n");
+  fs.mkdirSync(path.join(bare, "objects"), { recursive: true });
+  // No refs/ (packed refs): still a bare repository.
+  write(bare, "packed-refs", "# pack-refs\n");
+  assert.match(refusedSource(bare, home) ?? "", /bare git repository/);
+  // A `git worktree add` folder inside it is a checkout (it has a .git entry).
+  const wt = path.join(bare, "work");
+  write(wt, ".git", "gitdir: ../worktrees/work\n");
+  write(wt, "index.html", "<html></html>");
+  assert.equal(refusedSource(wt, home), null);
+  // A plain folder with a file named HEAD and folders named objects/ and refs/ is not a repository.
+  const plain = plainFolder(1, "plain-head-game");
+  write(plain, "data/HEAD", "the head of the snake\n");
+  fs.mkdirSync(path.join(plain, "data/objects"), { recursive: true });
+  fs.mkdirSync(path.join(plain, "data/refs"), { recursive: true });
+  write(plain, "data/objects/obj.json", "{}");
+  await withBackend(async () => {
+    const r = await run(plain);
+    assert.ok(r.files.list.includes("data/HEAD") && r.files.list.includes("data/objects/obj.json"), JSON.stringify(r.excluded));
+  });
+});
+
+test("a tool login under a copy of .config, and the GitHub CLI's Windows folder, stay out; a node_modules folder is refused as the source", async () => {
+  const root = plainFolder(1, "config-copy-game");
+  write(root, ".config.bak/gh/hosts.yml", `oauth_token: ${SECRET}\n`);
+  write(root, "AppData/Roaming/GitHub CLI/hosts.yml", `oauth_token: ${SECRET}\n`);
+  await withBackend(async () => {
+    const r = await run(root);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    assert.equal(ex[".config.bak/gh/"], "secret");
+    assert.equal(ex["AppData/Roaming/GitHub CLI/"], "secret");
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+  const base = tmp("verse8-upload-nm-");
+  const home = path.join(base, "not-home");
+  assert.match(refusedSource(path.join(base, "AppData/Roaming/GitHub CLI"), home) ?? "", /tool's login/);
+  assert.match(refusedSource(path.join(base, ".config.bak/gh"), home) ?? "", /tool's login/);
+  assert.match(refusedSource(path.join(base, "game/node_modules/some-lib"), home) ?? "", /installed dependencies/);
+});
+
+test("the Verse8 config folder is left out by device and inode when the walk passes it under another name", async () => {
+  const root = plainFolder(1, "holds-config-game");
+  await withBackend(async () => {
+    // XDG_CONFIG_HOME is a folder inside the source, not named .config.
+    process.env.XDG_CONFIG_HOME = path.join(root, "cfg");
+    write(root, "cfg/verse8/token", SECRET);
+    const r = await run(root);
+    assert.equal(r.excluded.list.find((e) => e.path === "cfg/verse8/")?.reason, "secret", JSON.stringify(r.excluded));
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+});
+
+test(".gitignore: a `!` pattern written decomposed (NFD) does not re-include a composed (NFC) name, as git", async () => {
+  const root = plainFolder(0, "nfd-pattern-game");
+  const nfc = "게임.txt";
+  write(root, ".gitignore", `*.txt\n!${nfc.normalize("NFD")}\n`);
+  write(root, nfc, "x");
+  write(root, "keep.md", "x");
+  assert.equal(fixtureGit(root, ["init", "-q"]).status, 0, "git init");
+  await withBackend(async () => {
+    const r = await run(root);
+    const listed = new Set(r.files.list.map((p) => p.normalize("NFC")));
+    assert.equal(!listed.has(nfc), gitIgnores(root, nfc), `${nfc}: upload ${listed.has(nfc)}, git ignores ${gitIgnores(root, nfc)}`);
   });
 });

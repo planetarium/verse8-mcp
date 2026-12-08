@@ -2,7 +2,8 @@
  * The patterns of one .gitignore file, matched the way git matches them
  * (gitignore(5), git's wildmatch), against one path at a time:
  *
- *  - a UTF-8 byte-order mark at the start of the file is skipped;
+ *  - a UTF-8 byte-order mark at the start of the file is skipped; file
+ *    names are compared composed (NFC), patterns as written;
  *  - a blank line or a line starting with `#` is skipped (`\#` is a `#`);
  *    trailing spaces are dropped unless escaped with `\`;
  *  - a leading `!` re-includes (`\!` is a `!`);
@@ -234,9 +235,10 @@ function trimTrailingSpaces(line: string): string {
 export function parseGitignore(text: string, ignorecase: boolean): GitignoreRule[] & { skipped: number } {
   const rules = [] as unknown as GitignoreRule[] & { skipped: number };
   rules.skipped = 0;
-  // Unicode names compare in one form (NFC): macOS hands out decomposed
-  // (NFD) names, and a pattern typed elsewhere is usually composed.
-  const body = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).normalize("NFC");
+  // Patterns are taken as written; only file names are made composed (NFC),
+  // as git on macOS does (core.precomposeunicode): macOS hands out
+  // decomposed (NFD) names.
+  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   for (const raw of body.split("\n")) {
     if (rules.length >= MAX_GITIGNORE_RULES) {
       rules.skipped++;

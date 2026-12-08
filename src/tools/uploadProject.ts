@@ -22,7 +22,7 @@ import {
   type Plan,
 } from "./creatorOps.js";
 import { buildWebEditorLink } from "./preview.js";
-import { isNeverCommitFile } from "./checkpoint.js";
+import { NEVER_COMMIT_FILES } from "./checkpoint.js";
 
 /**
  * `verse8_upload_project` — upload a local game folder as a NEW Verse8
@@ -123,7 +123,7 @@ const REASON_TEXT: Record<ExcludeReason, string> = {
   gitignore: "matched by a .gitignore inside the folder, read with git's pattern rules (also when git already tracks the file; .gitignore files above the folder are not read)",
   secret: "a file or folder with a known secret name, or install settings holding a login, client key or client certificate line (keys, tokens, passwords)",
   dependencies: "installed dependencies (reinstalled from the package files)",
-  build_output: "build output next to a package.json or at the top (made again by the build)",
+  build_output: "build output (made again by the build): next to a package.json, or at the top of the folder (a top-level build/ only with a package.json there)",
   repository_history: "version-control history (the new project starts its own)",
   cache: "tool cache",
   system_file: "operating-system file",
@@ -187,14 +187,22 @@ export const UPLOAD_EXCLUDED_DIRS: Readonly<Record<string, ExcludeReason>> = {
  */
 const ROOT_VERSE_IDENTITY_FILES = new Set([".agent8.lock", ".crossramp", ".verse8"]);
 
-/** A bare git repository (`game.git`): HEAD, objects/ and refs/ at its top. History, whatever its name. */
+/**
+ * A bare git repository (`game.git`), whatever its name: an `objects/`
+ * folder and a `HEAD` that git would read — a file holding `ref: refs/…`
+ * or a commit id, or a link (old git's symbolic HEAD; it is not followed).
+ * `refs/` may be missing (git keeps refs packed too). A folder that only
+ * happens to hold a file named HEAD and folders named objects/ and refs/
+ * is not one.
+ */
 export function isBareRepository(dir: string): boolean {
   try {
-    return (
-      fs.lstatSync(path.join(dir, "HEAD")).isFile() &&
-      fs.lstatSync(path.join(dir, "objects")).isDirectory() &&
-      fs.lstatSync(path.join(dir, "refs")).isDirectory()
-    );
+    if (!fs.lstatSync(path.join(dir, "objects")).isDirectory()) return false;
+    const head = fs.lstatSync(path.join(dir, "HEAD"));
+    if (head.isSymbolicLink()) return true;
+    if (!head.isFile() || head.size > 4096) return false;
+    const text = fs.readFileSync(path.join(dir, "HEAD"), "utf8").trim();
+    return /^ref: refs\/\S+$/.test(text) || /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(text);
   } catch {
     return false;
   }
@@ -204,7 +212,18 @@ export function isBareRepository(dir: string): boolean {
 const YARN_GENERATED_DIRS = new Set(["cache", "unplugged"]);
 const YARN_GENERATED_FILES = new Set(["install-state.gz", "build-state.yml"]);
 /** Folders under a `.config` folder that hold credentials. */
-const CONFIG_SECRET_DIRS = new Set(["gcloud", "gh", "verse8"]);
+/** Folders under a `.config` folder (or Windows' `AppData/Roaming`) that hold credentials. `github cli` is the GitHub CLI's folder on Windows. */
+const CONFIG_SECRET_DIRS = new Set(["gcloud", "gh", "verse8", "github cli"]);
+/** Names of the folders whose logins CONFIG_SECRET_DIRS sits under. */
+const CONFIG_PARENT_NAMES = new Set([".config", "roaming"]);
+/**
+ * Files a checkpoint never commits, by name at any depth, in any letter
+ * case and behind a copy suffix, as the agent8 container snapshot leaves
+ * them out (apps/container-agent/src/utils/snapshot.ts EXCLUDED_FILES):
+ * the plain names of the checkpoint's own NEVER_COMMIT_FILES (`.secret`,
+ * `.deployed`). `.secret` is a secret name as well.
+ */
+const NEVER_COMMIT_NAMES = new Set(NEVER_COMMIT_FILES.filter((p) => !p.includes("/")).map((p) => p.toLowerCase()));
 
 /**
  * Folders that are never a source folder nor inside one: they hold secrets
@@ -234,6 +253,9 @@ const SECRET_FILE_NAMES = new Set([
   "credentials.json",
   "secrets.json",
   "client_secret.json",
+  // Project secrets (the agent8 container snapshot leaves `.secret` out by
+  // name at any depth: apps/container-agent/src/utils/snapshot.ts).
+  ".secret",
   // Tools' credential files, by the names those tools give them: AWS
   // (`credentials`), Cargo (`credentials.toml`), gcloud
   // (`application_default_credentials.json`, `adc.json`, `credentials.db`,
@@ -389,11 +411,15 @@ export function refusedSource(sourceDir: string, home: string = os.homedir()): s
       if (NEVER_SOURCE_DIRS.has(n)) {
         return `it is, or sits inside, a \`${p}\` folder, which holds ${UPLOAD_EXCLUDED_DIRS[n] === "repository_history" ? "repository history (and, in a clone, the token in its origin URL)" : "secret values"}`;
       }
-      // `.config/gcloud`, `.config/gh`, `.config/verse8`, and Windows' `AppData/Roaming/gcloud`.
-      const up = i > 0 ? winName(parts[i - 1]) : "";
-      const up2 = i > 1 ? winName(parts[i - 2]) : "";
-      if ((up === ".config" && CONFIG_SECRET_DIRS.has(n)) || (up2 === "appdata" && up === "roaming" && CONFIG_SECRET_DIRS.has(n))) {
+      // A tool's login folder under a `.config` or `Roaming` folder (copies
+      // of either too: `.config.bak/gh`), and Windows' `AppData/Roaming/GitHub CLI`.
+      const up = i > 0 ? originalName(winName(parts[i - 1])) : "";
+      if (CONFIG_PARENT_NAMES.has(up) && CONFIG_SECRET_DIRS.has(n)) {
         return `it is, or sits inside, the \`${parts[i - 1]}/${p}\` folder, which holds a tool's login`;
+      }
+      // Inside installed dependencies (`node_modules/some-lib`): not a game's own folder.
+      if (UPLOAD_EXCLUDED_DIRS[n] === "dependencies" && hasOwn(UPLOAD_EXCLUDED_DIRS, n)) {
+        return `it is, or sits inside, a \`${p}\` folder of installed dependencies`;
       }
     }
   }
@@ -402,11 +428,20 @@ export function refusedSource(sourceDir: string, home: string = os.homedir()): s
   const tail = real.split(/[\\/]+/).filter((x) => x.length > 0).map(winName);
   const last = tail[tail.length - 1] ?? "";
   const above = tail[tail.length - 2] ?? "";
-  if (last === ".config" || samePath(real, realOr(path.dirname(verse8ConfigDir())))) return "it is a config folder that holds many tools' logins";
+  if (originalName(last) === ".config" || samePath(real, realOr(path.dirname(verse8ConfigDir())))) return "it is a config folder that holds many tools' logins";
   if (last === "appdata" || (above === "appdata" && ["roaming", "local", "locallow"].includes(last))) return "it is the AppData folder (or one of its roots), which holds many tools' logins";
   // A bare repository (`game.git`) is history, at the source or above it.
+  // The climb stops at a checkout (a folder with a `.git` entry): a working
+  // folder made with `git worktree add` inside a bare repository is a
+  // checkout of its own, not the repository.
   for (let dir = real; ; ) {
     if (isBareRepository(dir)) return `it is, or sits inside, a bare git repository (${dir}), which is repository history`;
+    try {
+      fs.lstatSync(path.join(dir, ".git"));
+      break;
+    } catch {
+      /* no checkout here: look further up */
+    }
     const up = path.dirname(dir);
     if (up === dir) break;
     dir = up;
@@ -623,9 +658,12 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitigno
       }
       if (st.isDirectory()) {
         let why = excludedDir(name);
-        if (why === "build_output" && !besidePackage) why = null;
+        // Build output deeper down only next to a package.json; at the top
+        // `dist`, `.next` and the like always, and `build` only with a
+        // package.json (a Unity WebGL export's `Build/` is the game).
+        if (why === "build_output" && !besidePackage && (relDir !== "" || n === "build")) why = null;
         if (!why && parentName === ".yarn" && YARN_GENERATED_DIRS.has(n)) why = "dependencies";
-        if (!why && (parentName === ".config" || parentName === "roaming") && CONFIG_SECRET_DIRS.has(n)) why = "secret";
+        if (!why && CONFIG_PARENT_NAMES.has(originalName(parentName)) && CONFIG_SECRET_DIRS.has(originalName(n))) why = "secret";
         if (!why && parentName === ".cargo" && n === "registry") why = "dependencies";
         if (!why && config && st.dev === config.dev && st.ino === config.ino) why = "secret";
         if (!why && isBareRepository(abs)) why = "repository_history";
@@ -640,9 +678,9 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitigno
       // `.git` as a file (a worktree or submodule pointer) is history too.
       let why: ExcludeReason | null = n === ".git" ? "repository_history" : excludedFile(name);
       // Local state a checkpoint never commits (`.secret`, `.deployed`), by the checkpoint's own list.
-      if (!why && isNeverCommitFile(posixRel(rel))) why = "never_commit";
+      if (!why && NEVER_COMMIT_NAMES.has(originalName(n))) why = "never_commit";
       // The original game's verse identity, at the top only, as agent8's fork does.
-      if (!why && relDir === "" && ROOT_VERSE_IDENTITY_FILES.has(n)) why = "verse_identity";
+      if (!why && relDir === "" && ROOT_VERSE_IDENTITY_FILES.has(originalName(n))) why = "verse_identity";
       if (!why && parentName === ".yarn" && YARN_GENERATED_FILES.has(n)) why = "cache";
       if (!why && gitignored(levels, posixRel(rel), false, budget)) why = "gitignore";
       if (why) {
