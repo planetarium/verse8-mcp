@@ -41,7 +41,8 @@ async function withApi(routes, f) {
     else process.env.VERSE8_ACCESS_TOKEN = saved.tok;
   }
 }
-const writes = (calls) => calls.filter((c) => c.method !== "GET");
+// The theme color read (POST /api/analyze-image) stores nothing: not a write.
+const writes = (calls) => calls.filter((c) => c.method !== "GET" && c.path !== "/api/analyze-image");
 // Widening the visibility also asks the user after the planId matched
 // (userConfirmGate.test.mjs covers that step); here the user says Run.
 const USER_RUNS = { canAsk: true, ask: async () => ({ action: "accept", content: { choice: "Run" } }) };

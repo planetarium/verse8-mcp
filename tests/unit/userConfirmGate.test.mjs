@@ -122,7 +122,8 @@ const ARCHIVED_PORTAL = new RegExp(`VX Shop tab: ${PAGE} [(]open the "VX Shop" t
 const CREATE_PORTAL = new RegExp(`VX Shop tab: ${PAGE} [(]open the "VX Shop" tab and use "Add New Item"[)]`);
 const GAME_PORTAL = new RegExp(`General tab: ${PAGE} [(]the "Visibility" select[)]`);
 const COMMENT_PORTAL = new RegExp(`the game's page: https://verse8[.]io/${VERSE} [(]open the comments and press the trash button next to the comment[)]`);
-const writes = (calls) => calls.filter((c) => c.method !== "GET");
+// The theme color read (POST /api/analyze-image) stores nothing: not a write.
+const writes = (calls) => calls.filter((c) => c.method !== "GET" && c.path !== "/api/analyze-image");
 
 /** A host that can ask and answers with `answer` (a value, or a function that may throw). */
 function hostThat(answer, { canAsk = true } = {}) {
