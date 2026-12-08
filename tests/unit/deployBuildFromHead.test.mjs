@@ -344,16 +344,39 @@ test("runDeploy update with a new cover: the theme colors read from it go into t
   const seen = [];
   const sent = [];
   const ok = () => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 });
-  const { res, calls } = await deployWithFakes(dir, { imageUrl: "https://contents.verse8.io/new.png" }, coverRoutes(ok, seen), sent);
+  const { res, calls } = await deployWithFakes(dir, { imageUrl: "https://contents.verse8.net/new.png" }, coverRoutes(ok, seen), sent);
   assert.deepEqual(sent[0].colors, { primary: "#112233", secondary: "#445566", tertiary: "#778899", quaternary: "#aabbcc" });
   // The color read comes before the last game read, which the publish follows right away.
   assert.ok(calls.indexOf("POST /api/analyze-image") < calls.lastIndexOf("GET /v1/verse/verseId"), calls.join("\n"));
   assertReadIsLastBeforePublish(calls);
-  assert.equal(sent[0].imageUrl, "https://contents.verse8.io/new.png");
+  assert.equal(sent[0].imageUrl, "https://contents.verse8.net/new.png");
   assert.equal(seen.length, 1);
   assert.equal(seen[0].host, "verse8.io", "the portal's color route");
   assert.equal(seen[0].auth, undefined, "no token goes to the color route");
   assert.equal((await seen[0].image.arrayBuffer()).byteLength, 7, "the downloaded cover is what is analyzed");
+  assert.ok(!res.warnings.some((w) => /theme colors/.test(w)), JSON.stringify(res.warnings));
+});
+
+test("runDeploy update with a cover URL on the legacy contents.verse8.io: downloaded from contents.verse8.net instead of following its redirect", async () => {
+  const { dir } = makeDeployableRepo();
+  const hosts = [];
+  const seen = [];
+  const sent = [];
+  const routes = {
+    ...coverRoutes(() => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 }), seen),
+    // The real legacy host answers every path with a 301 to .net; the MCP must not ask it.
+    "GET /new.png": (u) => {
+      hosts.push(u.host);
+      return u.host === "contents.verse8.io"
+        ? new Response(null, { status: 301, headers: { location: `https://contents.verse8.net${u.pathname}` } })
+        : new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } });
+    },
+  };
+  const { res } = await deployWithFakes(dir, { imageUrl: "https://contents.verse8.io/new.png" }, routes, sent);
+  assert.deepEqual(hosts, ["contents.verse8.net"]);
+  assert.equal(sent[0].colors.primary, "#112233");
+  // The listing keeps the URL as given.
+  assert.equal(sent[0].imageUrl, "https://contents.verse8.io/new.png");
   assert.ok(!res.warnings.some((w) => /theme colors/.test(w)), JSON.stringify(res.warnings));
 });
 
@@ -362,7 +385,7 @@ test("runDeploy update with a new cover the color route cannot read (500): publi
   const seen = [];
   const sent = [];
   const fail = () => new Response(JSON.stringify({ error: "Invalid image" }), { status: 500 });
-  const { res } = await deployWithFakes(dir, { imageUrl: "https://contents.verse8.io/new.png" }, coverRoutes(fail, seen), sent);
+  const { res } = await deployWithFakes(dir, { imageUrl: "https://contents.verse8.net/new.png" }, coverRoutes(fail, seen), sent);
   assert.equal(sent.length, 1, "the publish still happened");
   assert.equal("colors" in sent[0], false);
   assert.ok(res.warnings.some((w) => /theme colors could not be read .*HTTP 500/.test(w)), JSON.stringify(res.warnings));
@@ -401,7 +424,7 @@ test("runDeploy update with a new video: colors from the cover, and the result s
   };
   const { res } = await deployWithFakes(dir, { videoUrl: "https://contents.verse8.io/new.mp4" }, routes, sent);
   assert.equal(sent[0].colors.primary, "#112233");
-  const standIn = res.warnings.find((w) => /not from the new video's first frame/.test(w));
+  const standIn = res.warnings.find((w) => /not from a frame of the new video \(about 2 s in\)/.test(w));
   assert.ok(standIn, JSON.stringify(res.warnings));
   // Names the web step that does recompute them from a video: picking the
   // file again on the creator page's General tab and saving.

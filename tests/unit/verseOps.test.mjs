@@ -205,15 +205,19 @@ test("update: clearVideo sends videoUrl null; input checks run before any networ
   });
 });
 
-test("update tags: an existing tag in another letter case is sent with its spelling; a tag the web could not create is refused before any write", async () => {
+test("update tags: an existing tag in another letter case is sent with its spelling; a tag the web could not create is previewed with a notice; an empty one is refused before any write", async () => {
   const dir = project();
   await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async (calls) => {
     const r = await run(dir, { action: "update", tags: ["action", " RPG  ", "rpg"] });
     assert.equal(r.ok, true, JSON.stringify(r));
     assert.deepEqual(r.publishBody.tag, ["Action", "RPG"], "official spelling, trimmed, case-insensitive duplicates dropped");
-    const bad = await run(dir, { action: "update", tags: ["Sixteen chars xx", "sci-fi"] });
+    const odd = await run(dir, { action: "update", tags: ["Sixteen chars xx", "2026-x-mas"] });
+    assert.equal(odd.ok, true, JSON.stringify(odd));
+    assert.deepEqual(odd.publishBody.tag, ["Sixteen chars xx", "2026-x-mas"]);
+    assert.match(odd.notices.join("\n"), /could not create are sent as given/);
+    const bad = await run(dir, { action: "update", tags: ["RPG", " "] });
     assert.equal(bad.error, "invalid_input");
-    assert.deepEqual(bad.rejectedTags.map((t) => t.tag), ["Sixteen chars xx", "sci-fi"]);
+    assert.deepEqual(bad.rejectedTags.map((t) => t.tag), [" "]);
     assert.deepEqual(bad.tagOptions, ["Action"]);
     assert.deepEqual(writes(calls), []);
   });
@@ -252,6 +256,57 @@ test("update: a planId that does not match the preview → refused, and the cove
     assert.deepEqual(writes(calls), []);
     assert.deepEqual(analyzeCalls(calls), []);
   });
+});
+
+test("update: the host cancels the call during the color read → no write, and the refusal says nothing was uploaded", async () => {
+  const dir = project();
+  let cancelled = false;
+  const host = { canAsk: true, ask: async () => ({ action: "accept", content: { choice: "Run" } }), isCancelled: () => cancelled };
+  await withApi(
+    {
+      "GET /v1/verse/verseId": () => json(200, LIVE),
+      "GET /verses/x/hosted.png": () => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } }),
+      "POST /api/analyze-image": () => {
+        cancelled = true; // the host's tool timeout passes while the colors are read
+        return json(200, { imageQuadrants: ["#010203", "#040506", "#070809", "#0a0b0c"] });
+      },
+      [`POST /v1/verse/update/${VERSE}`]: (_u, body) => json(201, { ...LIVE, ...body }),
+    },
+    async (calls) => {
+      const input = { action: "update", imageUrl: "https://contents.verse8.net/verses/x/hosted.png" };
+      const pre = await run(dir, input);
+      const r = await runVerseOps(verseOpsInputSchema.parse({ projectDir: dir, ...input, planId: pre.planId }), dir, host);
+      assert.equal(r.ok, false, JSON.stringify(r));
+      assert.equal(r.error, "confirm_unavailable");
+      assert.match(r.hint, /^Nothing was changed: the host cancelled this tool call/);
+      assert.doesNotMatch(r.hint, /already uploaded/);
+      assert.deepEqual(writes(calls), []);
+    },
+  );
+});
+
+test("update: the game changes on the web while the colors are read (nothing uploaded) → the refusal does not claim an upload", async () => {
+  const dir = project();
+  let analyzed = false;
+  await withApi(
+    {
+      "GET /v1/verse/verseId": () => json(200, analyzed ? { ...LIVE, visibility: "Unlisted" } : LIVE),
+      "GET /verses/x/hosted.png": () => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } }),
+      "POST /api/analyze-image": () => {
+        analyzed = true;
+        return json(200, { imageQuadrants: ["#010203", "#040506", "#070809", "#0a0b0c"] });
+      },
+      [`POST /v1/verse/update/${VERSE}`]: (_u, body) => json(201, { ...LIVE, ...body }),
+    },
+    async (calls) => {
+      const r = await runP(dir, { action: "update", imageUrl: "https://contents.verse8.net/verses/x/hosted.png" });
+      assert.equal(r.error, "plan_mismatch", JSON.stringify(r));
+      assert.match(r.hint, /^Nothing was changed: it changed while the theme colors were read/);
+      assert.doesNotMatch(r.hint, /already uploaded/);
+      assert.equal(r.afterUpload, false);
+      assert.deepEqual(writes(calls), []);
+    },
+  );
 });
 
 test("update: the color read happens before the last re-read, so the write follows the check right away", async () => {

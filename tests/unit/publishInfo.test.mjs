@@ -7,8 +7,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  isCoverHost,
-  isPrivateHost,
+  COVER_DOWNLOAD_TIMEOUT_MS,
+  COVER_HOST,
+  coverDownloadUrl,
+  RELEASE_TYPES_FAILURE_TTL_MS,
+  RELEASE_TYPES_TTL_MS,
   newTagProblem,
   readOfficialTags,
   readReleaseTypeOptions,
@@ -21,8 +24,8 @@ import {
   tagOptionsOf,
   themeColorSource,
 } from "../../dist/tools/publishInfo.js";
-import { TAG_SEARCH_LIMIT } from "../../dist/api/v8MemeApi.js";
-import { MAX_IMAGE_BYTES } from "../../dist/api/verse8Web.js";
+import { PUBLISH_LIST_TIMEOUT_MS, TAG_SEARCH_LIMIT } from "../../dist/api/v8MemeApi.js";
+import { ANALYZE_IMAGE_TIMEOUT_MS, MAX_IMAGE_BYTES } from "../../dist/api/verse8Web.js";
 
 const ALL_TYPES = ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"];
 const QUADS = ["#000000", "#111111", "#222222", "#333333"];
@@ -60,23 +63,25 @@ test("readReleaseTypeOptions: only the server's types the tool schema accepts; n
   }
 });
 
-test("readReleaseTypeOptions: a good answer is kept for the process; a failure is remembered for a minute, then retried", async () => {
+test("readReleaseTypeOptions: a failure is remembered for RELEASE_TYPES_FAILURE_TTL_MS, a good answer for RELEASE_TYPES_TTL_MS, then each is asked again", async () => {
   let calls = 0;
-  const answers = [() => json(503, {}), () => json(200, { releaseType: ALL_TYPES })];
+  const answers = [() => json(503, {}), () => json(200, { releaseType: ALL_TYPES }), () => json(200, { releaseType: ["New"] })];
   const handler = async () => {
     calls++;
     return answers[Math.min(calls - 1, answers.length - 1)]();
   };
   const t0 = 1_000_000;
   await withFetch(handler, async () => {
-    const down = await readReleaseTypeOptions(t0);
-    assert.equal(down.fromServer, false);
-    assert.equal((await readReleaseTypeOptions(t0 + 30_000)).fromServer, false, "still the remembered failure");
+    assert.equal((await readReleaseTypeOptions(t0)).fromServer, false);
+    assert.equal((await readReleaseTypeOptions(t0 + RELEASE_TYPES_FAILURE_TTL_MS - 1)).fromServer, false, "still the remembered failure");
     assert.equal(calls, 1);
-    const up = await readReleaseTypeOptions(t0 + 61_000);
-    assert.equal(up.fromServer, true);
-    await readReleaseTypeOptions(t0 + 10_000_000);
-    assert.equal(calls, 2, "a good answer is not asked again");
+    const t1 = t0 + RELEASE_TYPES_FAILURE_TTL_MS;
+    assert.equal((await readReleaseTypeOptions(t1)).fromServer, true);
+    assert.deepEqual((await readReleaseTypeOptions(t1 + RELEASE_TYPES_TTL_MS - 1)).types, ALL_TYPES, "still the remembered answer");
+    assert.equal(calls, 2);
+    // Past the TTL a type the server dropped is no longer offered.
+    assert.deepEqual((await readReleaseTypeOptions(t1 + RELEASE_TYPES_TTL_MS)).types, ["New"]);
+    assert.equal(calls, 3);
   });
 });
 
@@ -91,11 +96,11 @@ test("newTagProblem: the web's rule — ≤15 characters of Hangul, Latin, digit
   assert.equal(newTagProblem("   "), "empty");
 });
 
-test("newTagProblem: names the characters the web refuses and says what to do", () => {
+test("newTagProblem: names the characters the web's tag picker refuses", () => {
   for (const [tag, ch] of [["ゲーム", "ー"], ["ヴァン", "ヴ"], ["ぁい", "ぁ"], ["ァイ", "ァ"], ["ヵ所", "ヵ"], ["ヶ月", "ヶ"], ["Café", "é"]]) {
     const why = newTagProblem(tag);
     assert.ok(why.includes(`"${ch}"`), `${tag}: ${why}`);
-    assert.match(why, /pick an existing tag or leave those characters out/);
+    assert.match(why, /web's tag picker does not allow/);
   }
   // Small kana inside the web's ranges are fine.
   assert.equal(newTagProblem("ちぃさい"), null);
@@ -198,11 +203,11 @@ test("resolveUserTags: official tags, then the game's own tags, then the server 
   assert.deepEqual(ok.notices, []);
 });
 
-test("resolveUserTags: a system tag on the game or in the search never matches", async () => {
+test("resolveUserTags: a system tag on the game or in the search never matches (the callers refuse `__` tags before)", async () => {
   const handler = answer(200, { total: 1, tags: [{ id: 2, name: "__MSU", usageCount: 1 }] });
   const r = await withFetch(handler, () => resolveUserTags(["__review_required", "__msu"], ["__review_required"], { names: [] }));
-  assert.equal(r.ok, false);
-  assert.deepEqual(r.rejected.map((x) => x.tag), ["__review_required", "__msu"]);
+  assert.deepEqual(r.matched, [], "not matched to the system tags");
+  assert.deepEqual(r.tags, ["__review_required", "__msu"]);
 });
 
 test("resolveUserTags: each failed list says what was still matched", async () => {
@@ -222,20 +227,24 @@ test("resolveUserTags: each failed list says what was still matched", async () =
   assert.match(officialDown.notices[0], /official tag list could not be read .*HTTP 503.*matched only against the tags already on the game and the server's tag search/);
 });
 
-test("rejectedTagsHint: says the lists were down when they were, so the refusal does not read as permanent", () => {
-  const rejected = [{ tag: "Sci-Fi", reason: "only letters" }];
-  assert.doesNotMatch(rejectedTagsHint(rejected, ["Action"]), /could not be read|came back full/);
-  assert.match(rejectedTagsHint(rejected, null, { listsDown: true, maybeHidden: [] }), /could not be read just now/);
-  assert.match(rejectedTagsHint(rejected, null, { listsDown: false, maybeHidden: ["Sci-Fi"] }), /search came back full for "Sci-Fi".*pass it with its existing spelling exactly/);
+test("resolveUserTags: a new tag the web's tag picker could not type is sent as given with a notice; only an empty one is refused", async () => {
+  const r = await withFetch(answer(200, { tags: [] }), () => resolveUserTags(["2026-x-mas", "Sci-Fi", "a tag longer than fifteen"], [], { names: [] }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.tags, ["2026-x-mas", "Sci-Fi", "a tag longer than fifteen"]);
+  assert.equal(r.notices.length, 1);
+  assert.match(r.notices[0], /could not create are sent as given, since the server takes them: "2026-x-mas" .*"-".*"Sci-Fi".*"a tag longer than fifteen" \(longer than 15 characters\)/);
+  const empty = await withFetch(answer(200, { tags: [] }), () => resolveUserTags(["RPG", "  "], [], { names: ["RPG"] }));
+  assert.equal(empty.ok, false);
+  assert.deepEqual(empty.rejected, [{ tag: "  ", reason: "empty" }]);
+  assert.match(rejectedTagsHint(empty.rejected, ["RPG"]), /empty once their surrounding spaces are removed: "  ".*Existing tags: RPG/);
 });
 
-test("resolveUserTags: a refused tag whose search came back full is flagged, so the refusal says it may exist", async () => {
+test("resolveUserTags: a full search page with no exact match → the tag is sent as new, and the notice says one may have been missed", async () => {
   const page = Array.from({ length: TAG_SEARCH_LIMIT }, (_, i) => ({ id: i, name: `sci-fi ${i}` }));
   const r = await withFetch(answer(200, { tags: page }), () => resolveUserTags(["Sci-Fi"], [], { names: [] }));
-  assert.equal(r.ok, false);
-  assert.deepEqual(r.unsure, { listsDown: false, maybeHidden: ["Sci-Fi"] });
-  const down = await withFetch(answer(503, {}), () => resolveUserTags(["Sci-Fi"], [], { names: [] }));
-  assert.deepEqual(down.unsure, { listsDown: true, maybeHidden: [] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.tags, ["Sci-Fi"]);
+  assert.match(r.notices.join("\n"), /maximum of 100 results without an exact match for "Sci-Fi"/);
 });
 
 // ── theme colors: when ──
@@ -247,7 +256,7 @@ test("themeColorSource: the web's rule for when a media change reads the theme c
     // [input, expected]
     [{ newImagePath: "/p/c.png", newVideo: false }, { source: { kind: "file", path: "/p/c.png" }, standsInForVideo: false }],
     [{ newImageUrl: "https://x/c.png", newVideo: false, currentImageUrl: cover }, { source: { kind: "url", url: "https://x/c.png" }, standsInForVideo: false }],
-    // A new video: the cover stands in for its first frame — the new cover first.
+    // A new video: the cover stands in for its frame about 2 s in — the new cover first.
     [{ newVideo: true, currentImageUrl: cover }, { source: { kind: "url", url: cover }, standsInForVideo: true }],
     [{ newImageUrl: "https://x/c.png", newVideo: true, currentImageUrl: cover }, { source: { kind: "url", url: "https://x/c.png" }, standsInForVideo: true }],
     [{ newVideo: true }, null],
@@ -304,7 +313,7 @@ test("readThemeColors: a hosted cover is downloaded over https without credentia
     if (u.pathname === "/c") return new Response(new Uint8Array([9, 9]), { status: 200, headers: { "content-type": "image/jpeg" } });
     return new Response(JSON.stringify({ imageQuadrants: QUADS }), { status: 200 });
   };
-  const ok = await withFetch(handler, () => readThemeColors({ kind: "url", url: "https://contents.verse8.io/c" }));
+  const ok = await withFetch(handler, () => readThemeColors({ kind: "url", url: "https://contents.verse8.net/c" }));
   assert.equal(ok.ok, true, JSON.stringify(ok));
   assert.deepEqual(seen.map((s) => s.path), ["/c", "/api/analyze-image"]);
   assert.ok(seen.every((s) => s.auth === undefined));
@@ -315,7 +324,7 @@ test("readThemeColors: a hosted cover is downloaded over https without credentia
 
 test("readThemeColors: an oversized cover is refused by its header and while it streams without one", async () => {
   const declared = await withFetch(async () => new Response("x", { status: 200, headers: { "content-length": String(MAX_IMAGE_BYTES + 1) } }), () =>
-    readThemeColors({ kind: "url", url: "https://contents.verse8.io/big.png" }),
+    readThemeColors({ kind: "url", url: "https://contents.verse8.net/big.png" }),
   );
   assert.equal(declared.ok, false);
   assert.match(declared.reason, new RegExp(`larger than ${MAX_IMAGE_BYTES} bytes`));
@@ -335,14 +344,43 @@ test("readThemeColors: an oversized cover is refused by its header and while it 
       cancelled = true;
     },
   });
-  const streamed = await withFetch(async () => new Response(stream, { status: 200 }), () => readThemeColors({ kind: "url", url: "https://contents.verse8.io/endless.png" }));
+  const streamed = await withFetch(async () => new Response(stream, { status: 200 }), () => readThemeColors({ kind: "url", url: "https://contents.verse8.net/endless.png" }));
   assert.equal(streamed.ok, false);
   assert.match(streamed.reason, /larger than/);
   assert.ok(pulled <= chunksToPass + 1, `stopped early (${pulled} chunks)`);
   assert.equal(cancelled, true);
 });
 
-test("readThemeColors: only https covers on a verse8 content host are downloaded", async () => {
+// The real CDN (checked 2026-12-08): https://contents.verse8.net/<path> answers
+// 200 with the image; https://contents.verse8.io/<path> answers 301 to the
+// same path on .net. The handler below answers like that.
+function cdnLike(seen) {
+  return async (url, init = {}) => {
+    const u = new URL(url);
+    seen.push(`${u.host}${u.pathname}`);
+    if (u.host === "contents.verse8.io") return new Response(null, { status: 301, headers: { location: `https://contents.verse8.net${u.pathname}` } });
+    if (u.host === "contents.verse8.net") return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/jpeg" } });
+    return new Response(JSON.stringify({ imageQuadrants: QUADS }), { status: 200 });
+  };
+}
+
+test("readThemeColors: a contents.verse8.net cover is downloaded as is", async () => {
+  const seen = [];
+  const r = await withFetch(cdnLike(seen), () => readThemeColors({ kind: "url", url: "https://contents.verse8.net/verses/a/c.jpg" }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(seen, ["contents.verse8.net/verses/a/c.jpg", "verse8.io/api/analyze-image"]);
+});
+
+test("readThemeColors: a contents.verse8.io cover is read from contents.verse8.net (its 301 target) without asking .io", async () => {
+  const seen = [];
+  const r = await withFetch(cdnLike(seen), () => readThemeColors({ kind: "url", url: "https://contents.verse8.io/verses/a/c.jpg?v=1" }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(seen, ["contents.verse8.net/verses/a/c.jpg", "verse8.io/api/analyze-image"]);
+  assert.equal(coverDownloadUrl("https://contents.verse8.io/x.png?v=1").href, "https://contents.verse8.net/x.png?v=1");
+  assert.equal(COVER_HOST, "contents.verse8.net");
+});
+
+test("readThemeColors: no other host, scheme, port or credentials is downloaded from", async () => {
   let called = 0;
   const handler = async () => {
     called++;
@@ -350,42 +388,29 @@ test("readThemeColors: only https covers on a verse8 content host are downloaded
   };
   for (const url of [
     "https://cdn.example.com/c.png",
-    "https://verse8.io.evil.example/c.png",
-    "http://contents.verse8.io/c.png",
+    "https://verse8.io/c.png",
+    "https://gitlab.verse8.io/c.png",
+    "https://v8-meme-api.verse8.io/c.png",
+    "https://contents.verse8.net.evil.example/c.png",
+    "http://contents.verse8.net/c.png",
+    "https://contents.verse8.net:8443/c.png",
+    "https://user:pw@contents.verse8.net/c.png",
     "file:///etc/passwd",
     "https://127.0.0.1/c.png",
     "https://localhost/c.png",
-    "https://169.254.169.254/latest",
-    "https://[::1]/c.png",
-    "https://192.168.0.2/c.png",
+    "not a url",
   ]) {
     const r = await withFetch(handler, () => readThemeColors({ kind: "url", url }));
     assert.equal(r.ok, false, url);
-    assert.match(r.reason, /not on a verse8 content host/, url);
+    assert.match(r.reason, /not on the verse8 content CDN \(https:\/\/contents\.verse8\.net\)/, url);
+    assert.equal(coverDownloadUrl(url), null, url);
   }
   assert.equal(called, 0);
-  assert.equal(isCoverHost("contents.verse8.io"), true);
-  assert.equal(isCoverHost("verse8.io"), true);
-  assert.equal(isCoverHost("notverse8.io"), false);
-  assert.equal(isPrivateHost("contents.verse8.io"), false);
-  assert.equal(isPrivateHost("10.1.2.3"), true);
-  assert.equal(isPrivateHost("172.20.0.1"), true);
-  assert.equal(isPrivateHost("172.32.0.1"), false);
-});
-
-// The private-address check is a second guard: every literal address and
-// `localhost` already fails the *.verse8.io check above, so it is asserted
-// on its own here, branch by branch.
-test("isPrivateHost: each local, private, link-local and CGNAT range, IPv4 and IPv6", () => {
-  for (const h of ["0.0.0.0", "localhost", "a.localhost", "127.0.0.1", "10.1.2.3", "169.254.1.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "::", "[::1]", "fd00::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1"]) {
-    assert.equal(isPrivateHost(h), true, h);
-  }
-  for (const h of ["100.128.0.1", "172.32.0.1", "8.8.8.8", "2001:db8::1", "contents.verse8.io"]) assert.equal(isPrivateHost(h), false, h);
 });
 
 test("readThemeColors: a cover URL that redirects is refused and said so; a non-JSON list answer is named as such", async () => {
   const redirected = await withFetch(async () => new Response(null, { status: 302, headers: { location: "https://elsewhere.example/c.png" } }), () =>
-    readThemeColors({ kind: "url", url: "https://contents.verse8.io/c.png" }),
+    readThemeColors({ kind: "url", url: "https://contents.verse8.net/c.png" }),
   );
   assert.equal(redirected.ok, false);
   assert.match(redirected.reason, /redirects; redirects are not followed/);
@@ -394,4 +419,63 @@ test("readThemeColors: a cover URL that redirects is refused and said so; a non-
   assert.match(html.reason, /the answer was not JSON \(HTTP 200\)/);
   const empty = await withFetch(async () => new Response("", { status: 200 }), () => readReleaseTypeOptions());
   assert.match(empty.reason, /empty answer/);
+});
+
+// ── time limits: a list or color read that never answers is cut off ──
+
+/** A fetch that never answers; it rejects only when its signal aborts. */
+const hangingFetch = () => (_url, init = {}) =>
+  new Promise((_resolve, reject) => {
+    const fail = () => reject(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+    if (init.signal?.aborted) return fail();
+    init.signal?.addEventListener("abort", fail);
+  });
+/** A fetch that answers 200 at once, then never finishes the body until its signal aborts. */
+const stallingBodyFetch = () => async (_url, init = {}) => {
+  const stream = new ReadableStream({
+    start(c) {
+      init.signal?.addEventListener("abort", () => c.error(new Error("aborted")));
+    },
+  });
+  return new Response(stream, { status: 200 });
+};
+const settle = () => new Promise((r) => setImmediate(r));
+
+test("time limits: the release-type list gives up after PUBLISH_LIST_TIMEOUT_MS, also while its body is read, and falls back", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const fetcher of [hangingFetch(), stallingBodyFetch()]) {
+    const r = await withFetch(fetcher, async () => {
+      const p = readReleaseTypeOptions();
+      await settle();
+      t.mock.timers.tick(PUBLISH_LIST_TIMEOUT_MS);
+      return p;
+    });
+    assert.equal(r.fromServer, false);
+    assert.deepEqual(r.types, ALL_TYPES);
+    assert.match(r.reason, new RegExp(`no answer within ${PUBLISH_LIST_TIMEOUT_MS / 1000} s`));
+  }
+});
+
+test("time limits: a cover download gives up after COVER_DOWNLOAD_TIMEOUT_MS", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const r = await withFetch(hangingFetch(), async () => {
+    const p = readThemeColors({ kind: "url", url: "https://contents.verse8.net/c.png" });
+    await settle();
+    t.mock.timers.tick(COVER_DOWNLOAD_TIMEOUT_MS);
+    return p;
+  });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, new RegExp(`download: no answer within ${COVER_DOWNLOAD_TIMEOUT_MS / 1000} s`));
+});
+
+test("time limits: the color analysis gives up after ANALYZE_IMAGE_TIMEOUT_MS", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const r = await withFetch(hangingFetch(), async () => {
+    const p = readThemeColors({ kind: "file", path: "/p/c.png" }, new Uint8Array([1, 2, 3]));
+    await settle();
+    t.mock.timers.tick(ANALYZE_IMAGE_TIMEOUT_MS);
+    return p;
+  });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, new RegExp(`no answer within ${ANALYZE_IMAGE_TIMEOUT_MS / 1000} s`));
 });

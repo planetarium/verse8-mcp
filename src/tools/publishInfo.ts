@@ -19,11 +19,10 @@
  *     treats a hosted videoUrl as an added video — an MCP-only case).
  *
  * A list that cannot be read falls back to the built-in rules, reported as a
- * notice (not a warning: it says nothing about the listing itself). Then the
- * only tags still refused are ones that break the new-tag rule and could not
- * be matched (an existing tag with other characters is among them, and the
- * refusal says the lists were down). Colors that cannot be read are left out
- * with a warning and never stop a deploy.
+ * notice (not a warning: it says nothing about the listing itself). A new tag
+ * the web's tag picker could not type is still sent (the server takes it),
+ * with a notice; only an empty tag is refused. Colors that cannot be read are
+ * left out with a warning and never stop a deploy.
  */
 
 import * as fs from "node:fs";
@@ -61,12 +60,17 @@ export interface ReleaseTypeOptions {
 const isKnownType = (t: string): t is ReleaseNoteType => (RELEASE_NOTE_TYPES as readonly string[]).includes(t);
 
 /**
- * How long a failed read of the release types is remembered. The server
- * returns its fixed enum (g2-sync verse.controller getReleaseTypes), so a
- * good answer is kept for the life of the process; a failure is retried
- * after this, so a short outage does not slow every call.
+ * How long a failed read of the release types is remembered, so a short
+ * outage does not slow every call.
  */
 export const RELEASE_TYPES_FAILURE_TTL_MS = 60_000;
+/**
+ * How long a good answer is kept. The server returns its fixed enum (g2-sync
+ * verse.controller getReleaseTypes), so it rarely changes; it is still read
+ * again after this, so a type the server drops is not accepted for the life
+ * of a long host session.
+ */
+export const RELEASE_TYPES_TTL_MS = 10 * 60_000;
 let releaseTypesCache: { options: ReleaseTypeOptions; until: number } | null = null;
 
 /** Forget the cached release types (tests). */
@@ -84,7 +88,7 @@ export function resetPublishListCache(): void {
 export async function readReleaseTypeOptions(now: number = Date.now()): Promise<ReleaseTypeOptions> {
   if (releaseTypesCache && now < releaseTypesCache.until) return releaseTypesCache.options;
   const options = await fetchReleaseTypeOptions();
-  releaseTypesCache = { options, until: options.fromServer ? Number.POSITIVE_INFINITY : now + RELEASE_TYPES_FAILURE_TTL_MS };
+  releaseTypesCache = { options, until: now + (options.fromServer ? RELEASE_TYPES_TTL_MS : RELEASE_TYPES_FAILURE_TTL_MS) };
   return options;
 }
 
@@ -130,7 +134,11 @@ export function normalizeTag(tag: string): string {
   return tag.normalize("NFC").trim();
 }
 
-/** Why the web could not create this tag, or null when it could. */
+/**
+ * Why the web's tag picker could not create this tag, or null when it could.
+ * Only an empty tag is refused (matchTags); any other answer is a notice —
+ * the server takes such a tag, the web just could not type it.
+ */
 export function newTagProblem(tag: string): string | null {
   const t = normalizeTag(tag);
   if (t.length === 0) return "empty";
@@ -138,7 +146,7 @@ export function newTagProblem(tag: string): string | null {
   const bad = [...new Set([...t].filter((c) => !NEW_TAG_CHAR.test(c)))];
   if (bad.length > 0) {
     const shown = bad.map((c) => (/\s/u.test(c) ? JSON.stringify(c) : `"${c}"`)).join(", ");
-    return `the web does not allow ${shown} in a new tag (only letters — Hangul, Latin without accents, kana, CJK — digits and spaces); pick an existing tag or leave those characters out`;
+    return `the web's tag picker does not allow ${shown} in a new tag (only letters — Hangul, Latin without accents, kana, CJK — digits and spaces)`;
   }
   return null;
 }
@@ -179,29 +187,17 @@ export type TagResolution =
       /** List-read failures and search limits: what was not checked. */
       notices: string[];
     }
-  | {
-      ok: false;
-      rejected: Array<{ tag: string; reason: string }>;
-      notices: string[];
-      /** Why a refused tag may still be an existing one (rejectedTagsHint says so). */
-      unsure: TagUnsure;
-    };
-
-/** What the lookup could not rule out for the tags it treated as new. */
-export interface TagUnsure {
-  /** The official list or the search could not be read. */
-  listsDown: boolean;
-  /** Tags whose search came back as a full page without an exact match. */
-  maybeHidden: string[];
-}
+  /** Only an empty tag (after trimming) is refused. */
+  | { ok: false; rejected: Array<{ tag: string; reason: string }>; notices: string[] };
 
 /**
  * The user tags as the web would send them. Each given tag is matched,
  * ignoring letter case and surrounding spaces (after NFC), against the
  * official tags, then the tags already on the game, then the server's search
  * for it (the places the web picker shows); a match is sent with the existing
- * spelling. A tag with no match is a new tag and must follow the web's
- * new-tag rule.
+ * spelling. A tag with no match is a new tag. One the web's tag picker could
+ * not type (too long, other characters) is still sent — the server takes it —
+ * with a notice saying so; only an empty tag is refused.
  */
 export async function resolveUserTags(given: readonly string[], onGame: readonly string[], official: OfficialTags): Promise<TagResolution> {
   return matchTags(given, onGame, await lookUpTags(given, official, onGame));
@@ -268,7 +264,7 @@ export function matchTags(given: readonly string[], onGame: readonly string[], l
   }
   if (searchFailed !== null) {
     notices.push(
-      `The server's tag search could not be read (${searchFailed}); tags were matched only against ${official.names === null ? "" : "the official tag list and "}the tags already on the game, and the rest were checked against the web's new-tag rule.`,
+      `The server's tag search could not be read (${searchFailed}); tags were matched only against ${official.names === null ? "" : "the official tag list and "}the tags already on the game, and the rest were sent as new tags.`,
     );
   }
   if (searchFull.length > 0) {
@@ -278,6 +274,7 @@ export function matchTags(given: readonly string[], onGame: readonly string[], l
   }
   const rejected: Array<{ tag: string; reason: string }> = [];
   const matched: Array<{ from: string; to: string }> = [];
+  const webCannotType: Array<{ tag: string; reason: string }> = [];
   const out: string[] = [];
   given.forEach((t, i) => {
     const existing = known[i] ?? searched[i];
@@ -289,60 +286,28 @@ export function matchTags(given: readonly string[], onGame: readonly string[], l
       if (tag !== t) matched.push({ from: t, to: tag });
     } else {
       const problem = newTagProblem(t);
-      if (problem) {
+      if (problem === "empty") {
         rejected.push({ tag: t, reason: problem });
         return;
       }
       tag = normalizeTag(t);
+      if (problem) webCannotType.push({ tag, reason: problem });
     }
     if (!out.some((o) => lower(o) === lower(tag))) out.push(tag);
   });
-  if (rejected.length > 0) {
-    const unsure: TagUnsure = {
-      listsDown: official.names === null || searchFailed !== null,
-      maybeHidden: rejected.filter((r) => searchFull.includes(normalizeTag(r.tag))).map((r) => r.tag),
-    };
-    return { ok: false, rejected, notices, unsure };
+  if (webCannotType.length > 0) {
+    notices.push(
+      `New tags the web's tag picker could not create are sent as given, since the server takes them: ${webCannotType.map((w) => `"${w.tag}" (${w.reason})`).join(", ")}. If one of them was meant to be an existing tag, pass that tag's spelling instead.`,
+    );
   }
+  if (rejected.length > 0) return { ok: false, rejected, notices };
   return { ok: true, tags: out, matched, notices };
 }
 
-/**
- * The tag lookups of one tool call, kept by its input object. A run reads the
- * target again (confirmGate / planGate re-read, planStillHolds) by calling the
- * same function with the same input: those re-reads reuse the first answer
- * instead of asking the lists again, so a list that fails for a moment cannot
- * turn into plan_mismatch or invalid_input, and the game read stays the last
- * request before the write. A new tool call (a new input) looks them up anew.
- */
-const lookupsByCall = new WeakMap<object, Map<string, Promise<unknown>>>();
-
-export function oncePerCall<T>(call: object, key: string, read: () => Promise<T>): Promise<T> {
-  let m = lookupsByCall.get(call);
-  if (!m) {
-    m = new Map();
-    lookupsByCall.set(call, m);
-  }
-  if (!m.has(key)) m.set(key, read());
-  return m.get(key) as Promise<T>;
-}
-
-/**
- * The refusal text. `unsure` says when a refused tag may still be an existing
- * one the MCP could not see — the lists could not be read, or the search for
- * it came back full — and the hint then says so instead of reading as
- * permanent.
- */
-export function rejectedTagsHint(rejected: Array<{ tag: string; reason: string }>, options: string[] | null, unsure: TagUnsure = { listsDown: false, maybeHidden: [] }): string {
+/** The refusal text: only an empty tag is refused. */
+export function rejectedTagsHint(rejected: Array<{ tag: string; reason: string }>, options: string[] | null): string {
   const listed = rejected.map((r) => `"${r.tag}" (${r.reason})`).join(", ");
-  const listsDown = unsure.listsDown
-    ? " The server's tag lists could not be read just now, so an existing tag with other characters may have been taken for a new one; try again later, or pick a tag that follows the rule."
-    : "";
-  const hidden =
-    unsure.maybeHidden.length > 0
-      ? ` The tag search came back full for ${unsure.maybeHidden.map((t) => `"${t}"`).join(", ")}, so an existing tag with that name may lie past its results; if it exists, pass it with its existing spelling exactly.`
-      : "";
-  return `The web could not create these tags: ${listed}. A new tag is at most ${NEW_TAG_MAX} characters of letters, digits and spaces; an existing tag can be used in any letter case.${listsDown}${hidden}${options ? ` Existing tags: ${options.join(", ")}.` : ""}`;
+  return `These tags are empty once their surrounding spaces are removed: ${listed}. Pass 1–5 tags with text; an existing tag can be used in any letter case.${options ? ` Existing tags: ${options.join(", ")}.` : ""}`;
 }
 
 /** A given tag that is a system tag once its surrounding spaces go. */
@@ -356,8 +321,10 @@ export type ThemeColorSource = { kind: "file"; path: string } | { kind: "url"; u
 /**
  * Whether a change of the listing's media recomputes the theme colors, and
  * from which image — the web's rule (PublishGameDialog / GameTabContent):
- *   - a new video: the web reads its first frame. The MCP cannot read video
- *     frames, so the cover (the new one, else the current one) stands in.
+ *   - a new video: the web reads the frame about 2 s in (verse8-vibe
+ *     makeImage.ts captureImageFromVideoFile, timeSec = 2). The MCP cannot
+ *     read video frames, so the cover (the new one, else the current one)
+ *     stands in.
  *   - a new cover and no video after the change: the new cover.
  *   - the video removed: the cover (the new one, else the current one).
  *   - a new cover while a video stays: nothing — the colors stay with the video.
@@ -396,31 +363,35 @@ export function themeColorPlaceholder(s: { source: ThemeColorSource; standsInFor
 export const COVER_DOWNLOAD_TIMEOUT_MS = 15_000;
 
 /**
- * Literal local or private addresses, refused as a second check (the host
- * must already be a verse8 content host, see isCoverHost). Names are not
- * resolved.
+ * The content CDN covers are served from. `contents.verse8.io` is the legacy
+ * name uploads still return by default (verse8-vibe `buildPublicUrl`,
+ * CONTENTS_BASE_URL); it answers every path with a 301 to the same path on
+ * `contents.verse8.net` (verse8-vibe src/lib/colorSample.ts; seen live
+ * 2026-12-08). Public listings carry `.net` URLs almost always.
  */
-export function isPrivateHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0") return true;
-  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
-  }
-  if (h.includes(":")) return h === "::" || h === "::1" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith("::ffff:");
-  return false;
-}
+export const COVER_HOST = "contents.verse8.net";
+const LEGACY_COVER_HOST = "contents.verse8.io";
 
 /**
- * Hosts a cover is downloaded from: verse8's own content hosts
- * (`*.verse8.io`, e.g. contents.verse8.io where uploads land). The URL comes
- * from the agent or a stored listing and the bytes go on to verse8.io, so no
- * other host is read; a cover elsewhere gets no new theme colors.
+ * The URL a hosted cover is downloaded from, or null when it is not on the
+ * content CDN. Only `https://contents.verse8.net` is read; a
+ * `contents.verse8.io` URL is rewritten to it before the request (instead of
+ * following its redirect, which is never followed). The URL comes from the
+ * agent or a stored listing and the bytes go on to verse8.io, so no other
+ * host is read; a cover elsewhere gets no new theme colors.
  */
-export function isCoverHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  return (h === "verse8.io" || h.endsWith(".verse8.io")) && !isPrivateHost(h);
+export function coverDownloadUrl(url: string): URL | null {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.port !== "" || u.username !== "" || u.password !== "") return null;
+  const host = u.hostname.toLowerCase();
+  if (host === LEGACY_COVER_HOST) u.hostname = COVER_HOST;
+  else if (host !== COVER_HOST) return null;
+  return u;
 }
 
 /** The image content type of a file name or a response header, or "" when it is not one the upload accepts. */
@@ -436,14 +407,16 @@ function imageFileName(type: string): string {
 }
 
 async function downloadImage(url: string): Promise<{ ok: true; blob: Blob; filename: string } | { ok: false; reason: string }> {
-  let u: URL;
-  try {
-    u = new URL(url);
-  } catch {
-    return { ok: false, reason: "not a URL" };
-  }
-  if (u.protocol !== "https:" || !isCoverHost(u.hostname)) {
-    return { ok: false, reason: `the cover is not on a verse8 content host (https://*.verse8.io), so it was not downloaded: ${u.protocol}//${u.hostname}` };
+  const u = coverDownloadUrl(url);
+  if (!u) {
+    let where = "not a URL";
+    try {
+      const p = new URL(url);
+      where = `${p.protocol}//${p.host}`;
+    } catch {
+      /* keep "not a URL" */
+    }
+    return { ok: false, reason: `the cover is not on the verse8 content CDN (https://${COVER_HOST}), so it was not downloaded: ${where}` };
   }
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), COVER_DOWNLOAD_TIMEOUT_MS);
@@ -522,11 +495,12 @@ export function themeColorFailedWarning(reason: string): string {
 
 /**
  * Read in a result that succeeded, when a new video came with it: the web
- * takes the colors from the video's first frame, which the MCP cannot read.
+ * takes the colors from the video's frame about 2 s in (makeImage.ts
+ * captureImageFromVideoFile), which the MCP cannot read.
  * The web recomputes them from the video only when a video file is picked and
  * saved (verse8-vibe develop f8c8a6c GameTabContent handleSave, the
  * `video instanceof File` branch), so that is the step named.
  */
 export function themeColorStandInWarning(creatorPageUrl: string): string {
-  return `The theme colors were read from the cover, not from the new video's first frame as the web does (the MCP cannot read video frames). To take them from the video: on the game's creator page, General tab (${creatorPageUrl}), pick the video file again under "Preview Video" and press "Save Changes".`;
+  return `The theme colors were read from the cover, not from a frame of the new video (about 2 s in) as the web does (the MCP cannot read video frames). To take them from the video: on the game's creator page, General tab (${creatorPageUrl}), pick the video file again under "Preview Video" and press "Save Changes".`;
 }

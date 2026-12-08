@@ -781,7 +781,7 @@ test("runDeploy dryRun: lists the server's release note types and existing tags;
   assert.equal(calls.filter((c) => c.key === "POST /api/analyze-image").length, 0, "a dryRun reads no colors");
 });
 
-test("runDeploy dryRun: a tag matching a search result (not an official tag) takes its spelling; a tag the web could not create is refused", async () => {
+test("runDeploy dryRun: a tag matching a search result (not an official tag) takes its spelling; a tag the web could not create is sent with a notice, an empty one refused", async () => {
   const dir = makeProject();
   const { handler } = router(
     firstDeployRoutes({
@@ -792,11 +792,18 @@ test("runDeploy dryRun: a tag matching a search result (not an official tag) tak
   const ok = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["roguelike"] }), dir)));
   assert.equal(ok.ok, true, JSON.stringify(ok));
   assert.deepEqual(ok.publishBody.tag, ["Roguelike"]);
-  const bad = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["rpg", "Sci-Fi!", "a tag longer than fifteen"] }), dir)));
-  assert.equal(bad.ok, false);
-  assert.equal(bad.error, "invalid_input");
-  assert.deepEqual(bad.rejectedTags.map((t) => t.tag), ["Sci-Fi!", "a tag longer than fifteen"]);
-  assert.match(bad.hint, /Existing tags: Action, Puzzle/);
+  // The server takes these, so they go out as given, with a notice (no warning to confirm).
+  const odd = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["rpg", "Sci-Fi!", "a tag longer than fifteen"] }), dir)));
+  assert.equal(odd.ok, true, JSON.stringify(odd));
+  assert.deepEqual(odd.publishBody.tag, ["rpg", "Sci-Fi!", "a tag longer than fifteen"]);
+  assert.match(odd.notices.join("\n"), /web's tag picker could not create are sent as given.*"Sci-Fi!".*"a tag longer than fifteen"/);
+  assert.deepEqual(odd.warnings, []);
+  // Only an empty tag is refused.
+  const empty = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["rpg", "   "] }), dir)));
+  assert.equal(empty.ok, false);
+  assert.equal(empty.error, "invalid_input");
+  assert.deepEqual(empty.rejectedTags.map((t) => t.tag), ["   "]);
+  assert.match(empty.hint, /Existing tags: Action, Puzzle/);
 });
 
 test("runDeploy dryRun: a release note type the server no longer offers is refused with the server's list", async () => {
@@ -847,14 +854,15 @@ test("runDeploy dryRun: a tag that is a system tag once trimmed is refused befor
   assert.deepEqual(calls, []);
 });
 
-test("runDeploy dryRun: the lists are down and a tag breaks the new-tag rule → refused, and the refusal carries the list notices", async () => {
+test("runDeploy dryRun: the lists are down and a tag breaks the web's new-tag rule → sent as given, both said in notices", async () => {
   const dir = makeProject();
   const down = () => json(503, {});
   const { handler } = router(firstDeployRoutes({ "GET /v1/verse-tag/tags": down, "GET /v1/verse-tag/search": down }));
   const res = await withEnvToken(() => withFetch(handler, () => runDeploy(dryRunInput(dir, { ...FULL_FIRST, tags: ["Sci-Fi"] }), dir)));
-  assert.equal(res.error, "invalid_input");
-  assert.match(res.hint, /could not be read just now/);
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.publishBody.tag, ["Sci-Fi"]);
   assert.ok(res.notices.some((w) => /official tag list could not be read/.test(w)), JSON.stringify(res.notices));
+  assert.ok(res.notices.some((w) => /could not create are sent as given/.test(w)), JSON.stringify(res.notices));
 });
 
 test("runDeploy dryRun without tags, and the missing answer: a tag list that cannot be read is said in notices", async () => {
@@ -1221,7 +1229,8 @@ test("runDeploy update Private → Public with tags: the re-read after Run reuse
   const { calls, handler } = router({
     ...updateRoutes("Private"),
     // Only the first read answers; a second read (the re-read after Run, if
-    // it asked again) would fail, and "Sci-Fi" would then be refused.
+    // it asked again) would fail, "sci-fi" would then stay as typed, and the
+    // tags would differ from what the user confirmed (plan_mismatch).
     "GET /v1/verse-tag/tags": () => (++listReads === 1 ? json(200, { total: 1, tags: [{ id: 1, name: "Sci-Fi", usageCount: 9 }] }) : json(503, {})),
     "GET /v1/verse-tag/search": () => json(503, {}),
   });

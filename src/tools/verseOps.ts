@@ -4,7 +4,7 @@ import { resolveToken, type TokenResolution } from "../context/token.js";
 import { getVerse, updateVerse, v8Request, verifyToken, type VerseInfo } from "../api/v8MemeApi.js";
 import { safeErrorHint } from "../util/redact.js";
 import { LOGIN_HINT } from "../util/hints.js";
-import { apiFail, checkPlan, diff, isApproved, mediaPath, opFail, planGate, planIdField, planStillHolds, PROBED, rereadWith, withRejectedTokenHint, type ConfirmHost, type OpFail, type Plan, type PlanProbe } from "./creatorOps.js";
+import { apiFail, cancelledWhileWaiting, checkPlan, diff, isApproved, isCancelledNow, mediaPath, opFail, planGate, planIdField, planStillHolds, PROBED, rereadWith, withRejectedTokenHint, type ConfirmHost, type OpFail, type Plan, type PlanProbe } from "./creatorOps.js";
 import { WEB_PUBLISH_FORM } from "./deploy.js";
 import { getCreateBaseUrl } from "./preview.js";
 import {
@@ -12,13 +12,13 @@ import {
   readReleaseTypeOptions,
   readThemeColors,
   rejectedTagsHint,
-  oncePerCall,
   releaseTypeFallbackNotice,
   reservedTags,
   themeColorStandInWarning,
   RELEASE_NOTE_TYPES,
   lookUpTags,
   matchTags,
+  type TagLookup,
   tagOptionsOf,
   themeColorFailedWarning,
   themeColorPlaceholder,
@@ -82,7 +82,7 @@ export const verseOpsInputSchema = z
       .max(WEB_PUBLISH_FORM.TAGS_MAX)
       .optional()
       .describe(
-        "update: user tags (1–5, no `__` prefix). System tags already on the verse are kept by the server. An existing tag in another letter case is sent with its existing spelling; a new tag: ≤15 letters, digits or spaces, as on the web.",
+        "update: user tags (1–5, no `__` prefix). System tags already on the verse are kept by the server. An existing tag in another letter case is sent with its existing spelling; a new tag the web could not type (over 15 characters, other characters) is still sent, with a notice.",
       ),
     thumbnailPath: z.string().min(1).optional().describe("update: local cover image (png/jpg/gif/webp ≤4 MB), uploaded when it runs."),
     imageUrl: z.string().url().optional().describe("update: already-hosted cover image URL."),
@@ -245,7 +245,16 @@ async function runVerseOpsWith(input: VerseOpsInput, serverCwd: string, auth: To
   }
 }
 
-async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: string, token: string, host: ConfirmHost | undefined, probe?: PlanProbe): Promise<VerseOpsResult> {
+async function runUpdate(
+  input: VerseOpsInput,
+  projectDir: string,
+  verseId: string,
+  token: string,
+  host: ConfirmHost | undefined,
+  probe?: PlanProbe,
+  /** What the first pass of this call already looked up; a re-read reuses it. */
+  known?: { tagLookup: TagLookup | null },
+): Promise<VerseOpsResult> {
   if (input.thumbnailPath && input.imageUrl) return opFail("invalid_input", "Pass either thumbnailPath or imageUrl, not both.");
   if ([input.videoPath, input.videoUrl, input.clearVideo ? "x" : undefined].filter(Boolean).length > 1) {
     return opFail("invalid_input", "Pass only one of videoPath, videoUrl, clearVideo.");
@@ -267,13 +276,10 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
   // visibility it saw; a slow list read after it could put back a visibility
   // changed on the web meanwhile). The game's own tags are matched afterwards
   // in memory (matchTags). Looked up once per call: the re-reads of this run
-  // (after the user's Run, after the uploads) call runUpdate again with the
-  // same input and reuse the answer, so a list that fails for a moment cannot
-  // change the plan.
+  // (after the user's Run, after the uploads) are handed this lookup
+  // (`known`), so a list that fails for a moment cannot change the plan.
   const given = input.tags;
-  const tagLookup = given
-    ? await oncePerCall(input, "tagLookup", async () => lookUpTags(given, await readOfficialTags()))
-    : null;
+  const tagLookup = given ? known?.tagLookup ?? (await lookUpTags(given, await readOfficialTags())) : null;
 
   const owned = await loadOwnedVerse(verseId, token);
   if (!owned.ok) return owned;
@@ -287,7 +293,7 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
   const warnings: string[] = [];
   // What the server's lists could not tell; no confirmation is needed for these.
   const notices: string[] = [];
-  // The tags as the web would save them (publishInfo resolveUserTags).
+  // The tags as the web would save them (publishInfo lookUpTags + matchTags).
   let tags: string[] | undefined;
   let tagsMatched: Array<{ from: string; to: string }> = [];
   if (given && tagLookup) {
@@ -296,7 +302,7 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     notices.push(...resolved.notices);
     if (!resolved.ok) {
       const tagOptions = tagOptionsOf(official);
-      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.unsure), {
+      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions), {
         rejectedTags: resolved.rejected,
         tagOptions,
         notices: resolved.notices,
@@ -371,7 +377,7 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     probe.plan = plan;
     return PROBED;
   }
-  const again = rereadWith((pr) => runUpdate(input, projectDir, verseId, token, undefined, pr));
+  const again = rereadWith((pr) => runUpdate(input, projectDir, verseId, token, undefined, pr, { tagLookup }));
   const gate = await planGate(plan, input.planId, {
     action: "update" as const,
     verseId,
@@ -403,16 +409,21 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     const bytes = colorPlan.source.kind === "file" && input.thumbnailPath ? gate.files.thumbnailPath : undefined;
     colorRead = await readThemeColors(colorPlan.source, bytes);
   }
-  if (input.thumbnailPath || input.videoPath || colorPlan) {
+  const uploaded = !!(input.thumbnailPath || input.videoPath);
+  if (uploaded || colorPlan) {
     // The uploads and the color read took time (a video up to 10 MiB), and
     // the body re-sends the visibility read before them: read the game once
     // more right before the write, so a game set to Private on the web
     // meanwhile is not put back. (Before the uploaded URLs and colors go into
-    // the body: the plan holds the body as previewed.)
-    const still = await planStillHolds(plan, again, gate);
+    // the body: the plan holds the body as previewed.) A refusal mentions an
+    // uploaded file only when one was uploaded.
+    const still = await planStillHolds(plan, again, gate, { uploaded, host });
     if (!isApproved(still)) return still;
     Object.assign(body, uploadedUrls);
   }
+  // The waits above (up to ~35 s for the colors) can outlast the host's tool
+  // timeout: a call it has already given up on must not write.
+  if (isCancelledNow(host)) return cancelledWhileWaiting(uploaded);
   if (colorPlan && colorRead) {
     if (colorRead.ok) {
       body.colors = colorRead.colors;

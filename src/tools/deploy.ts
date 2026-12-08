@@ -41,12 +41,15 @@ import {
   readThemeColors,
   rejectedTagsHint,
   officialTagsNotice,
-  oncePerCall,
+  lookUpTags,
+  matchTags,
+  type OfficialTags,
+  type ReleaseTypeOptions,
+  type TagLookup,
   releaseTypeFallbackNotice,
   reservedTags,
   themeColorStandInWarning,
   RELEASE_NOTE_TYPES,
-  resolveUserTags,
   tagOptionsOf,
   themeColorFailedWarning,
   themeColorPlaceholder,
@@ -196,7 +199,7 @@ export const deployInputSchema = checkpointInputSchema
       .max(WEB_PUBLISH_FORM.TAGS_MAX)
       .optional()
       .describe(
-        "User tags (1–5, no `__` prefix). First deploy needs at least one; update keeps the current user tags when omitted. Prefer existing tags (dryRun lists them as tagOptions); one that matches an existing tag in another letter case is sent with the existing spelling. A new tag: ≤15 letters, digits or spaces, as on the web.",
+        "User tags (1–5, no `__` prefix). First deploy needs at least one; update keeps the current user tags when omitted. Prefer existing tags (dryRun lists them as tagOptions); one that matches an existing tag in another letter case is sent with the existing spelling. A new tag the web could not type (over 15 characters, characters other than letters, digits and spaces) is still sent, with a notice.",
       ),
     allowRemix: z.boolean().optional(),
     isMobileSupported: z.boolean().optional(),
@@ -390,9 +393,13 @@ export interface PublishFields {
    * current one. Left out otherwise (a new cover while a video stays, nothing
    * shown changed, the cover or video changed on the web during the build)
    * and when the read fails. On an update the server then keeps the stored
-   * colors (g2-sync saves the update DTO spread over the current row), as
-   * with the web; a first deploy is created without them. A string is a
-   * dryRun placeholder.
+   * colors (g2-sync saves the update DTO spread over the current row). The
+   * web's update paths leave `colors` out the same way when they have none:
+   * the editor's publish dialog goes through updateGame, which sends
+   * `colors` only when set (verse8-vibe services/api.ts), and the General tab
+   * likewise. Only the web's first publish (publishGame) sends `colors: null`;
+   * a first deploy here is created without them. A string is a dryRun
+   * placeholder.
    */
   colors?: ThemeColors | string;
 }
@@ -1080,6 +1087,8 @@ export async function runDeploy(
   serverCwd: string = process.cwd(),
   host?: ConfirmHost,
   probe?: PlanProbe,
+  /** What the first pass of this call already read; the re-read after the user's Run reuses it. */
+  known?: { releaseTypeOptions: ReleaseTypeOptions; officialTags: OfficialTags | null; tagLookup: TagLookup | null },
 ): Promise<DeployResult> {
   const cwd = path.resolve(input.projectDir ?? serverCwd);
   const warnings: string[] = [];
@@ -1211,12 +1220,12 @@ export async function runDeploy(
   // The tag list is read only where it is used: shown (dryRun, the missing
   // answer) or matched against (given tags).
   const wantTagList = input.dryRun || missing.length > 0 || input.tags !== undefined;
-  // Read once per call: the re-read after the user's Run (confirmGate) runs
-  // this function again with the same input and reuses the answer.
-  const [releaseTypeOptions, officialTags] = await Promise.all([
-    readReleaseTypeOptions(),
-    wantTagList ? oncePerCall(input, "officialTags", readOfficialTags) : Promise.resolve(null),
-  ]);
+  // Read once per call: the re-read after the user's Run (confirmGate) is
+  // handed these answers (`known`) instead of asking the lists again, so a
+  // list that fails for a moment cannot change what the user confirmed.
+  const [releaseTypeOptions, officialTags] = known
+    ? [known.releaseTypeOptions, known.officialTags]
+    : await Promise.all([readReleaseTypeOptions(), wantTagList ? readOfficialTags() : Promise.resolve(null)]);
   const tagOptions = officialTags ? tagOptionsOf(officialTags) : null;
   // List fallbacks are notices, not warnings: they say nothing about the
   // listing, so they must not make the agent stop to confirm an update.
@@ -1232,7 +1241,7 @@ export async function runDeploy(
     return fail(
       "validate",
       "invalid_input",
-      `${mode === "first" ? "First deploy" : "Update"} of ${verseId} requires: ${missing.join(", ")} (same fields as the web publish dialog). Do not ask the user for them — draft every missing value from the project: title/description from the game itself, tags from tagOptions where one fits (a new tag: ≤15 letters, digits or spaces), release note from suggestedReleaseNote (types from releaseNoteTypeOptions), cover via image_asset_generate from the game's theme (pass the result as imageUrl, or download it and pass thumbnailPath). Values the user already gave are used as-is. Then re-run dryRun. ${mode === "first" ? "First deploy: show the user that one dryRun result and deploy after they approve (they may swap the cover or title there); skip the confirmation only if they said to deploy without asking." : "Update: deploy right away without a confirmation step and report playUrl + the release note; confirm first only if the user asked to see it before publishing or the dryRun returns warnings (notices need no confirmation)."}`,
+      `${mode === "first" ? "First deploy" : "Update"} of ${verseId} requires: ${missing.join(", ")} (same fields as the web publish dialog). Do not ask the user for them — draft every missing value from the project: title/description from the game itself, tags from tagOptions where one fits (a new tag ideally ≤15 letters, digits or spaces, as the web can type), release note from suggestedReleaseNote (types from releaseNoteTypeOptions), cover via image_asset_generate from the game's theme (pass the result as imageUrl, or download it and pass thumbnailPath). Values the user already gave are used as-is. Then re-run dryRun. ${mode === "first" ? "First deploy: show the user that one dryRun result and deploy after they approve (they may swap the cover or title there); skip the confirmation only if they said to deploy without asking." : "Update: deploy right away without a confirmation step and report playUrl + the release note; confirm first only if the user asked to see it before publishing or the dryRun returns warnings (notices need no confirmation)."}`,
       { mode, missing, suggestedReleaseNote, releaseNoteTypeOptions: releaseTypeOptions.types, tagOptions, notices },
     );
   }
@@ -1248,16 +1257,18 @@ export async function runDeploy(
   // The user tags as the web would send them: existing spellings, and only
   // new tags the web lets a creator type. Omitted on an update = keep the
   // current ones untouched (buildPublishTags).
+  // The same two steps as verse8_verse update (publishInfo lookUpTags, then
+  // matchTags in memory); the lookup is the part a re-read reuses.
   let userTags: string[] | undefined;
   let tagsMatched: Array<{ from: string; to: string }> = [];
-  if (input.tags) {
-    const given = input.tags;
-    const resolved = await oncePerCall(input, "tags", () =>
-      resolveUserTags(given, existing?.tag ?? [], officialTags ?? { names: null, reason: "not read" }),
-    );
+  const tagLookup = input.tags
+    ? known?.tagLookup ?? (await lookUpTags(input.tags, officialTags ?? { names: null, reason: "not read" }, existing?.tag ?? []))
+    : null;
+  if (input.tags && tagLookup) {
+    const resolved = matchTags(input.tags, existing?.tag ?? [], tagLookup);
     notices.push(...resolved.notices);
     if (!resolved.ok) {
-      return fail("validate", "invalid_input", rejectedTagsHint(resolved.rejected, tagOptions, resolved.unsure), {
+      return fail("validate", "invalid_input", rejectedTagsHint(resolved.rejected, tagOptions), {
         rejectedTags: resolved.rejected,
         tagOptions,
         notices,
@@ -1351,7 +1362,7 @@ export async function runDeploy(
   // changed on the web while the prompt was open ends the deploy here.
   const confirmed = await confirmGate(visibilityPlan, host, {
     ask: !input.dryRun,
-    reread: rereadWith((pr) => runDeploy(input, serverCwd, undefined, pr)),
+    reread: rereadWith((pr) => runDeploy(input, serverCwd, undefined, pr, { releaseTypeOptions, officialTags, tagLookup })),
   });
   if (!isConfirmed(confirmed)) {
     // The refusal happened at the confirmation, whatever step of the second
