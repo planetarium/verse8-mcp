@@ -12,6 +12,7 @@ import { isSafeAbsPath } from "../util/safePath.js";
 import {
   checkPlan,
   isApproved,
+  isCancelledNow,
   opFail,
   planGate,
   planIdField,
@@ -19,34 +20,39 @@ import {
   type OpFail,
   type Plan,
 } from "./creatorOps.js";
-import { buildWebEditorLink, deriveProjectPathFromOrigin } from "./preview.js";
+import { buildWebEditorLink } from "./preview.js";
 
 /**
  * `verse8_upload_project` — upload a local game folder as a NEW Verse8
- * project, the way the web editor's project import does (agent8 backend
- * `POST /api/upload-project-stream`: a newline-delimited body, a header line
- * `{title, projectRepo}` and then one `{path, content, encoding}` line per
- * file; the answer is one JSON object `{project: {id, name, path}, commit}`
- * whose `path` is GitLab's `path_with_namespace`). The project is created
- * with the files as its first commit on `develop`; verse8_open_project then
- * clones it onto this machine.
+ * project, the way the web editor's project import does.
  *
- * The agent picks the folder, so what goes out is decided here, not by it:
+ * The backend contract, read in agent8 develop 34bb5d62:
+ *  - apps/backend/src/routes/upload.ts `POST /upload-project-stream`: the
+ *    raw body is read as newline-delimited JSON (the Content-Type is not
+ *    checked; the web sends application/x-ndjson, apps/frontend
+ *    src/lib/api/agent8.ts uploadProjectStream): a header line
+ *    `{title, projectRepo}`, then one `{path, content, encoding}` line per
+ *    file. The answer is one JSON object `{project: {id, name, path, …},
+ *    commit: {id}}` (`c.json`), `path` being GitLab's
+ *    `path_with_namespace`. The files are committed to `develop`
+ *    (commitFilesStreaming's branch), which verse8_open_project clones.
+ *  - Before the project is created: the auth middleware's 401 / 402
+ *    ("Insufficient credit") / 403 (apps/backend/src/middleware/auth.ts
+ *    withV8AuthUser, text bodies), the header 400s, and a 503 "GitLab
+ *    service is not enabled". After: a 413 "Upload is too large" or a 400
+ *    "Upload is malformed" while the commit is written, and a 500.
+ *  - The credit is checked (it must be above 0), not spent: the route calls
+ *    no consumeUserCredit.
+ *  - A repository name the account already uses gets a suffix
+ *    (lib/gitlab/service.ts createProject → _createProjectUniquely,
+ *    lib/gitlab/utils.ts uniqueProjectName).
  *
- *  - a source folder that is, or sits inside, a secret or history folder
- *    (`.git`, `.verse8`, `.ssh`, … or the Verse8 config folder) is refused;
- *  - inside it, secret files, dependencies, build output and repository
- *    history are always left out (UPLOAD_EXCLUDED_DIRS / excludedFile), and
- *    the preview shows what was left out and why;
- *  - links inside it are never followed (a symbolic link or a Windows
- *    junction is left out and listed), the source folder may not be one, and
- *    a file is read only when the opened file is still the regular file that
- *    was examined;
- *  - it runs only with the planId of its own preview, after the user chose
- *    Run in the host's own prompt (RUN_RULES `verse8_upload_project.upload`);
- *  - one plan creates at most one project (the upload record, below).
- *
- * The local folder is never written to.
+ * The agent picks the folder, so what goes out is decided here, not by it
+ * (INV-18): which folders may be a source at all, what inside one is always
+ * left out, that links are never followed, that it runs only with the
+ * planId of its own preview after the user chose Run in the host's prompt,
+ * and that one plan creates at most one project (the upload record, below).
+ * The local folder is never written to, and no program is run in it.
  */
 
 // ── input ──
@@ -75,16 +81,15 @@ export type UploadProjectInput = z.infer<typeof uploadProjectInputSchema>;
 // ── limits ──
 
 /**
- * The request the web editor refuses to send (agent8 frontend
- * MAX_PROJECT_UPLOAD_BODY_MB = 95, times 1024 × 1024): the edge in front of
- * the backend caps the request body, and an upload over it reaches nothing
- * that could answer. Counted on the bytes that go out, JSON escaping and
- * base64 included. The backend's own limits (UPLOAD_MAX_CONTENT_BYTES /
- * UPLOAD_MAX_FILE_COUNT) are unset — unbounded — unless an environment sets
- * them; a refusal from them is reported as an unknown outcome (below).
+ * The request the web editor refuses to send (agent8 apps/frontend
+ * src/utils/constants.ts MAX_PROJECT_UPLOAD_BODY_MB = 95, times 1024 × 1024):
+ * the edge in front of the backend caps the request body. Counted on the
+ * bytes that go out, JSON escaping and base64 included. The backend's own
+ * limits (upload.ts uploadLimitsFrom: UPLOAD_MAX_CONTENT_BYTES /
+ * UPLOAD_MAX_FILE_COUNT) are unbounded unless an environment sets them.
  */
 export const MAX_UPLOAD_REQUEST_BYTES = 95 * 1024 * 1024;
-/** Past this many files the folder is not a game folder (a home folder, a drive): the scan stops. */
+/** Past this many files the folder is not a game folder: the scan stops. */
 export const MAX_UPLOAD_FILES = 20_000;
 /** Past this many entries seen (files, folders, left-out entries) the scan stops too. */
 export const MAX_UPLOAD_ENTRIES = 100_000;
@@ -108,9 +113,9 @@ export type ExcludeReason =
   | "unreadable";
 
 const REASON_TEXT: Record<ExcludeReason, string> = {
-  secret: "may hold secret values (keys, tokens, passwords)",
+  secret: "a file or folder with a known secret name, or install settings holding a login (keys, tokens, passwords)",
   dependencies: "installed dependencies (reinstalled from the package files)",
-  build_output: "build output (made again by the build)",
+  build_output: "build output next to a package.json or at the top (made again by the build)",
   repository_history: "version-control history (the new project starts its own)",
   cache: "tool cache",
   system_file: "operating-system file",
@@ -119,7 +124,11 @@ const REASON_TEXT: Record<ExcludeReason, string> = {
   unreadable: "could not be read",
 };
 
-/** Folder names (any depth, any letter case) that are left out whole. */
+/**
+ * Folder names (any letter case) that are left out whole. Build output
+ * only at the top of the source folder or right next to a package.json
+ * (a game's own `src/build/` is source); everything else at any depth.
+ */
 export const UPLOAD_EXCLUDED_DIRS: Readonly<Record<string, ExcludeReason>> = {
   ".git": "repository_history",
   ".hg": "repository_history",
@@ -128,7 +137,6 @@ export const UPLOAD_EXCLUDED_DIRS: Readonly<Record<string, ExcludeReason>> = {
   bower_components: "dependencies",
   jspm_packages: "dependencies",
   ".pnpm-store": "dependencies",
-  ".yarn": "dependencies",
   ".venv": "dependencies",
   venv: "dependencies",
   dist: "build_output",
@@ -149,12 +157,20 @@ export const UPLOAD_EXCLUDED_DIRS: Readonly<Record<string, ExcludeReason>> = {
   ".verse8": "secret",
   ".ssh": "secret",
   ".aws": "secret",
+  ".azure": "secret",
   ".gnupg": "secret",
   ".docker": "secret",
   ".kube": "secret",
+  ".terraform.d": "secret",
   // A folder named `.env` (a virtualenv, or a folder of env files).
   ".env": "secret",
 };
+
+/** Inside a `.yarn` folder: what Yarn makes on install. releases / plugins / sdks are the project's own and go up. */
+const YARN_GENERATED_DIRS = new Set(["cache", "unplugged"]);
+const YARN_GENERATED_FILES = new Set(["install-state.gz", "build-state.yml"]);
+/** Folders under a `.config` folder that hold credentials. */
+const CONFIG_SECRET_DIRS = new Set(["gcloud", "gh", "verse8"]);
 
 /**
  * Folders that are never a source folder nor inside one: they hold secrets
@@ -168,9 +184,6 @@ const NEVER_SOURCE_DIRS = new Set(
 );
 
 const SECRET_FILE_NAMES = new Set([
-  ".npmrc",
-  ".yarnrc",
-  ".yarnrc.yml",
   ".netrc",
   "_netrc",
   ".git-credentials",
@@ -178,27 +191,39 @@ const SECRET_FILE_NAMES = new Set([
   ".pgpass",
   ".htpasswd",
   ".dev.vars",
+  "credentials",
   "credentials.json",
+  "credentials.toml",
   "secrets.json",
+  "client_secret.json",
 ]);
-const SECRET_FILE_EXTS = new Set([".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".env"]);
+/** Key and secret extensions, wherever they stand in the name (`server.pem.bak` too). */
+const SECRET_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "env", "tfvars", "tfstate"]);
+const SECRET_NAME_RE = /(service[-_]?account|firebase-adminsdk|client_secret).*\.json$/;
 const SYSTEM_FILE_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
+/** Install settings: uploaded unless they hold a login line. */
+export const INSTALL_SETTING_FILES = new Set([".npmrc", ".yarnrc", ".yarnrc.yml"]);
+const INSTALL_AUTH_RE = /(_authtoken|_auth\b|_password|\bpassword\b|npmauthtoken|npmauthident|npmalwaysauth|\busername\s*=)/i;
+
+/** A name as Windows compares it: trailing dots and spaces are dropped. */
+const winName = (n: string): string => n.toLowerCase().replace(/[. ]+$/, "") || n.toLowerCase();
 
 /** Why a file of this name is always left out, or null when it is uploaded. Names compare in lower case. */
 export function excludedFile(name: string): ExcludeReason | null {
-  const n = name.toLowerCase();
+  const n = winName(name);
   // `.env`, `.env.local`, `.envrc`, `.env_local`, `.env.example`: all of them.
   if (n.startsWith(".env")) return "secret";
   if (SECRET_FILE_NAMES.has(n)) return "secret";
   if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(n)) return "secret";
-  if (SECRET_FILE_EXTS.has(path.extname(n))) return "secret";
+  if (SECRET_NAME_RE.test(n)) return "secret";
+  if (n.split(".").slice(1).some((ext) => SECRET_EXTS.has(ext))) return "secret";
   if (SYSTEM_FILE_NAMES.has(n)) return "system_file";
   if (n === ".eslintcache") return "cache";
   return null;
 }
 
 export function excludedDir(name: string): ExcludeReason | null {
-  const n = name.toLowerCase();
+  const n = winName(name);
   return Object.prototype.hasOwnProperty.call(UPLOAD_EXCLUDED_DIRS, n) ? UPLOAD_EXCLUDED_DIRS[n] : null;
 }
 
@@ -207,28 +232,47 @@ function verse8ConfigDir(): string {
   return path.dirname(getConfigTokenPath());
 }
 
-const samePath = (a: string, b: string): boolean =>
-  process.platform === "win32" || process.platform === "darwin" ? a.toLowerCase() === b.toLowerCase() : a === b;
+function realOr(p: string): string {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
 
+const caseless = process.platform === "win32" || process.platform === "darwin";
+const samePath = (a: string, b: string): boolean => (caseless ? a.toLowerCase() === b.toLowerCase() : a === b);
+
+/** Whether `child` is `parent` or inside it. */
 function isInside(child: string, parent: string): boolean {
-  const rel = path.relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)) || samePath(child, parent);
+  const c = caseless ? child.toLowerCase() : child;
+  const p = caseless ? parent.toLowerCase() : parent;
+  const rel = path.relative(p, c);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 /**
  * INV-18: Uploading a local folder sends only what the preview listed.
- * Why `sourceDir` may not be uploaded at all, or null. Every component of
- * the path is checked, so `<project>/.git`, `<project>/.git/hooks`,
- * `~/.ssh` and the Verse8 config folder are refused however they are named.
+ * Why `sourceDir` may not be uploaded at all, or null. It is judged by its
+ * real path (links, junctions and Windows short names resolved), every
+ * component compared as Windows compares names: `<project>/.git`,
+ * `<project>/.git./hooks`, a junction into `.git`, `~/.ssh`, the Verse8
+ * config folder, the home folder, any folder above it, and a drive or
+ * filesystem root are refused.
  */
-export function refusedSource(sourceDir: string): string | null {
-  const parts = path.resolve(sourceDir).split(/[\\/]+/).filter((p) => p.length > 0);
-  for (const p of parts) {
-    if (NEVER_SOURCE_DIRS.has(p.toLowerCase())) {
-      return `it is, or sits inside, a \`${p}\` folder, which holds ${UPLOAD_EXCLUDED_DIRS[p.toLowerCase()] === "repository_history" ? "repository history (and, in a clone, the token in its origin URL)" : "secret values"}`;
+export function refusedSource(sourceDir: string, home: string = os.homedir()): string | null {
+  const real = realOr(sourceDir);
+  for (const candidate of [path.resolve(sourceDir), real]) {
+    for (const p of candidate.split(/[\\/]+/).filter((x) => x.length > 0)) {
+      const n = winName(p);
+      if (NEVER_SOURCE_DIRS.has(n)) {
+        return `it is, or sits inside, a \`${p}\` folder, which holds ${UPLOAD_EXCLUDED_DIRS[n] === "repository_history" ? "repository history (and, in a clone, the token in its origin URL)" : "secret values"}`;
+      }
     }
   }
-  if (isInside(path.resolve(sourceDir), verse8ConfigDir())) return "it is, or sits inside, the Verse8 config folder (the login token and the upload record)";
+  if (isInside(real, realOr(verse8ConfigDir()))) return "it is, or sits inside, the Verse8 config folder (the login token and the upload record)";
+  if (path.parse(real).root.length > 0 && samePath(path.parse(real).root.replace(/[\\/]+$/, ""), real.replace(/[\\/]+$/, ""))) return "it is the root of a drive or filesystem";
+  if (isInside(realOr(home), real)) return "it is the home folder, or a folder above it";
   return null;
 }
 
@@ -238,8 +282,9 @@ interface Candidate {
   rel: string;
   abs: string;
   size: number;
-  dev: number;
-  ino: number;
+  dev: bigint;
+  ino: bigint;
+  installSettings: boolean;
 }
 
 export interface Excluded {
@@ -255,16 +300,26 @@ interface UploadLine {
 
 interface Scanned {
   sourceDir: string;
-  lines: UploadLine[];
+  /** The file contents, only when the scan was asked to keep them (the one that is sent). */
+  lines: UploadLine[] | null;
   /** path, encoding, size, sha256 of each uploaded file, in upload order. */
   manifest: Array<[string, string, number, string]>;
   rawBytes: number;
-  /** Bytes of the request body these lines make (header excluded). */
+  /** Bytes of the request body the file lines make (the header excluded). */
   lineBytes: number;
   excluded: Excluded[];
+  /** Install-settings files left out because they hold a login line. */
+  installSettingsLeftOut: string[];
 }
 
 const posixRel = (rel: string): string => rel.split(path.sep).join("/");
+const isRegularFile = (p: string): boolean => {
+  try {
+    return fs.lstatSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
 
 /**
  * Every file under `root` that would be uploaded, and everything left out.
@@ -275,7 +330,12 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFa
   const files: Candidate[] = [];
   const excluded: Excluded[] = [];
   const stack: string[] = [""];
-  const config = verse8ConfigDir();
+  let config: fs.BigIntStats | null = null;
+  try {
+    config = fs.statSync(verse8ConfigDir(), { bigint: true });
+  } catch {
+    /* no config folder */
+  }
   let seen = 0;
   const tooMany = (what: string): OpFail =>
     opFail(
@@ -292,13 +352,16 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFa
       excluded.push({ path: `${posixRel(relDir)}/`, reason: "unreadable" });
       continue;
     }
+    const parentName = winName(path.basename(relDir));
+    const besidePackage = relDir === "" || isRegularFile(path.join(root, relDir, "package.json"));
     for (const name of names) {
       if (++seen > MAX_UPLOAD_ENTRIES) return tooMany(`${MAX_UPLOAD_ENTRIES} entries`);
       const rel = relDir === "" ? name : path.join(relDir, name);
       const abs = path.join(root, rel);
-      let st: fs.Stats;
+      const n = winName(name);
+      let st: fs.BigIntStats;
       try {
-        st = fs.lstatSync(abs);
+        st = fs.lstatSync(abs, { bigint: true });
       } catch {
         excluded.push({ path: posixRel(rel), reason: "unreadable" });
         continue;
@@ -310,13 +373,19 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFa
         continue;
       }
       if (st.isDirectory()) {
-        const why = excludedDir(name) ?? (samePath(abs, config) ? "secret" : null);
+        let why = excludedDir(name);
+        if (why === "build_output" && !besidePackage) why = null;
+        if (!why && parentName === ".yarn" && YARN_GENERATED_DIRS.has(n)) why = "dependencies";
+        if (!why && parentName === ".config" && CONFIG_SECRET_DIRS.has(n)) why = "secret";
+        if (!why && parentName === ".cargo" && n === "registry") why = "dependencies";
+        if (!why && config && st.dev === config.dev && st.ino === config.ino) why = "secret";
         if (why) excluded.push({ path: `${posixRel(rel)}/`, reason: why });
         else stack.push(rel);
         continue;
       }
       // `.git` as a file (a worktree or submodule pointer) is history too.
-      const why = name.toLowerCase() === ".git" ? "repository_history" : excludedFile(name);
+      let why: ExcludeReason | null = n === ".git" ? "repository_history" : excludedFile(name);
+      if (!why && parentName === ".yarn" && YARN_GENERATED_FILES.has(n)) why = "cache";
       if (why) {
         excluded.push({ path: posixRel(rel), reason: why });
         continue;
@@ -325,12 +394,11 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFa
         excluded.push({ path: posixRel(rel), reason: "not_regular_file" });
         continue;
       }
-      files.push({ rel: posixRel(rel), abs, size: st.size, dev: st.dev, ino: st.ino });
+      files.push({ rel: posixRel(rel), abs, size: Number(st.size), dev: st.dev, ino: st.ino, installSettings: INSTALL_SETTING_FILES.has(n) });
       if (files.length > MAX_UPLOAD_FILES) return tooMany(`${MAX_UPLOAD_FILES} files`);
     }
   }
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
-  excluded.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return { files, excluded };
 }
 
@@ -343,7 +411,7 @@ function readExamined(c: Candidate): Buffer | null {
   let fd: number | undefined;
   try {
     fd = fs.openSync(c.abs, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    const st = fs.fstatSync(fd);
+    const st = fs.fstatSync(fd, { bigint: true });
     if (!st.isFile() || st.dev !== c.dev || st.ino !== c.ino) return null;
     return fs.readFileSync(fd);
   } catch {
@@ -374,13 +442,21 @@ function toLine(rel: string, bytes: Buffer): UploadLine {
 }
 
 const sha256 = (b: string | Buffer): string => createHash("sha256").update(b).digest("hex");
-const mb = (n: number): string => `${(n / 1024 / 1024).toFixed(1)} MB`;
+/** A size people read: B, KB or MB. */
+export function size(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
 const lineOf = (l: UploadLine): string => `${JSON.stringify(l)}\n`;
 const headerOf = (title: string, projectRepo: string): string => `${JSON.stringify({ title, projectRepo })}\n`;
 
-function scan(sourceDir: string): Scanned | OpFail {
-  const refused = refusedSource(sourceDir);
-  if (refused) return opFail("invalid_input", `Nothing was uploaded: ${sourceDir} is never uploaded — ${refused}. Pass the game's own folder.`);
+/**
+ * The folder's upload: what is sent and what is left out. `keep` holds the
+ * file contents for sending; without it only their hashes and sizes are
+ * kept (a preview, or the first reading of a run).
+ */
+function scan(sourceDir: string, keep: boolean): Scanned | OpFail {
   let st: fs.Stats;
   try {
     st = fs.lstatSync(sourceDir);
@@ -391,18 +467,24 @@ function scan(sourceDir: string): Scanned | OpFail {
     return opFail("invalid_input", `Nothing was uploaded: ${sourceDir} is a link (symbolic link or junction), and links are not followed. Pass the folder it points to.`);
   }
   if (!st.isDirectory()) return opFail("invalid_input", `Nothing was uploaded: ${sourceDir} is not a folder.`);
+  const refused = refusedSource(sourceDir);
+  if (refused) return opFail("invalid_input", `Nothing was uploaded: ${sourceDir} is never uploaded — ${refused}. Pass the game's own folder.`);
+  // The walk and the plan use the real path, so a junction or short name
+  // above it cannot make one folder look like two.
+  const real = realOr(sourceDir);
 
-  const walked = walk(sourceDir);
+  const walked = walk(real);
   if ("ok" in walked) return walked;
   const { files, excluded } = walked;
 
   // Raw sizes first: the request is never smaller than the content it
   // carries, so a folder over the limit here is refused without reading it.
   const raw = files.reduce((n, f) => n + f.size, 0);
-  if (raw >= MAX_UPLOAD_REQUEST_BYTES) return tooLarge(sourceDir, raw, files, excluded);
+  if (raw >= MAX_UPLOAD_REQUEST_BYTES) return tooLarge(real, raw, files, excluded);
 
-  const lines: UploadLine[] = [];
+  const lines: UploadLine[] | null = keep ? [] : null;
   const manifest: Scanned["manifest"] = [];
+  const installSettingsLeftOut: string[] = [];
   let rawBytes = 0;
   let lineBytes = 0;
   for (const f of files) {
@@ -411,34 +493,49 @@ function scan(sourceDir: string): Scanned | OpFail {
       excluded.push({ path: f.rel, reason: "unreadable" });
       continue;
     }
+    if (f.installSettings && INSTALL_AUTH_RE.test(bytes.toString("utf8"))) {
+      excluded.push({ path: f.rel, reason: "secret" });
+      installSettingsLeftOut.push(f.rel);
+      continue;
+    }
     const line = toLine(f.rel, bytes);
-    lines.push(line);
+    lines?.push(line);
     manifest.push([f.rel, line.encoding, bytes.length, sha256(bytes)]);
     rawBytes += bytes.length;
     lineBytes += Buffer.byteLength(lineOf(line), "utf8");
   }
   excluded.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { sourceDir, lines, manifest, rawBytes, lineBytes, excluded };
+  return { sourceDir: real, lines, manifest, rawBytes, lineBytes, excluded, installSettingsLeftOut };
 }
 
 function tooLarge(sourceDir: string, bytes: number, files: Array<{ rel: string; size: number }>, excluded: Excluded[], request = false): OpFail {
   const largest = [...files].sort((a, b) => b.size - a.size).slice(0, 10).map((f) => ({ path: f.rel, bytes: f.size }));
   return opFail(
     "upload_too_large",
-    `Nothing was uploaded: the ${request ? "request (base64 and JSON escaping included)" : "files"} from ${sourceDir} come to ${mb(bytes)}, and an import must stay under ${mb(MAX_UPLOAD_REQUEST_BYTES)} (the web import's limit). Show the largest files to the user; they can move large assets out of the folder, or upload them later with verse8_upload_asset.`,
+    `Nothing was uploaded: the ${request ? "request (base64 and JSON escaping included)" : "files"} from ${sourceDir} come to ${size(bytes)}, and an import must stay under ${size(MAX_UPLOAD_REQUEST_BYTES)} (the web import's limit). Show the largest files to the user; they can move large assets out of the folder, or upload them later with verse8_upload_asset.`,
     { bytes, limitBytes: MAX_UPLOAD_REQUEST_BYTES, largest, excludedCount: excluded.length },
   );
 }
 
 /**
- * The repository name the web import makes from a title (agent8 Chat.ready
- * projectRepoFor), cut to 60 characters. A name the account already uses is
- * made unique by the backend (agent8 GitlabService createProject escalates
- * on a clash).
+ * GitLab's reserved project names (a project path that would clash with a
+ * route under it). The backend escalates only on a duplicate name
+ * (isDuplicateNameError), so one of these would fail the import.
  */
-export function projectRepoFor(title: string): string {
-  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project";
-  return slug.slice(0, 60).replace(/-$/, "") || "project";
+const GITLAB_RESERVED_PROJECT_NAMES = new Set(["-", "badges", "blame", "blob", "builds", "commits", "create", "create_dir", "edit", "environments", "files", "find_file", "new", "preview", "raw", "refs", "tree", "update", "upload", "wikis"]);
+
+const slugOf = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60).replace(/-$/, "");
+
+/**
+ * The repository name the web import makes from a title (agent8 Chat.ready
+ * projectRepoFor), cut to 60 characters. A title with no ASCII letter or
+ * digit (a Korean title) takes the folder's name instead of the web's
+ * "project", and a GitLab reserved name gets `-game`. A name the account
+ * already uses gets a suffix from the backend.
+ */
+export function projectRepoFor(title: string, folderName = ""): string {
+  const slug = slugOf(title) || slugOf(folderName) || "project";
+  return GITLAB_RESERVED_PROJECT_NAMES.has(slug) ? `${slug}-game` : slug;
 }
 
 /** The request body: a header line, then one line per file, in one buffer. */
@@ -446,59 +543,146 @@ function requestBody(title: string, projectRepo: string, s: Scanned): Buffer {
   const head = headerOf(title, projectRepo);
   const out = Buffer.allocUnsafe(Buffer.byteLength(head, "utf8") + s.lineBytes);
   let at = out.write(head, 0, "utf8");
-  for (const l of s.lines) at += out.write(lineOf(l), at, "utf8");
+  for (const l of s.lines ?? []) at += out.write(lineOf(l), at, "utf8");
   return out;
 }
 
 const requestBytesOf = (title: string, projectRepo: string, s: Scanned): number => Buffer.byteLength(headerOf(title, projectRepo), "utf8") + s.lineBytes;
 
+// ── is it already a Verse8 project? (no program is run in the folder) ──
+
+/** The gitlab.verse8.io project path of an origin URL, never the URL (it can hold a token). */
+function verse8PathOf(url: string): string | null {
+  let host = "";
+  let p = "";
+  const ssh = /^[^@\s]+@([^:\s]+):(.+)$/.exec(url);
+  if (ssh) {
+    host = ssh[1];
+    p = ssh[2];
+  } else {
+    try {
+      const u = new URL(url);
+      host = u.hostname;
+      p = u.pathname;
+    } catch {
+      return null;
+    }
+  }
+  if (host.toLowerCase() !== "gitlab.verse8.io") return null;
+  const clean = p.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
+  return /^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)+$/.test(clean) ? clean : null;
+}
+
+/** The origin of `<dir>/.git/config`, read as a file: `.git` and the config must be a real folder and a regular file, never links. */
+function originOf(dir: string): string | null {
+  try {
+    if (!fs.lstatSync(path.join(dir, ".git")).isDirectory()) return null;
+    const cfg = path.join(dir, ".git", "config");
+    if (!fs.lstatSync(cfg).isFile()) return null;
+    let inOrigin = false;
+    for (const line of fs.readFileSync(cfg, "utf8").split(/\r?\n/)) {
+      const section = /^\s*\[(.+?)\]\s*$/.exec(line);
+      if (section) {
+        inOrigin = /^remote\s+"origin"$/i.test(section[1].trim());
+        continue;
+      }
+      const kv = inOrigin ? /^\s*url\s*=\s*(.+?)\s*$/i.exec(line) : null;
+      if (kv) return verse8PathOf(kv[1].replace(/^"|"$/g, ""));
+    }
+  } catch {
+    /* not a readable clone */
+  }
+  return null;
+}
+
+/**
+ * Whether the folder is a Verse8 project or inside one, in words, or null.
+ * Looks for `.verse8/` or a gitlab.verse8.io origin in `.git/config` in the
+ * folder and every folder above it. git is not run: a folder from
+ * elsewhere could carry its own `git` program or config.
+ */
+export function verse8ProjectOf(sourceDir: string): string | null {
+  for (let dir = sourceDir; ; ) {
+    const project = originOf(dir);
+    let marker = false;
+    try {
+      marker = fs.lstatSync(path.join(dir, ".verse8")).isDirectory();
+    } catch {
+      /* none */
+    }
+    if (project || marker) {
+      const what = project ? `${project}` : "it has a .verse8 folder";
+      return samePath(dir, sourceDir) ? `is a Verse8 project: ${what}` : `is inside the Verse8 project at ${dir}: ${what}`;
+    }
+    const up = path.dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+}
+
 // ── the upload record: one plan, at most one project ──
 //
 // A run sends a request that creates a project on the server, so running
-// the same plan twice would make two. Right before the request goes out,
-// under a lock and with no wait in between, the record
-// ${XDG_CONFIG_HOME:-~/.config}/verse8/uploads.json is read again and the
-// run is claimed there as `sending` (with the process that sends it); the
-// answer turns it into `created` (with the project) or removes it (the
-// request was refused before anything was created). Any other end — a
-// dropped connection, a timeout, a 5xx, a server restart mid-request —
-// leaves the outcome unknown: a project may exist. So, for a planId:
+// the same plan twice would make two. ${XDG_CONFIG_HOME:-~/.config}/verse8/
+// uploads.json holds:
+//
+//   folders   for each folder + title + backend, how many runs were ever
+//             claimed. It is a preview's attempt number, part of its plan,
+//             and it never goes down except when a run is withdrawn because
+//             nothing was created — so a planId never comes back, even
+//             after old entries are dropped.
+//   attempts  each run: its planId, folder, login (a hash of the token,
+//             never the token), status and project.
+//
+// Right before the request goes out, under the lock file and after the host
+// was checked for a cancelled call, the record is read again and the run
+// claimed as `sending` (with the process that sends it). It is not claimed
+// — nothing is sent — when the planId is already there, another run of the
+// same folder and title is being sent, or the folder's count moved since the
+// preview. The answer turns it into `created` (with the project) or removes
+// it (nothing was created). Any other end leaves the outcome unknown: a
+// project may exist. For a planId:
 //
 //   created   it returns that project; nothing is sent.
 //   sending   upload_in_flight while the process sending it is alive and
 //             within the upload timeout; otherwise it counts as unknown.
-//   unknown   refused (upload_outcome_unknown). A fresh preview says so and
-//             returns a NEW planId (`attempt` is part of the plan), so a
-//             second upload is a decision the user makes after checking the
-//             web, never a retry of the same call.
+//   unknown   refused (upload_outcome_unknown). A fresh preview says so,
+//             and its planId is new.
 //
-// The record is kept per login (a hash of the login token, never the token).
-// A planId is looked up on its own, before the folder is read. The preview's
-// warnings look up earlier uploads of the same folder and title even when
-// the files changed since. A record that cannot be read or written stops the
-// run with nothing sent. `sending` and `unknown` entries are never dropped;
-// `created` ones are dropped after RECORD_KEEP_MS.
+// A record that cannot be read, locked or written stops the run with
+// nothing sent; a damaged one is never overwritten. `sending` and `unknown`
+// entries are kept; `created` ones are dropped after RECORD_KEEP_MS, while
+// their folder's count stays.
 
 export const UPLOAD_RECORD_FILE = "uploads.json";
 const RECORD_KEEP_MS = 90 * 24 * 60 * 60 * 1000;
-const LOCK_WAIT_MS = 5_000;
-const LOCK_STALE_MS = 30_000;
+/** A lock older than this is a crashed holder's. The work under it takes milliseconds. */
+const LOCK_STALE_MS = 10_000;
+/** Waiting for the lock outlasts a stale one, so a crashed holder never stops a run. */
+const LOCK_WAIT_MS = LOCK_STALE_MS + 2_000;
 /** A `sending` entry of another process older than this is not being sent any more. */
 const SENDING_STALE_MS = UPLOAD_TIMEOUT_MS + 60_000;
 
 type AttemptStatus = "sending" | "created" | "unknown";
 interface Attempt {
   planId: string;
+  /** Its attempt number in its folder's count. */
+  n: number;
   status: AttemptStatus;
   at: string;
-  /** The same login, folder and title (not the files): what the preview warns about. */
+  /** Folder + title + backend (not the login, not the files). */
   folder: string;
+  /** Hash of the login token. */
+  account: string;
   owner?: { pid: number; id: string };
   project?: { id: number | string; path: string; name?: string };
   commitId?: string;
   detail?: string;
 }
-type RecordFile = Record<string, { attempts: Attempt[] }>;
+interface RecordFile {
+  folders: Record<string, number>;
+  attempts: Attempt[];
+}
 
 const PROCESS_ID = randomBytes(8).toString("hex");
 
@@ -508,76 +692,129 @@ export function uploadRecordPath(): string {
 
 class RecordError extends Error {}
 
-/** The record. Missing is empty; anything else that is not a readable record is an error, never "empty". */
-function readRecords(): RecordFile {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(uploadRecordPath(), "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
-    throw new RecordError(`could not be read (${safeErrorHint(e)})`);
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const TRANSIENT = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN"]);
+
+/** The record. Missing is empty; a passing read error is tried again; anything else is an error, never "empty". */
+async function readRecords(): Promise<RecordFile> {
+  let raw = "";
+  for (let i = 0; ; i++) {
+    try {
+      raw = fs.readFileSync(uploadRecordPath(), "utf8");
+      break;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code ?? "";
+      if (code === "ENOENT") return { folders: {}, attempts: [] };
+      if (TRANSIENT.has(code) && i < 4) {
+        await sleep(50);
+        continue;
+      }
+      throw new RecordError(`could not be read just now (${code || safeErrorHint(e)}; another program may hold it). Try again in a moment`);
+    }
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw new RecordError("is not valid JSON (move it aside if it is damaged)");
+    parsed = null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new RecordError("is not a record object (move it aside if it is damaged)");
-  return parsed as RecordFile;
+  const r = parsed as Partial<RecordFile> | null;
+  if (!r || typeof r !== "object" || Array.isArray(r) || !Array.isArray(r.attempts) || !r.folders || typeof r.folders !== "object") {
+    throw new RecordError("is damaged (not a record this version wrote). Move it aside, then check the user's projects on the Verse8 web for uploads it may have recorded");
+  }
+  return r as RecordFile;
 }
 
-const sleepSync = (ms: number): void => {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-};
-
-/** Read, change and write the record under an exclusive lock file, so two server processes cannot overwrite each other. */
-function updateRecords<T>(change: (all: RecordFile) => T): T {
-  const file = uploadRecordPath();
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const lock = `${file}.lock`;
-  const start = Date.now();
-  let fd: number | undefined;
-  while (fd === undefined) {
-    try {
-      fd = fs.openSync(lock, "wx", 0o600);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new RecordError(`lock could not be taken (${safeErrorHint(e)})`);
-      try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(lock);
-      } catch {
-        /* gone meanwhile */
-      }
-      if (Date.now() - start > LOCK_WAIT_MS) throw new RecordError(`is locked by another process (${lock})`);
-      sleepSync(20);
-    }
-  }
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    const all = readRecords();
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Take the lock file (it holds the holder's pid); a crashed holder's lock is cleared at once. */
+async function takeLock(lock: string): Promise<number> {
+  const start = Date.now();
+  for (;;) {
+    try {
+      const fd = fs.openSync(lock, "wx", 0o600);
+      try {
+        fs.writeSync(fd, `${process.pid}\n`);
+      } catch {
+        /* the pid is a hint; the file is the lock */
+      }
+      return fd;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new RecordError(`lock ${lock} could not be taken (${safeErrorHint(e)})`);
+    }
+    let before: fs.Stats | null = null;
+    try {
+      before = fs.lstatSync(lock);
+    } catch {
+      continue; // released meanwhile
+    }
+    let holder = NaN;
+    try {
+      holder = Number.parseInt(fs.readFileSync(lock, "utf8"), 10);
+    } catch {
+      /* unreadable: judged by its age */
+    }
+    const dead = Number.isInteger(holder) && holder !== process.pid && !pidAlive(holder);
+    if (dead || Date.now() - before.mtimeMs > LOCK_STALE_MS) {
+      let cleared = false;
+      try {
+        const now = fs.lstatSync(lock);
+        // Only the lock that was judged: another process may have taken a new one.
+        if (now.ino === before.ino && now.mtimeMs === before.mtimeMs) {
+          fs.unlinkSync(lock);
+          cleared = true;
+        }
+      } catch {
+        /* gone, or not ours to remove: wait like for a live one */
+      }
+      if (cleared) continue;
+    }
+    if (Date.now() - start > LOCK_WAIT_MS) throw new RecordError(`is locked by another process (${lock}, pid ${Number.isNaN(holder) ? "unknown" : holder})`);
+    await sleep(20);
+  }
+}
+
+/**
+ * Read, change and write the record under the lock file. `onWritten` runs
+ * right after the write, before anything else of this process can run.
+ */
+async function updateRecords<T>(change: (all: RecordFile) => T, onWritten?: (out: T) => void): Promise<T> {
+  const file = uploadRecordPath();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  } catch (e) {
+    throw new RecordError(`folder could not be made (${safeErrorHint(e)})`);
+  }
+  const lock = `${file}.lock`;
+  const fd = await takeLock(lock);
+  try {
+    const all = await readRecords();
     const out = change(all);
     const now = Date.now();
-    for (const k of Object.keys(all)) {
-      const as = all[k]?.attempts ?? [];
-      if (as.length === 0 || as.every((a) => a.status === "created" && now - Date.parse(a.at) > RECORD_KEEP_MS)) delete all[k];
-    }
+    all.attempts = all.attempts.filter((a) => !(a.status === "created" && now - Date.parse(a.at) > RECORD_KEEP_MS));
     atomicWriteFileSync(file, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+    onWritten?.(out);
     return out;
   } finally {
     try {
       fs.closeSync(fd);
+    } catch {
+      /* closed */
+    }
+    try {
       fs.unlinkSync(lock);
     } catch {
-      /* stale after LOCK_STALE_MS */
+      /* cleared as stale later */
     }
   }
-}
-
-function findByPlanId(all: RecordFile, planId: string): { key: string; attempt: Attempt } | null {
-  for (const [key, entry] of Object.entries(all)) {
-    const a = entry?.attempts?.find((x) => x.planId === planId);
-    if (a) return { key, attempt: a };
-  }
-  return null;
 }
 
 /** planIds this process is sending now. */
@@ -586,15 +823,6 @@ const inFlight = new Set<string>();
 /** Test-only helper to reset process-local state between cases (a restarted server). */
 export function _resetUploadProjectStateForTests(): void {
   inFlight.clear();
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 /** A `sending` attempt that nobody is sending any more is unknown. */
@@ -607,41 +835,34 @@ function statusOf(a: Attempt): AttemptStatus {
 
 // ── the plan ──
 
-function planOf(s: Scanned, title: string, projectRepo: string, account: string, attempt: number, verse8Project: string | null): Plan {
+function planOf(s: Scanned, title: string, projectRepo: string, account: string, attempt: number, verse8Project: string | null, earlier: string[]): Plan {
   return {
     op: "verse8_upload_project.upload",
     target: { sourceDir: s.sourceDir, backend: getAgent8BackendBaseUrl(), account, attempt },
     body: { title, projectRepo, files: s.manifest },
-    // Only what is sent. What is left out is shown in the preview but not
-    // bound: a new `.env` or cache file does not change the request.
+    // Only what is sent, and what the prompt says. What is left out is
+    // shown in the preview but not bound: a new `.env` or cache file does
+    // not change the request.
     state: {
-      fileCount: s.lines.length,
+      fileCount: s.manifest.length,
       rawBytes: s.rawBytes,
       verse8Project,
+      earlier,
     },
   };
 }
 
-/** The key of the upload record: the plan without its attempt number. */
-function recordKey(s: Scanned, title: string, projectRepo: string, account: string): string {
-  return sha256(JSON.stringify([s.sourceDir, getAgent8BackendBaseUrl(), account, title, projectRepo, s.manifest]));
+/** The same folder, title and backend, whatever the files and the login. */
+function folderKey(sourceDir: string, title: string): string {
+  return sha256(JSON.stringify([caseless ? sourceDir.toLowerCase() : sourceDir, getAgent8BackendBaseUrl(), title]));
 }
 
-/** The same login, folder and title, whatever the files: for the preview's warnings. */
-function folderKey(sourceDir: string, title: string, account: string): string {
-  return sha256(JSON.stringify([sourceDir, getAgent8BackendBaseUrl(), account, title]));
-}
-
-/** The Verse8 project the folder already is (`.verse8/` or a gitlab.verse8.io origin), or null. */
-function alreadyVerse8(sourceDir: string): string | null {
-  const fromOrigin = deriveProjectPathFromOrigin(sourceDir);
-  if (fromOrigin) return fromOrigin;
-  try {
-    fs.lstatSync(path.join(sourceDir, ".verse8"));
-    return "(a .verse8 folder)";
-  } catch {
-    return null;
-  }
+/** Earlier runs of the same folder and title, in words, for the preview and the prompt. */
+function earlierOf(attempts: Attempt[]): string[] {
+  return attempts.map((a) => {
+    const st = statusOf(a);
+    return st === "created" ? `created ${a.project?.path ?? "a project"} at ${a.at}` : st === "sending" ? `being sent now (started ${a.at})` : `unknown outcome at ${a.at} (a project may exist)`;
+  });
 }
 
 // ── result shapes ──
@@ -650,21 +871,29 @@ export type UploadProjectResult = { ok: true; [k: string]: unknown } | OpFail;
 
 const OPEN_NEXT = "verse8_open_project";
 
-/** Where to clone the new project: next to the source folder unless a folder of that name is there. */
+/**
+ * Where to clone the new project: next to the uploaded folder, when no
+ * folder of the project's name is there. Otherwise no args — verse8_open_project
+ * would default to the server's cwd, which may be the uploaded folder — and
+ * the hint asks for a parent folder outside it.
+ */
 function nextStep(sourceDir: string, projectPath: string): Record<string, unknown> {
   const slug = projectPath.split("/").pop() ?? projectPath;
   const parent = path.dirname(sourceDir);
-  const free = !fs.existsSync(path.join(parent, slug));
-  return {
-    tool: OPEN_NEXT,
-    args: free ? { project: projectPath, targetDir: parent } : { project: projectPath },
-    hint: free
-      ? `To keep working on it here, call ${OPEN_NEXT} with these args: it clones the new project into ${path.join(parent, slug)} and attaches it. The uploaded folder (${sourceDir}) is not changed and is not a Verse8 project folder; tell the user to work in the clone from now on.`
-      : `To keep working on it here, call ${OPEN_NEXT} with project ${projectPath} and a targetDir (parent folder) where no folder named ${slug} exists yet — ${path.join(parent, slug)} is already taken. The uploaded folder (${sourceDir}) is not changed and is not a Verse8 project folder.`,
-  };
+  const free = !fs.existsSync(path.join(parent, slug)) && !isInside(parent, sourceDir);
+  return free
+    ? {
+        tool: OPEN_NEXT,
+        args: { project: projectPath, targetDir: parent },
+        hint: `To keep working on it here, call ${OPEN_NEXT} with these args: it clones the new project into ${path.join(parent, slug)} and attaches it. The uploaded folder (${sourceDir}) is not changed and is not a Verse8 project folder; tell the user to work in the clone from now on.`,
+      }
+    : {
+        tool: OPEN_NEXT,
+        hint: `To keep working on it here, ask the user for a parent folder that is not ${sourceDir} nor inside it and holds no folder named ${slug} (${path.join(parent, slug)} is taken), then call ${OPEN_NEXT} with {project: ${JSON.stringify(projectPath)}, targetDir: <that folder>}. Do not leave targetDir out: it defaults to the server's working folder, which may be the uploaded one. The uploaded folder is not changed and is not a Verse8 project folder.`,
+      };
 }
 
-function created(sourceDir: string, a: Attempt, already: boolean): UploadProjectResult {
+function created(sourceDir: string, a: Pick<Attempt, "at" | "project" | "commitId">, already: boolean): UploadProjectResult {
   const project = a.project as NonNullable<Attempt["project"]>;
   return {
     ok: true,
@@ -693,38 +922,6 @@ function recorded(sourceDir: string, a: Attempt): UploadProjectResult {
   );
 }
 
-function preview(s: Scanned, title: string, projectRepo: string, requestBytes: number) {
-  const largest = s.lines
-    .map((l, i) => ({ path: l.path, bytes: s.manifest[i][2] }))
-    .sort((a, b) => b.bytes - a.bytes)
-    .slice(0, 10);
-  const byReason: Partial<Record<ExcludeReason, number>> = {};
-  for (const e of s.excluded) byReason[e.reason] = (byReason[e.reason] ?? 0) + 1;
-  const summary = `${s.lines.length} files, ${mb(s.rawBytes)} (request ${mb(requestBytes)} of the ${mb(MAX_UPLOAD_REQUEST_BYTES)} limit)`;
-  return {
-    action: "upload",
-    sourceDir: s.sourceDir,
-    title,
-    projectRepo,
-    changes: [
-      `Creates a new Verse8 project "${title}" with ${summary}`,
-      `Leaves out ${s.excluded.length} item(s): ${Object.entries(byReason).map(([r, n]) => `${n} ${r}`).join(", ") || "none"} (see excluded)`,
-    ],
-    files: {
-      count: s.lines.length,
-      bytes: s.rawBytes,
-      requestBytes,
-      limitBytes: MAX_UPLOAD_REQUEST_BYTES,
-      summary,
-      largest,
-      list: s.lines.slice(0, MAX_LISTED).map((l) => l.path),
-      ...(s.lines.length > MAX_LISTED ? { notListed: s.lines.length - MAX_LISTED } : {}),
-    },
-    excluded: excludedView(s.excluded),
-    creates: "A NEW Verse8 project owned by the logged-in account, with these files as its first commit. The local folder is not changed.",
-  };
-}
-
 function excludedView(excluded: Excluded[]) {
   const byReason: Partial<Record<ExcludeReason, number>> = {};
   for (const e of excluded) byReason[e.reason] = (byReason[e.reason] ?? 0) + 1;
@@ -734,7 +931,38 @@ function excludedView(excluded: Excluded[]) {
     reasons: Object.fromEntries(Object.keys(byReason).map((r) => [r, REASON_TEXT[r as ExcludeReason]])),
     list: excluded.slice(0, MAX_LISTED_EXCLUDED),
     ...(excluded.length > MAX_LISTED_EXCLUDED ? { notListed: excluded.length - MAX_LISTED_EXCLUDED } : {}),
-    note: "Always left out, whatever the arguments: secret files, dependencies, build output, repository history, caches and links.",
+    note: "Always left out, whatever the arguments: files and folders with known secret names, install settings that hold a login, dependencies, build output, repository history, caches and links.",
+  };
+}
+
+function preview(s: Scanned, title: string, projectRepo: string, requestBytes: number) {
+  const largest = s.manifest
+    .map(([p, , bytes]) => ({ path: p, bytes }))
+    .sort((a, b) => b.bytes - a.bytes)
+    .slice(0, 10);
+  const view = excludedView(s.excluded);
+  const summary = `${s.manifest.length} files, ${size(s.rawBytes)} (request ${size(requestBytes)} of the ${size(MAX_UPLOAD_REQUEST_BYTES)} limit)`;
+  return {
+    action: "upload",
+    sourceDir: s.sourceDir,
+    title,
+    projectRepo,
+    changes: [
+      `Creates a new Verse8 project "${title}" with ${summary}`,
+      `Leaves out ${s.excluded.length} item(s): ${Object.entries(view.byReason).map(([r, n]) => `${n} ${r}`).join(", ") || "none"} (see excluded)`,
+    ],
+    files: {
+      count: s.manifest.length,
+      bytes: s.rawBytes,
+      requestBytes,
+      limitBytes: MAX_UPLOAD_REQUEST_BYTES,
+      summary,
+      largest,
+      list: s.manifest.slice(0, MAX_LISTED).map(([p]) => p),
+      ...(s.manifest.length > MAX_LISTED ? { notListed: s.manifest.length - MAX_LISTED } : {}),
+    },
+    excluded: view,
+    creates: "A NEW Verse8 project owned by the logged-in account, with these files as its first commit on develop. The backend checks that the account has credit; the import does not spend any. The local folder is not changed.",
   };
 }
 
@@ -761,11 +989,12 @@ function refusedBeforeCreate(status: number, body: string, where: TokenWhere): O
     );
   }
   if (status === 402 || /insufficient credit/i.test(message)) {
-    return opFail("insufficient_credits", `Nothing was uploaded: the backend refused for lack of credit (HTTP ${status}: ${message}). Show this to the user; the backend checks the account's credit before an import, as on the web.`, { status });
+    return opFail("insufficient_credits", `Nothing was uploaded: the backend refused for lack of credit (HTTP ${status}: ${message}). Show this to the user; the backend admits an import only while the account has credit (it does not spend any).`, { status });
   }
   if (status === 403) return opFail("forbidden", `Nothing was uploaded: HTTP 403 ${message}. Show this message to the user.`, { status });
   if (status === 413) return opFail("upload_too_large", `Nothing was uploaded: the server refused the request as too large (HTTP 413 ${message}). Make the folder smaller and preview again.`, { status });
   if (status >= 300 && status < 400) return opFail("upload_failed", `Nothing was uploaded: the backend answered with a redirect (HTTP ${status}), which is not followed with the folder's files. Try again later.`, { status });
+  if (status === 503) return opFail("upstream_error", `Nothing was uploaded: HTTP 503 ${message}. Try again later.`, { status });
   return opFail("bad_request", `Nothing was uploaded: HTTP ${status} ${message}.`, { status });
 }
 
@@ -792,6 +1021,7 @@ function nothingCreated(status: number, body: string | null): boolean {
   // The edge's own 413 carries no JSON error; the backend's does.
   if (status === 413) return err === null;
   if (status === 400) return err !== null && HEADER_400.has(err);
+  if (status === 503) return err === "gitlab service is not enabled";
   return false;
 }
 
@@ -817,51 +1047,66 @@ function causeCode(e: unknown): string | undefined {
 }
 
 async function send(s: Scanned, title: string, projectRepo: string, id: string, token: string, where: TokenWhere): Promise<UploadProjectResult> {
-  const forget = (f: OpFail): OpFail => {
+  const forget = async (f: OpFail): Promise<OpFail> => {
     try {
-      updateRecords((all) => {
-        for (const entry of Object.values(all)) entry.attempts = entry.attempts.filter((a) => a.planId !== id);
+      await updateRecords((all) => {
+        const a = all.attempts.find((x) => x.planId === id);
+        all.attempts = all.attempts.filter((x) => x.planId !== id);
+        // Withdrawn: nothing was created, so the same planId may run again.
+        if (a && all.folders[a.folder] === a.n + 1) all.folders[a.folder] = a.n;
       });
     } catch {
       /* left as `sending`: once this process stops sending it reads as unknown, which only asks the user to check */
     }
     return f;
   };
-  const settle = (change: Partial<Attempt>): void => {
-    try {
-      updateRecords((all) => {
-        const found = findByPlanId(all, id);
-        if (found) Object.assign(found.attempt, change);
-      });
-    } catch {
-      /* the `sending` entry stays; once this process stops sending it counts as unknown */
+  /** Whether the change was written; tried a few times, since the project exists either way. */
+  const settle = async (change: Partial<Attempt>): Promise<boolean> => {
+    for (let i = 0; i < 3; i++) {
+      try {
+        await updateRecords((all) => {
+          const a = all.attempts.find((x) => x.planId === id);
+          if (a) Object.assign(a, change);
+        });
+        return true;
+      } catch {
+        await sleep(100);
+      }
     }
+    return false;
   };
-  const unknown = (detail: string): OpFail => {
-    settle({ status: "unknown", detail });
+  const unknown = async (detail: string): Promise<OpFail> => {
+    await settle({ status: "unknown", detail });
     return opFail(
       "upload_outcome_unknown",
       `The upload was sent but its outcome is unknown (${detail}): the project may have been created. Ask the user to check their projects on the Verse8 web before anything else. Do not call again with this planId (it is refused); a new preview says what happened and asks again.`,
     );
   };
   try {
-    let res: Response;
+    // Made before the request: a failure here sends nothing.
+    let init: RequestInit;
     try {
-      res = await fetch(`${getAgent8BackendBaseUrl()}${UPLOAD_ROUTE}`, {
+      init = {
         method: "POST",
-        headers: { "Content-Type": "application/x-ndjson", Authorization: `Bearer ${token}` },
+        headers: new Headers({ "Content-Type": "application/x-ndjson", Authorization: `Bearer ${token}` }),
         // A Buffer is a Uint8Array, which fetch takes as it is (no copy).
         body: requestBody(title, projectRepo, s) as unknown as Uint8Array<ArrayBuffer>,
         // Never re-send the folder to wherever a 3xx points.
         redirect: "manual",
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
-      });
+      };
+    } catch (e) {
+      return await forget(opFail("upload_failed", `Nothing was uploaded: the request could not be made (${safeErrorHint(e)}).`));
+    }
+    let res: Response;
+    try {
+      res = await fetch(`${getAgent8BackendBaseUrl()}${UPLOAD_ROUTE}`, init);
     } catch (e) {
       const code = causeCode(e);
       if (code && BEFORE_CONNECT.has(code)) {
-        return forget(opFail("upstream_unreachable", `Nothing was uploaded: the backend could not be reached (${code}), so nothing was sent. The same planId can be run again once it is reachable.`));
+        return await forget(opFail("upstream_unreachable", `Nothing was uploaded: the backend could not be reached (${code}), so nothing was sent. The same planId can be run again once it is reachable.`));
       }
-      return unknown(safeErrorHint(e));
+      return await unknown(safeErrorHint(e));
     }
     let raw: string | null;
     try {
@@ -873,19 +1118,26 @@ async function send(s: Scanned, title: string, projectRepo: string, id: string, 
       const data = raw === null ? undefined : tolerantJsonParse<{ project?: { id?: unknown; path?: unknown; name?: unknown }; commit?: { id?: unknown } }>(raw);
       const p = data?.project;
       if (!p || typeof p.path !== "string" || p.path.length === 0 || (typeof p.id !== "number" && typeof p.id !== "string")) {
-        return unknown(`HTTP ${res.status} without a project in the answer: ${redactHead(raw ?? "(unreadable)", 200)}`);
+        return await unknown(`HTTP ${res.status} without a project in the answer: ${redactHead(raw ?? "(unreadable)", 200)}`);
       }
-      const done: Partial<Attempt> = {
-        status: "created",
+      const done = {
+        status: "created" as const,
         at: new Date().toISOString(),
         project: { id: p.id, path: p.path, ...(typeof p.name === "string" ? { name: p.name } : {}) },
         ...(data?.commit?.id !== undefined ? { commitId: String(data.commit.id) } : {}),
       };
-      settle(done);
-      return { ...created(s.sourceDir, { planId: id, folder: "", ...done } as Attempt, false), title, files: { count: s.lines.length, bytes: s.rawBytes } };
+      const kept = await settle(done);
+      return {
+        ...created(s.sourceDir, done, false),
+        title,
+        files: { count: s.manifest.length, bytes: s.rawBytes },
+        ...(kept
+          ? {}
+          : { warnings: [`The project was created, but the upload record ${uploadRecordPath()} could not be updated: calling again with this planId reports an unknown outcome instead of this project. Note ${p.path} for the user.`] }),
+      };
     }
-    if (nothingCreated(res.status, raw)) return forget(refusedBeforeCreate(res.status, raw ?? "", where));
-    return unknown(`HTTP ${res.status}: ${redactHead(raw ?? "(the answer could not be read)", 200)}`);
+    if (nothingCreated(res.status, raw)) return await forget(refusedBeforeCreate(res.status, raw ?? "", where));
+    return await unknown(`HTTP ${res.status}: ${redactHead(raw ?? "(the answer could not be read)", 200)}`);
   } finally {
     inFlight.delete(id);
   }
@@ -897,25 +1149,26 @@ export function resolveSourceDir(sourceDir: string, cwd: string, home: string = 
   return path.resolve(cwd, sourceDir);
 }
 
-const resolveSource = (input: UploadProjectInput, cwd: string): string => resolveSourceDir(input.sourceDir, cwd);
-
-function scanned(input: UploadProjectInput, cwd: string): { s: Scanned; projectRepo: string } | OpFail {
-  const sourceDir = resolveSource(input, cwd);
-  const s = scan(sourceDir);
+function scanned(input: UploadProjectInput, cwd: string, keep: boolean): { s: Scanned; projectRepo: string } | OpFail {
+  const sourceDir = resolveSourceDir(input.sourceDir, cwd);
+  const s = scan(sourceDir, keep);
   if ("ok" in s) return s;
-  if (s.lines.length === 0) {
+  if (s.manifest.length === 0) {
     return opFail("nothing_to_upload", `Nothing was uploaded: no file of ${sourceDir} would be uploaded (${s.excluded.length} left out — see excluded).`, {
       excluded: excludedView(s.excluded),
     });
   }
-  return { s, projectRepo: projectRepoFor(input.title) };
+  return { s, projectRepo: projectRepoFor(input.title, path.basename(s.sourceDir)) };
 }
 
 const recordFail = (e: unknown): OpFail =>
   opFail(
     "upload_failed",
-    `Nothing was uploaded: the upload record ${uploadRecordPath()} ${e instanceof RecordError ? e.message : `failed (${safeErrorHint(e)})`}, and without it a repeated call could create a second project. Fix it (or move a damaged file aside) and run it again.`,
+    `Nothing was uploaded: the upload record ${uploadRecordPath()} ${e instanceof RecordError ? e.message : `failed (${safeErrorHint(e)})`}. Without it a repeated call could create a second project.`,
   );
+
+const cancelled = (): OpFail =>
+  opFail("confirm_unavailable", "Nothing was sent: the host cancelled this tool call after the confirmation, so the answer was not used. Raise the host's tool timeout for this server and run it again with the same planId.");
 
 export async function runUploadProject(input: UploadProjectInput, cwd: string = process.cwd(), host?: ConfirmHost): Promise<UploadProjectResult> {
   const auth = resolveToken(cwd);
@@ -923,97 +1176,133 @@ export async function runUploadProject(input: UploadProjectInput, cwd: string = 
   const token = auth.token;
   const account = sha256(`verse8-account\n${token}`).slice(0, 16);
   const title = input.title;
+  const resolved = resolveSourceDir(input.sourceDir, cwd);
+  const folder = folderKey(realOr(resolved), title);
 
   let records: RecordFile;
   try {
-    records = readRecords();
+    records = await readRecords();
   } catch (e) {
     return recordFail(e);
   }
 
   // INV-18: one plan creates at most one project. A planId already in the
-  // record is answered from it, before the folder is read.
+  // record is answered from it, before the folder is read — but only for
+  // the folder, title and login it was made for.
   if (input.planId !== undefined) {
-    const found = findByPlanId(records, input.planId);
-    if (found) return recorded(resolveSource(input, cwd), found.attempt);
+    const found = records.attempts.find((a) => a.planId === input.planId);
+    if (found) {
+      if (found.folder !== folder || found.account !== account) {
+        return opFail("plan_mismatch", "Nothing was sent: this planId belongs to another folder, title or login. Preview again (no planId) with these arguments.");
+      }
+      return recorded(realOr(resolved), found);
+    }
   }
 
-  const first = scanned(input, cwd);
+  const first = scanned(input, cwd, false);
   if ("ok" in first) return first;
   const { s, projectRepo } = first;
-  const key = recordKey(s, title, projectRepo, account);
-  const folder = folderKey(s.sourceDir, title, account);
-  const attempt = records[key]?.attempts?.length ?? 0;
-  const verse8Project = alreadyVerse8(s.sourceDir);
+  const attempt = records.folders[folder] ?? 0;
+  const earlierAttempts = records.attempts.filter((a) => a.folder === folder);
+  const earlier = earlierOf(earlierAttempts);
+  const verse8Project = verse8ProjectOf(s.sourceDir);
 
-  const plan = planOf(s, title, projectRepo, account, attempt, verse8Project);
+  const plan = planOf(s, title, projectRepo, account, attempt, verse8Project, earlier);
   const requestBytes = requestBytesOf(title, projectRepo, s);
   if (requestBytes >= MAX_UPLOAD_REQUEST_BYTES) {
-    return tooLarge(s.sourceDir, requestBytes, s.lines.map((l, i) => ({ rel: l.path, size: s.manifest[i][2] })), s.excluded, true);
+    return tooLarge(s.sourceDir, requestBytes, s.manifest.map(([rel, , bytes]) => ({ rel, size: bytes })), s.excluded, true);
   }
 
-  const earlier = Object.values(records).flatMap((e) => e?.attempts ?? []).filter((a) => a.folder === folder);
   const warnings: string[] = [];
-  const done = earlier.find((a) => a.status === "created" && a.project);
+  const done = earlierAttempts.find((a) => a.status === "created" && a.project);
   if (done) warnings.push(`This folder with this title was already uploaded at ${done.at} as ${done.project?.path}. Running this plan creates ANOTHER project; to open the existing one use ${OPEN_NEXT}.`);
-  if (earlier.some((a) => statusOf(a) === "sending")) warnings.push("An upload of this folder with this title is being sent now. Wait for it to finish before running this plan.");
-  if (earlier.some((a) => statusOf(a) === "unknown")) warnings.push("An earlier upload of this folder with this title has an unknown outcome, so a project may already exist. Ask the user to check their projects on the Verse8 web before running this plan.");
-  if (verse8Project) warnings.push(`This folder is already a Verse8 project (${verse8Project}). Uploading it makes a separate copy; to save or publish the existing project use verse8_checkpoint / verse8_deploy instead.`);
+  if (earlierAttempts.some((a) => statusOf(a) === "sending")) warnings.push("An upload of this folder with this title is being sent now. Wait for it to finish before running this plan.");
+  if (earlierAttempts.some((a) => statusOf(a) === "unknown")) warnings.push("An earlier upload of this folder with this title has an unknown outcome, so a project may already exist. Ask the user to check their projects on the Verse8 web before running this plan.");
+  if (verse8Project) warnings.push(`This folder ${verse8Project}. Uploading it makes a separate copy; to save or publish that project use verse8_checkpoint / verse8_deploy instead.`);
+  if (s.installSettingsLeftOut.length > 0) {
+    warnings.push(`Install settings left out because they hold a login line: ${s.installSettingsLeftOut.join(", ")}. The project's install may behave differently without them; the user can add the settings again without the login.`);
+  }
 
   const shown = {
     ...preview(s, title, projectRepo, requestBytes),
     ...(done ? { alreadyUploaded: { projectPath: done.project?.path, at: done.at } } : {}),
-    ...(earlier.length > 0 ? { earlierAttempts: earlier.map((a) => ({ at: a.at, status: statusOf(a), ...(a.project ? { projectPath: a.project.path } : {}), ...(a.detail ? { detail: a.detail } : {}) })) } : {}),
+    ...(earlierAttempts.length > 0 ? { earlierAttempts: earlierAttempts.map((a) => ({ at: a.at, status: statusOf(a), ...(a.project ? { projectPath: a.project.path } : {}), ...(a.detail ? { detail: a.detail } : {}) })) } : {}),
+    ...(s.installSettingsLeftOut.length > 0 ? { installSettingsLeftOut: s.installSettingsLeftOut } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 
-  // The scan the confirmation was checked against is the one that is sent.
+  // The reading the confirmation was checked against is the one that is
+  // sent, and the only one that holds the file contents.
   let confirmed: Scanned | undefined;
   const reread = async (): Promise<Plan | OpFail> => {
-    const again = scanned(input, cwd);
+    const again = scanned(input, cwd, true);
     if ("ok" in again) return again;
     confirmed = again.s;
-    return planOf(again.s, title, again.projectRepo, account, attempt, alreadyVerse8(again.s.sourceDir));
+    let now: RecordFile;
+    try {
+      now = await readRecords();
+    } catch (e) {
+      return { ...recordFail(e), rereadFailed: true };
+    }
+    return planOf(again.s, title, again.projectRepo, account, attempt, verse8ProjectOf(again.s.sourceDir), earlierOf(now.attempts.filter((a) => a.folder === folder)));
   };
   const gate = await planGate(plan, input.planId, shown, host, reread);
   if (!isApproved(gate)) return gate as UploadProjectResult;
   const id = input.planId as string;
 
+  // A call the host gave up on while the files were read again must not send.
+  await new Promise<void>((r) => setImmediate(r));
+  if (isCancelledNow(host)) return cancelled();
+
   let final = confirmed;
   if (!final) {
-    const again = scanned(input, cwd);
+    const again = scanned(input, cwd, true);
     if ("ok" in again) return again;
     final = again.s;
   }
-  const check = checkPlan(planOf(final, title, projectRepo, account, attempt, verse8Project), id);
+  const check = checkPlan(planOf(final, title, projectRepo, account, attempt, verse8Project, earlier), id);
   if (!isApproved(check)) return check;
+  const sendThis = final;
 
   // INV-18: one plan creates at most one project. Claimed under the record
-  // lock, from a fresh read, with no wait between the check and the claim:
-  // a second call with this planId (a parallel call, or a retry sent while
-  // this one's prompt was open) finds it and does not send.
+  // lock, from a fresh read: a second call with this planId (a parallel
+  // call, or a retry sent while this one's prompt was open) finds it and
+  // does not send.
   let claim: UploadProjectResult | null;
   try {
-    claim = updateRecords((all) => {
-      const found = findByPlanId(all, id);
-      if (found) return recorded(final.sourceDir, found.attempt);
-      const sending = Object.values(all).flatMap((e) => e?.attempts ?? []).find((a) => a.folder === folder && statusOf(a) === "sending");
-      if (sending) {
-        return opFail("upload_in_flight", `Nothing was sent: an upload of this folder with this title is being sent now (started ${sending.at}). Wait for it to finish, then preview again.`);
-      }
-      if ((all[key]?.attempts?.length ?? 0) !== attempt) {
-        return opFail("plan_mismatch", "Nothing was sent: an upload of these files with this title was recorded since the preview. Preview again (no planId) and show its warnings to the user.");
-      }
-      const entry = all[key] ?? { attempts: [] };
-      entry.attempts.push({ planId: id, status: "sending", at: new Date().toISOString(), folder, owner: { pid: process.pid, id: PROCESS_ID } });
-      all[key] = entry;
-      return null;
-    });
+    claim = await updateRecords(
+      (all) => {
+        if (isCancelledNow(host)) return cancelled();
+        const found = all.attempts.find((a) => a.planId === id);
+        if (found) return recorded(sendThis.sourceDir, found);
+        const sending = all.attempts.find((a) => a.folder === folder && statusOf(a) === "sending");
+        if (sending) {
+          return opFail("upload_in_flight", `Nothing was sent: an upload of this folder with this title is being sent now (started ${sending.at}). Wait for it to finish, then preview again.`);
+        }
+        if ((all.folders[folder] ?? 0) !== attempt) {
+          return opFail("plan_mismatch", "Nothing was sent: another upload of this folder with this title was recorded since the preview. Preview again (no planId) and show its warnings to the user.");
+        }
+        all.attempts.push({ planId: id, n: attempt, status: "sending", at: new Date().toISOString(), folder, account, owner: { pid: process.pid, id: PROCESS_ID } });
+        all.folders[folder] = attempt + 1;
+        return null;
+      },
+      // Right after the write, before anything else of this process runs.
+      (out) => {
+        if (out === null) inFlight.add(id);
+      },
+    );
   } catch (e) {
     return recordFail(e);
   }
   if (claim) return claim;
-  // Still no wait since the claim: nothing else of this process ran between.
-  inFlight.add(id);
-  return send(final, title, projectRepo, id, token, auth);
+  return send(sendThis, title, projectRepo, id, token, auth);
+}
+
+/** What the call log keeps of a call: the stage and the error code, never paths or file names. */
+export function uploadLogSummary(result: unknown): { stage: string; error?: string } {
+  const r = (result ?? {}) as { ok?: unknown; dryRun?: unknown; alreadyUploaded?: unknown; error?: unknown };
+  if (r.ok === true && r.dryRun === true) return { stage: "preview" };
+  if (r.ok === true && r.alreadyUploaded === true) return { stage: "already_uploaded" };
+  if (r.ok === true) return { stage: "created" };
+  return { stage: "refused", ...(typeof r.error === "string" ? { error: r.error } : {}) };
 }

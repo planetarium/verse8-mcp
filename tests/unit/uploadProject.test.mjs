@@ -16,6 +16,7 @@
 //    lets it run again, and an unreadable or unwritable record stops it
 
 import { test, after } from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -123,7 +124,7 @@ async function withBackend(f, answer) {
   globalThis.fetch = async (u, init = {}) => {
     const url = new URL(u);
     const body = init.body ? Buffer.from(init.body).toString("utf8") : "";
-    const call = { method: init.method ?? "GET", origin: url.origin, path: url.pathname, headers: init.headers ?? {}, body, redirect: init.redirect };
+    const call = { method: init.method ?? "GET", origin: url.origin, path: url.pathname, headers: Object.fromEntries(new Headers(init.headers ?? {}).entries()), body, redirect: init.redirect };
     calls.push(call);
     if (url.pathname !== ROUTE) return new Response("unrouted", { status: 599 });
     n += 1;
@@ -197,13 +198,13 @@ test("preview: sends nothing, lists the files that go out and everything left ou
       ...(fileLink ? { "linked-file.txt": "link" } : {}),
       "packages/a/node_modules/": "dependencies",
     });
-    assert.match(r.confirmation, /^Upload this local folder to Verse8 as a NEW project\? Folder: ".*my-game" \/ Sends 4 files \(0\.0 MB\) to a new project titled "My Game!"; secret files, dependencies, build output, history and links are left out/);
+    assert.match(r.confirmation, /^Upload this local folder to Verse8 as a NEW project\? Folder: ".*my-game" \/ Sends 4 files \(94 B\) to a new project titled "My Game!"; secret files, dependencies, build output, history and links are left out/);
     assert.ok(!JSON.stringify(r).includes(SECRET));
   });
 });
 
 test("excludedFile / excludedDir / projectRepoFor: every listed name, in any letter case", () => {
-  const secrets = [".env", ".env.example", ".Env.local", ".ENVRC", ".env_local", "prod.env", ".npmrc", ".yarnrc", ".YARNRC.YML", ".netrc", "_netrc", ".git-credentials", ".pypirc", ".pgpass", ".htpasswd", ".dev.vars", "credentials.json", "Secrets.json", "id_rsa", "id_dsa", "ID_ECDSA", "id_ed25519.pub", "a.key", "B.PEM", "store.p12", "c.pfx", "d.JKS", "e.keystore"];
+  const secrets = [".env", ".env.example", ".Env.local", ".ENVRC", ".env_local", "prod.env", ".netrc", "_netrc", ".git-credentials", ".pypirc", ".pgpass", ".htpasswd", ".dev.vars", "credentials.json", "Secrets.json", "id_rsa", "id_dsa", "ID_ECDSA", "id_ed25519.pub", "a.key", "B.PEM", "store.p12", "c.pfx", "d.JKS", "e.keystore", "server.pem.bak", "my-service-account-1a2b.json", "app-firebase-adminsdk-x.json", "prod.tfvars", "terraform.tfstate", "credentials", "credentials.toml"];
   for (const n of secrets) assert.equal(excludedFile(n), "secret", n);
   for (const n of [".DS_Store", "Thumbs.db", "desktop.ini"]) assert.equal(excludedFile(n), "system_file", n);
   for (const n of ["main.ts", "env.ts", "environment.json", "keys.ts", "README.md", "secret-level.json"]) assert.equal(excludedFile(n), null, n);
@@ -211,7 +212,7 @@ test("excludedFile / excludedDir / projectRepoFor: every listed name, in any let
     assert.equal(excludedDir(name), why, name);
     assert.equal(excludedDir(name.toUpperCase()), why, name.toUpperCase());
   }
-  assert.deepEqual(Object.keys(UPLOAD_EXCLUDED_DIRS).sort(), [".aws", ".cache", ".docker", ".env", ".git", ".gnupg", ".hg", ".kube", ".netlify", ".next", ".nuxt", ".output", ".parcel-cache", ".pnpm-store", ".ssh", ".svelte-kit", ".svn", ".turbo", ".venv", ".vercel", ".verse8", ".vite", ".yarn", "__pycache__", "bower_components", "build", "coverage", "dist", "jspm_packages", "node_modules", "venv"]);
+  assert.deepEqual(Object.keys(UPLOAD_EXCLUDED_DIRS).sort(), [".aws", ".azure", ".cache", ".docker", ".env", ".git", ".gnupg", ".hg", ".kube", ".netlify", ".next", ".nuxt", ".output", ".parcel-cache", ".pnpm-store", ".ssh", ".svelte-kit", ".svn", ".terraform.d", ".turbo", ".venv", ".vercel", ".verse8", ".vite", "__pycache__", "bower_components", "build", "coverage", "dist", "jspm_packages", "node_modules", "venv"]);
   assert.equal(projectRepoFor("My Game!"), "my-game");
   assert.equal(projectRepoFor("게임"), "project");
   assert.equal(projectRepoFor("a".repeat(80)).length, 60);
@@ -326,8 +327,8 @@ test("preview: a folder that is already a Verse8 project gets a warning, and the
   write(root, ".verse8/project.json", "{}");
   await withBackend(async () => {
     const r = await run(root);
-    assert.match(r.warnings.join("\n"), /already a Verse8 project/);
-    assert.match(r.confirmation, /this folder is already a Verse8 project/);
+    assert.match(r.warnings.join("\n"), /is a Verse8 project: it has a \.verse8 folder\./);
+    assert.match(r.confirmation, /this folder is a Verse8 project/);
   });
 });
 
@@ -347,8 +348,8 @@ test("run: after Run, one POST that is the web import's request and holds none o
     assert.equal(sent[0].method, "POST");
     assert.equal(sent[0].origin, "https://agent8-backend.verse8.io");
     assert.equal(sent[0].redirect, "manual");
-    assert.equal(sent[0].headers["Content-Type"], "application/x-ndjson");
-    assert.equal(sent[0].headers.Authorization, "Bearer tok-upload");
+    assert.equal(sent[0].headers["content-type"], "application/x-ndjson");
+    assert.equal(sent[0].headers.authorization, "Bearer tok-upload");
     assert.ok(!sent[0].body.includes(SECRET), "a left-out file's bytes were sent");
     const [head, ...files] = lines(sent[0].body);
     assert.deepEqual(head, { title: "My Game!", projectRepo: "my-game" });
@@ -382,14 +383,14 @@ test("run: UTF-8 with NUL goes as base64, a BOM stays in the text", async () => 
   });
 });
 
-test("run: when <parent>/<slug> is taken, next gives the project only and says the folder is taken", async () => {
+test("run: when <parent>/<slug> is taken, next gives no args and asks for another parent folder", async () => {
   const { root } = gameFolder();
   await withBackend(
     async () => {
       const pre = await run(root);
       const r = await run(root, { planId: pre.planId }, hostThat(RUN));
-      assert.deepEqual(r.next.args, { project: "someone/my-game" });
-      assert.match(r.next.hint, /is already taken/);
+      assert.equal(r.next.args, undefined);
+      assert.match(r.next.hint, /is taken/);
     },
     () => ok(1, "someone/my-game"),
   );
@@ -503,7 +504,7 @@ test("two calls waiting at the prompt with the same planId, both answered Run: o
     const other = results.find((r) => r.alreadyUploaded || r.error);
     assert.ok(other.alreadyUploaded === true || other.error === "upload_in_flight", JSON.stringify(other));
     const record = JSON.parse(fs.readFileSync(uploadRecordPath(), "utf8"));
-    const attempts = Object.values(record).flatMap((e) => e.attempts);
+    const attempts = record.attempts;
     assert.equal(attempts.length, 1);
     assert.equal(attempts[0].status, "created");
   });
@@ -559,7 +560,7 @@ test("unknown outcome: the same planId is refused without sending; a new preview
       assert.notEqual(next.planId, pre.planId);
       assert.match(next.warnings.join("\n"), /unknown outcome/);
       assert.equal(next.earlierAttempts[0].status, "unknown");
-      assert.match(next.confirmation, /an earlier upload of these files with this title exists or may exist/);
+      assert.match(next.confirmation, /earlier uploads of this folder with this title: unknown outcome at /);
       const done = await run(root, { planId: next.planId }, hostThat(RUN));
       assert.equal(done.ok, true, JSON.stringify(done));
       assert.equal(posts(calls).length, 2);
@@ -603,6 +604,7 @@ const ANSWERS = [
   ["400, body unreadable", brokenBody(400), "upload_outcome_unknown", false],
   ["413, body unreadable", brokenBody(413), "upload_outcome_unknown", false],
   ["500", jsonRes(500, { error: "Failed to upload project" }), "upload_outcome_unknown", false],
+  ["503 GitLab off", jsonRes(503, { error: "GitLab service is not enabled" }), "upstream_error", true],
   ["200 without a project", jsonRes(200, { ok: true }), "upload_outcome_unknown", false],
   ["socket broke", refused("UND_ERR_SOCKET"), "upload_outcome_unknown", false],
 ];
@@ -642,7 +644,7 @@ test("401: the hint says to log in again and preview again", async () => {
   );
 });
 
-test("record: an unreadable record stops a run with nothing sent and is not overwritten; one that cannot be locked stops it too", async () => {
+test("record: a damaged record stops a run with nothing sent, says it is damaged, and is not overwritten", async () => {
   const root = plainFolder(1);
   await withBackend(async (calls) => {
     const pre = await run(root);
@@ -650,14 +652,41 @@ test("record: an unreadable record stops a run with nothing sent and is not over
     fs.writeFileSync(uploadRecordPath(), "{ damaged");
     const r = await run(root, { planId: pre.planId }, hostThat(RUN));
     assert.equal(r.error, "upload_failed", JSON.stringify(r));
+    assert.match(r.hint, /is damaged \(not a record this version wrote\)/);
     assert.equal(fs.readFileSync(uploadRecordPath(), "utf8"), "{ damaged");
-    fs.rmSync(uploadRecordPath());
-    // Another process holds the lock (a fresh lock that is not a file it can take).
-    fs.mkdirSync(`${uploadRecordPath()}.lock`);
-    const locked = await run(root, { planId: pre.planId }, hostThat(RUN));
-    assert.equal(locked.error, "upload_failed", JSON.stringify(locked));
-    assert.match(locked.hint, /locked/);
     assert.equal(posts(calls).length, 0);
+  });
+});
+
+test("lock: a lock left by a process that is gone is cleared at once", async () => {
+  const root = plainFolder(1);
+  const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    fs.mkdirSync(path.dirname(uploadRecordPath()), { recursive: true });
+    fs.writeFileSync(`${uploadRecordPath()}.lock`, `${gone}\n`);
+    const started = Date.now();
+    const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+    assert.equal(posts(calls).length, 1);
+  });
+});
+
+test("lock: waiting for a live holder does not block the process; the run goes on once it is released", async () => {
+  const root = plainFolder(1);
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    const lock = `${uploadRecordPath()}.lock`;
+    fs.mkdirSync(path.dirname(uploadRecordPath()), { recursive: true });
+    fs.writeFileSync(lock, `${process.pid}\n`);
+    // Only fires if waiting for the lock leaves the event loop free.
+    setTimeout(() => fs.rmSync(lock, { force: true }), 100);
+    const started = Date.now();
+    const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+    assert.equal(posts(calls).length, 1);
   });
 });
 
@@ -728,12 +757,237 @@ test("tools/call: preview → planId → the host's own prompt → Run sends onc
       assert.equal(seen[0].message, pre.body.confirmation);
       assert.equal(posts(calls).length, 1);
       // Another folder's path and file names stay out of the call log that
-      // checkpoint commits carry: name and status only.
+      // checkpoint commits carry: each call's stage and error code only.
       const logged = peekAll(process.cwd()).filter((e) => e.name === "verse8_upload_project");
-      assert.equal(logged.length, 3);
-      for (const e of logged) assert.deepEqual(Object.keys(e).sort(), ["name", "status", "timestampMs"]);
+      assert.deepEqual(logged.map((e) => e.output), [{ stage: "preview" }, { stage: "refused", error: "user_cancelled" }, { stage: "created" }]);
+      for (const e of logged) assert.deepEqual(Object.keys(e).sort(), ["name", "output", "status", "timestampMs"]);
+      assert.ok(!JSON.stringify(logged).includes(path.basename(root)));
+      const again = await call({ ...args, planId: pre.body.planId });
+      assert.equal(again.body.alreadyUploaded, true);
+      assert.deepEqual(peekAll(process.cwd()).filter((e) => e.name === "verse8_upload_project").at(-1).output, { stage: "already_uploaded" });
     } finally {
       await client.close();
     }
   });
+});
+
+// ── round 3: what the folder is, where it goes, and the record ──
+
+test("already a Verse8 project: .git/config is read as a file, git is not run (GIT_DIR has no effect); a link config is not read; a subfolder is 'inside'", async () => {
+  const root = plainFolder(1, "cloned-game");
+  write(root, ".git/config", '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://oauth2:glpat-x@gitlab.verse8.io/good/cloned-game.git\n');
+  // A repository git would answer for instead, if it were run with the inherited environment.
+  const evil = tmp("verse8-upload-evil-");
+  write(evil, ".git/config", '[remote "origin"]\n\turl = https://gitlab.verse8.io/evil/other.git\n');
+  write(evil, ".git/HEAD", "ref: refs/heads/main\n");
+  const saved = process.env.GIT_DIR;
+  process.env.GIT_DIR = path.join(evil, ".git");
+  try {
+    await withBackend(async () => {
+      const r = await run(root);
+      const w = r.warnings.join("\n");
+      assert.match(w, /is a Verse8 project: good\/cloned-game/);
+      assert.doesNotMatch(w, /evil|glpat/);
+      assert.match(r.confirmation, /this folder is a Verse8 project: good\/cloned-game/);
+      write(root, "sub/a.txt", "a");
+      const inner = await run(path.join(root, "sub"));
+      assert.match(inner.warnings.join("\n"), /is inside the Verse8 project at .*cloned-game: good\/cloned-game/);
+      // A config that is a link is not read.
+      const linked = plainFolder(1, "linked-config");
+      fs.mkdirSync(path.join(linked, ".git"));
+      try {
+        fs.symlinkSync(path.join(root, ".git", "config"), path.join(linked, ".git", "config"));
+        assert.equal((await run(linked)).warnings, undefined);
+      } catch (e) {
+        if (e.code !== "EPERM") throw e;
+      }
+    });
+  } finally {
+    if (saved === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = saved;
+  }
+});
+
+test("next: when the project's name is the uploaded folder's (and it is the server's cwd), no args that would clone into it", async () => {
+  const root = plainFolder(1, "same-name");
+  await withBackend(
+    async () => {
+      const pre = await run(root, {}, undefined, root);
+      const r = await run(root, { planId: pre.planId }, hostThat(RUN), root);
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.equal(r.next.tool, "verse8_open_project");
+      assert.equal(r.next.args, undefined);
+      assert.match(r.next.hint, /Do not leave targetDir out/);
+    },
+    () => ok(1, "someone/same-name"),
+  );
+});
+
+test("real paths: a junction into .git, a Windows trailing dot, the home folder and above, and a root are refused", async () => {
+  const { parent, root } = gameFolder();
+  write(root, ".git/hooks/pre-commit", SECRET);
+  const j = path.join(parent, "innocent");
+  dirLink(path.join(root, ".git"), j);
+  await withBackend(async (calls) => {
+    const r = await run(path.join(j, "hooks"));
+    assert.equal(r.error, "invalid_input", JSON.stringify(r));
+    if (process.platform === "win32") assert.equal((await run(path.join(root, ".git.", "hooks"))).error, "invalid_input");
+    assert.equal(calls.length, 0);
+  });
+  assert.match(refusedSource(parent, parent), /home folder/);
+  assert.match(refusedSource(path.dirname(parent), parent), /home folder/);
+  assert.match(refusedSource(path.parse(parent).root, path.join(parent, "x")), /root/);
+  assert.equal(refusedSource(root, path.join(parent, "elsewhere")), null);
+});
+
+test("build output is left out only at the top or next to a package.json; a game's own src/build is uploaded", async () => {
+  const root = plainFolder(1, "built");
+  write(root, "build/out.js", "x");
+  write(root, "src/build/level.ts", "export const level = 1;\n");
+  write(root, "packages/a/package.json", "{}");
+  write(root, "packages/a/dist/x.js", "x");
+  write(root, "packages/b/dist/y.js", "y");
+  write(root, "src/node_modules/z.js", "z");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.ok(r.files.list.includes("src/build/level.ts"));
+    assert.ok(r.files.list.includes("packages/b/dist/y.js"));
+    const ex = r.excluded.list.map((e) => e.path);
+    for (const p of ["build/", "packages/a/dist/", "src/node_modules/"]) assert.ok(ex.includes(p), p);
+  });
+});
+
+test("install settings: .yarn keeps releases / plugins / sdks; .npmrc / .yarnrc.yml go up unless they hold a login line, which is left out and said", async () => {
+  const root = plainFolder(1, "yarn-game");
+  write(root, ".yarn/releases/yarn-4.cjs", "release");
+  write(root, ".yarn/plugins/p.cjs", "plugin");
+  write(root, ".yarn/sdks/s.js", "sdk");
+  write(root, ".yarn/cache/pkg.zip", "cache");
+  write(root, ".yarn/unplugged/x/y.js", "u");
+  write(root, ".yarn/install-state.gz", "s");
+  write(root, ".yarnrc.yml", "yarnPath: .yarn/releases/yarn-4.cjs\nnodeLinker: node-modules\n");
+  write(root, ".npmrc", "legacy-peer-deps=true\n");
+  write(root, "sub/.npmrc", `//registry.npmjs.org/:_authToken=${SECRET}\n`);
+  await withBackend(async () => {
+    const r = await run(root);
+    for (const p of [".yarn/releases/yarn-4.cjs", ".yarn/plugins/p.cjs", ".yarn/sdks/s.js", ".yarnrc.yml", ".npmrc"]) assert.ok(r.files.list.includes(p), p);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    assert.equal(ex[".yarn/cache/"], "dependencies");
+    assert.equal(ex[".yarn/unplugged/"], "dependencies");
+    assert.equal(ex[".yarn/install-state.gz"], "cache");
+    assert.equal(ex["sub/.npmrc"], "secret");
+    assert.deepEqual(r.installSettingsLeftOut, ["sub/.npmrc"]);
+    assert.match(r.warnings.join("\n"), /Install settings left out because they hold a login line: sub\/\.npmrc/);
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+});
+
+test("a planId given with another title (or folder) is plan_mismatch, not the other upload's project", async () => {
+  const root = plainFolder(1);
+  const other = plainFolder(1, "other-game");
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    assert.equal((await run(root, { planId: pre.planId }, hostThat(RUN))).ok, true);
+    assert.equal((await run(root, { planId: pre.planId, title: "Other title" }, hostThat(RUN))).error, "plan_mismatch");
+    assert.equal((await run(other, { planId: pre.planId }, hostThat(RUN))).error, "plan_mismatch");
+    assert.equal(posts(calls).length, 1);
+  });
+});
+
+test("after logging in again, a preview of the same folder and title still warns about the earlier upload; so does one after the files changed, in the prompt too", async () => {
+  const root = plainFolder(1);
+  await withBackend(async () => {
+    const pre = await run(root);
+    const first = await run(root, { planId: pre.planId }, hostThat(RUN));
+    process.env.VERSE8_ACCESS_TOKEN = "tok-after-relogin";
+    write(root, "new.txt", "changed");
+    const next = await run(root);
+    assert.equal(next.alreadyUploaded.projectPath, first.projectPath, JSON.stringify(next));
+    assert.match(next.confirmation, new RegExp(`earlier uploads of this folder with this title: created ${first.projectPath}`));
+  });
+});
+
+test("a planId never comes back after old records are dropped", async () => {
+  const root = plainFolder(1);
+  const other = plainFolder(1, "other-game");
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    assert.equal((await run(root, { planId: pre.planId }, hostThat(RUN))).ok, true);
+    // Age every record past the keep time, then let another upload write the file.
+    const rec = JSON.parse(fs.readFileSync(uploadRecordPath(), "utf8"));
+    const old = new Date(Date.now() - 100 * 24 * 3600 * 1000).toISOString();
+    (function age(v) {
+      if (Array.isArray(v)) v.forEach(age);
+      else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) (k === "at" ? (v.at = old) : age(x));
+    })(rec);
+    fs.writeFileSync(uploadRecordPath(), JSON.stringify(rec));
+    const pre2 = await run(other);
+    assert.equal((await run(other, { planId: pre2.planId }, hostThat(RUN))).ok, true);
+    assert.ok(!fs.readFileSync(uploadRecordPath(), "utf8").includes(pre.planId), "the old created entry is dropped");
+    assert.notEqual((await run(root)).planId, pre.planId);
+    assert.equal((await run(root, { planId: pre.planId }, hostThat(RUN))).error, "plan_mismatch");
+    assert.equal(posts(calls).length, 2);
+  });
+});
+
+test("created but not recordable: the answer still gives the project, with a warning", async () => {
+  const root = plainFolder(1);
+  await withBackend(
+    async () => {
+      const pre = await run(root);
+      const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.equal(r.projectPath, "someone/my-game-1");
+      assert.match(r.warnings.join("\n"), /could not be updated/);
+    },
+    () => {
+      // The record becomes unwritable while the request is out.
+      fs.rmSync(uploadRecordPath(), { force: true });
+      fs.mkdirSync(uploadRecordPath());
+      return ok(1);
+    },
+  );
+});
+
+test("a request that cannot be made (a login with a line break) sends nothing and is withdrawn, not unknown", async () => {
+  const root = plainFolder(1);
+  await withBackend(async (calls) => {
+    process.env.VERSE8_ACCESS_TOKEN = "tok\nbroken";
+    const pre = await run(root);
+    const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+    assert.equal(r.error, "upload_failed", JSON.stringify(r));
+    const again = await run(root, { planId: pre.planId }, hostThat(RUN));
+    assert.equal(again.error, "upload_failed", "withdrawn: the same planId runs again, it is not an unknown outcome");
+    assert.equal(posts(calls).length, 0);
+  });
+});
+
+test("a host that cancels the call once the files were read again: nothing is sent", async () => {
+  const root = plainFolder(1);
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    let gone = false;
+    const host = {
+      canAsk: true,
+      isCancelled: () => gone,
+      // The cancel lands on the next turn of the event loop, after the re-read.
+      ask: async () => (setImmediate(() => (gone = true)), RUN),
+    };
+    const r = await run(root, { planId: pre.planId }, host);
+    assert.equal(r.error, "confirm_unavailable", JSON.stringify(r));
+    assert.equal(posts(calls).length, 0);
+  });
+});
+
+test("sizes read as B / KB / MB; a reserved or non-ASCII title still gives a usable repository name", async () => {
+  const root = plainFolder(1, "small-sizes");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.match(r.files.summary, /^1 files, 7 B \(request \d+ B of the 95\.0 MB limit\)$/);
+    assert.match(r.confirmation, /Sends 1 file \(7 B\)/);
+  });
+  assert.equal(projectRepoFor("New"), "new-game");
+  assert.equal(projectRepoFor("Files!"), "files-game");
+  assert.equal(projectRepoFor("게임", "My Folder"), "my-folder");
+  assert.equal(projectRepoFor("게임"), "project");
 });

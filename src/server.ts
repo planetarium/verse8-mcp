@@ -61,7 +61,7 @@ import {
   runNewProjectStart,
 } from "./tools/newProject.js";
 import { openProjectInputSchema, runOpenProject } from "./tools/openProject.js";
-import { runUploadProject, uploadProjectInputSchema } from "./tools/uploadProject.js";
+import { runUploadProject, uploadLogSummary, uploadProjectInputSchema } from "./tools/uploadProject.js";
 import { runStatus, statusInputSchema } from "./tools/status.js";
 import {
   creditShortfallNote,
@@ -185,7 +185,7 @@ const BASE_TOOLS: Tool[] = [
   {
     name: "verse8_upload_project",
     description:
-      "Upload a LOCAL game folder (made here or brought from elsewhere, not a Verse8 project yet) as a NEW Verse8 project, like the web editor's project import. `sourceDir` = the game's own folder, `title` = the project title the user wants. A folder that is or is inside .git, .verse8, .ssh or the like is refused. Without `planId` it PREVIEWS and sends nothing: `changes`, file count, size against the 95 MB request limit, the largest files, and what is left out and why — secret files (.env*, keys, .npmrc, .verse8/), dependencies (node_modules), build output (dist, build), history (.git), caches and links (never followed); always left out, whatever the arguments. Show `changes`, the left-out list and any `warnings` to the user. After they approve, call again with the same arguments plus that `planId`: the host asks the user in its own prompt and it uploads only if they choose Run and the files are still as previewed. Returns {projectPath, webEditor, next} — then call `next.tool` (verse8_open_project) with `next.args` to clone it and keep working in that clone; the uploaded folder is not changed. One planId creates at most one project: calling it again returns the same project (`alreadyUploaded`). A large upload can outlast the host's tool timeout; then call again with the same planId (`upload_in_flight` while it is sending). `upload_outcome_unknown`: a project may exist — have the user check the web before previewing again. `upload_too_large`: show `largest` when present, else pass the game's own folder or make it smaller. `plan_mismatch`: the files, the login or the upload record changed since the preview — preview again. `user_cancelled` / `confirm_unavailable`: nothing was sent — relay the hint, do not retry.",
+      "Upload a LOCAL game folder (made here or brought from elsewhere, not a Verse8 project yet) as a NEW Verse8 project, like the web editor's project import. `sourceDir` = the game's own folder, `title` = the project title the user wants. A folder that is or is inside .git, .verse8, .ssh or the like, the home folder or a root is refused. Without `planId` it PREVIEWS and sends nothing: `changes`, file count, size against the 95 MB request limit, the largest files, and what is left out and why — files with known secret names (.env*, keys, .verse8/; .npmrc only with a login line), dependencies (node_modules), build output (dist, build — at the top or next to package.json), history (.git), caches and links (never followed); always left out, whatever the arguments. Show `changes`, the left-out list and any `warnings` to the user. After they approve, call again with the same arguments plus that `planId`: the host asks the user in its own prompt and it uploads only if they choose Run and the files are still as previewed. Returns {projectPath, webEditor, next} — then call `next.tool` (verse8_open_project) with `next.args` to clone it and keep working in that clone; the uploaded folder is not changed. One planId creates at most one project: calling it again returns the same project (`alreadyUploaded`). A large upload can outlast the host's tool timeout; then call again with the same planId (`upload_in_flight` while it is sending). `upload_outcome_unknown`: a project may exist — have the user check the web before previewing again. `upload_too_large`: show `largest` when present, else pass the game's own folder or make it smaller. `plan_mismatch`: the files, the login or the upload record changed since the preview — preview again. `user_cancelled` / `confirm_unavailable`: nothing was sent — relay the hint, do not retry.",
     inputSchema: zodToJsonSchema(uploadProjectInputSchema),
   },
   {
@@ -284,10 +284,21 @@ export const CREDITS_TOOL: Tool = {
  * Tools whose call is not about the project the call log belongs to: the
  * account (balance, charges across every project), or another local folder
  * (verse8_upload_project: its path, file and left-out names). The call log,
- * which ends up in pushed checkpoint commit messages, keeps only name and
- * status.
+ * which ends up in pushed checkpoint commit messages, keeps no input or
+ * output of them: only name and status, and for verse8_upload_project its
+ * stage and error code (uploadLogSummary).
  */
 const ACCOUNT_PRIVATE_TOOLS = new Set(["verse8_credits", "verse8_upload_project"]);
+
+/** The JSON of a tool result's first text part, or null. */
+function parsedText(content: unknown): unknown {
+  const first = Array.isArray(content) ? content.find((c) => c && typeof (c as { text?: unknown }).text === "string") : undefined;
+  try {
+    return first ? JSON.parse((first as { text: string }).text) : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Lines appended to proxied results that quote the account balance; never logged. */
 const ACCOUNT_NOTES = new WeakSet<object>();
@@ -865,7 +876,11 @@ export function createServer(): Server {
           projectDir: proxiedLogProjectDir ?? argProjectDir ?? cwd,
           name,
           status: (result as any)?.isError ? "error" : "completed",
-          ...(ACCOUNT_PRIVATE_TOOLS.has(name) ? {} : { input: args, output: compactOutput }),
+          ...(name === "verse8_upload_project"
+            ? { output: uploadLogSummary(parsedText((result as any)?.content)) }
+            : ACCOUNT_PRIVATE_TOOLS.has(name)
+              ? {}
+              : { input: args, output: compactOutput }),
           timestampMs: Date.now(),
         });
       } catch {

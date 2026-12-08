@@ -773,10 +773,12 @@ export const RUN_RULES: Readonly<Record<string, RunRule>> = {
 function uploadProjectConfirm(p: Plan): ConfirmText {
   const st = rec(p.state);
   const n = Number(st.fileCount ?? 0);
-  const size = `${(Number(st.rawBytes ?? 0) / 1024 / 1024).toFixed(1)} MB`;
+  const b = Number(st.rawBytes ?? 0);
+  const size = b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`;
+  const earlier = Array.isArray(st.earlier) ? (st.earlier as unknown[]).map(String) : [];
   const again =
-    (Number(rec(p.target).attempt ?? 0) > 0 ? "; an earlier upload of these files with this title exists or may exist — see the preview" : "") +
-    (typeof st.verse8Project === "string" ? `; this folder is already a Verse8 project (${full(st.verse8Project)}) — this makes a separate copy` : "");
+    (earlier.length > 0 ? `; earlier uploads of this folder with this title: ${earlier.join("; ")}` : "") +
+    (typeof st.verse8Project === "string" ? `; this folder ${st.verse8Project} — uploading makes a separate copy` : "");
   return {
     question: "Upload this local folder to Verse8 as a NEW project?",
     target: `Folder: ${full(p.target.sourceDir)}`,
