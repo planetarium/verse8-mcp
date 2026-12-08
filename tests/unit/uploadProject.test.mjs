@@ -211,7 +211,9 @@ test("excludedFile / excludedDir / projectRepoFor: every listed name, in any let
   for (const n of secrets) assert.equal(excludedFile(n), "secret", n);
   for (const n of [".DS_Store", "Thumbs.db", "desktop.ini"]) assert.equal(excludedFile(n), "system_file", n);
   for (const n of ["main.ts", "env.ts", "environment.json", "keys.ts", "README.md", "secret-level.json"]) assert.equal(excludedFile(n), null, n);
-  for (const [name, why] of Object.entries(UPLOAD_EXCLUDED_DIRS)) {
+  // Dependency folders are dependencyDir's to judge (it may look inside a venv).
+  for (const [name, listed] of Object.entries(UPLOAD_EXCLUDED_DIRS)) {
+    const why = listed === "dependencies" ? null : listed;
     assert.equal(excludedDir(name), why, name);
     assert.equal(excludedDir(name.toUpperCase()), why, name.toUpperCase());
   }
@@ -1487,14 +1489,21 @@ test("a file read is bounded by the size examined: one that reports less than it
   assert.equal(_readExaminedForTests(file, 3), null, "grew since it was examined");
 });
 
-test(".gitignore: a pattern typed composed (NFC) matches a decomposed (NFD) file name, as macOS hands them out", async () => {
-  const root = plainFolder(1, "nfc-game");
-  write(root, ".gitignore", "게임.txt\n");
-  const nfd = "게임.txt".normalize("NFD");
-  write(root, nfd, "x");
+test(".gitignore: decomposed (NFD) file names match patterns as git on this platform matches them (composed first on macOS only)", async () => {
+  const root = plainFolder(0, "nfc-game");
+  // One NFD name under a composed pattern, one under a decomposed pattern.
+  const composedPattern = "게임.txt";
+  const decomposedPattern = "맵.txt";
+  write(root, ".gitignore", `${composedPattern}\n${decomposedPattern.normalize("NFD")}\n`);
+  const names = [composedPattern.normalize("NFD"), decomposedPattern.normalize("NFD")];
+  for (const p of names) write(root, p, "x");
+  write(root, "keep.md", "x");
+  assert.equal(fixtureGit(root, ["init", "-q"]).status, 0, "git init");
   await withBackend(async () => {
     const r = await run(root);
-    assert.ok(!r.files.list.some((p) => p.normalize("NFC") === "게임.txt"), JSON.stringify(r.files.list));
+    const listed = new Set(r.files.list);
+    for (const p of names) assert.equal(!listed.has(p), gitIgnores(root, p), `${p.normalize("NFC")} (NFD): upload ${listed.has(p)}, git ignores ${gitIgnores(root, p)}`);
+    if (process.platform !== "darwin") assert.ok(!listed.has(names[1]), "a decomposed pattern leaves out a decomposed name");
   });
 });
 
@@ -1623,5 +1632,87 @@ test(".gitignore: a `!` pattern written decomposed (NFD) does not re-include a c
     const r = await run(root);
     const listed = new Set(r.files.list.map((p) => p.normalize("NFC")));
     assert.equal(!listed.has(nfc), gitIgnores(root, nfc), `${nfc}: upload ${listed.has(nfc)}, git ignores ${gitIgnores(root, nfc)}`);
+  });
+});
+
+// ── third review on PR #96 (kimwz): a rule applied to files only, or in one place only ──
+
+test("install settings with a login inside a URL (proxy or registry user:password@host) are left out; plain registry URLs go up", async () => {
+  const root = plainFolder(1, "url-login-game");
+  write(root, "a/.npmrc", `https-proxy=http://user:${SECRET}@proxy.example.com:8080\n`);
+  write(root, "b/.npmrc", `registry=https://user:${SECRET}@npm.example.com/\n`);
+  write(root, "c/.yarnrc", `registry "https://user:${SECRET}@npm.example.com/"\n`);
+  write(root, "d/.yarnrc.yml", `npmRegistryServer: "https://user:${SECRET}@npm.example.com"\n`);
+  write(root, "e/.npmrc", "registry=https://registry.npmjs.org/\n@scope:registry=https://npm.pkg.github.com/\n");
+  write(root, "f/.yarnrc.yml", 'npmRegistryServer: "https://registry.yarnpkg.com"\n');
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.deepEqual(r.installSettingsLeftOut, ["a/.npmrc", "b/.npmrc", "c/.yarnrc", "d/.yarnrc.yml"]);
+    for (const p of ["e/.npmrc", "f/.yarnrc.yml"]) assert.ok(r.files.list.includes(p), p);
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+});
+
+test("a folder named .secret or .deployed is left out whole, at any depth, in any letter case and behind a copy suffix; a source inside one is refused", async () => {
+  const root = plainFolder(1, "secret-folder-game");
+  write(root, ".secret/api.txt", SECRET);
+  write(root, "server/.SECRET/key.json", SECRET);
+  write(root, ".secret.bak/api.txt", SECRET);
+  write(root, "sub/.deployed/state.json", "{}");
+  write(root, ".Deployed (2)/state.json", "{}");
+  await withBackend(async () => {
+    const r = await run(root);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    for (const p of [".secret/", "server/.SECRET/", ".secret.bak/"]) assert.equal(ex[p], "secret", p);
+    for (const p of ["sub/.deployed/", ".Deployed (2)/"]) assert.equal(ex[p], "never_commit", p);
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+  const base = tmp("verse8-upload-nc-");
+  const home = path.join(base, "not-home");
+  assert.match(refusedSource(path.join(base, "game/.secret/inner"), home) ?? "", /never commits/);
+  assert.match(refusedSource(path.join(base, "game/.deployed.bak"), home) ?? "", /never commits/);
+});
+
+test("dependency folders are judged by one rule in the walk and for the source folder: copies count, a venv counts only when it is one", async () => {
+  const root = plainFolder(1, "deps-game");
+  write(root, "node_modules.bak/lib/index.js", "x");
+  write(root, "node_modules (2)/lib/index.js", "x");
+  write(root, "tools/venv/lib/site.py", "x");
+  write(root, "tools/venv/pyvenv.cfg", "home = /usr/bin\n");
+  write(root, "levels/venv/level1.json", "{}");
+  write(root, ".yarn/install-state.gz.bak", "x");
+  await withBackend(async () => {
+    const r = await run(root);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    for (const p of ["node_modules.bak/", "node_modules (2)/", "tools/venv/"]) assert.equal(ex[p], "dependencies", p);
+    assert.equal(ex[".yarn/install-state.gz.bak"], "cache");
+    assert.ok(r.files.list.includes("levels/venv/level1.json"), "a folder merely named venv is the game's");
+  });
+  const base = tmp("verse8-upload-deps-");
+  const home = path.join(base, "not-home");
+  assert.match(refusedSource(path.join(base, "node_modules.bak/some-lib"), home) ?? "", /installed dependencies/);
+  assert.match(refusedSource(path.join(base, "node_modules (2)"), home) ?? "", /installed dependencies/);
+  assert.match(refusedSource(path.join(base, "game/.yarn/cache"), home) ?? "", /installed dependencies/);
+  write(base, "env/venv/pyvenv.cfg", "home = /usr/bin\n");
+  assert.match(refusedSource(path.join(base, "env/venv/lib"), home) ?? "", /installed dependencies/);
+  write(base, "work/venv/game/index.html", "<html></html>");
+  assert.equal(refusedSource(path.join(base, "work/venv/game"), home), null, "a folder merely named venv on the path");
+});
+
+test("run: a login that changed while the confirmation was open stops the upload before anything is sent or claimed", async () => {
+  const root = plainFolder(1, "relogin-game");
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    const host = hostThat(() => {
+      process.env.VERSE8_ACCESS_TOKEN = "tok-someone-else";
+      return RUN;
+    });
+    const r = await run(root, { planId: pre.planId }, host);
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.error, "plan_mismatch");
+    assert.match(r.message ?? JSON.stringify(r), /login changed/);
+    assert.equal(posts(calls).length, 0);
+    const record = fs.existsSync(uploadRecordPath()) ? JSON.parse(fs.readFileSync(uploadRecordPath(), "utf8")) : { attempts: [] };
+    assert.equal(record.attempts.length, 0, "nothing claimed");
   });
 });

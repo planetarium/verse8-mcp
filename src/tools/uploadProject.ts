@@ -136,6 +136,8 @@ const REASON_TEXT: Record<ExcludeReason, string> = {
  * Folder names (any letter case) that are left out whole. Build output
  * only at the top of the source folder or right next to a package.json
  * (a game's own `src/build/` is source); everything else at any depth.
+ * The `dependencies` names are judged through dependencyDir (copies
+ * count; a `venv` only when it is one).
  */
 export const UPLOAD_EXCLUDED_DIRS: Readonly<Record<string, ExcludeReason>> = {
   ".git": "repository_history",
@@ -217,13 +219,45 @@ const CONFIG_SECRET_DIRS = new Set(["gcloud", "gh", "verse8", "github cli"]);
 /** Names of the folders whose logins CONFIG_SECRET_DIRS sits under. */
 const CONFIG_PARENT_NAMES = new Set([".config", "roaming"]);
 /**
- * Files a checkpoint never commits, by name at any depth, in any letter
+ * Names a checkpoint never commits, by name at any depth, in any letter
  * case and behind a copy suffix, as the agent8 container snapshot leaves
  * them out (apps/container-agent/src/utils/snapshot.ts EXCLUDED_FILES):
  * the plain names of the checkpoint's own NEVER_COMMIT_FILES (`.secret`,
  * `.deployed`). `.secret` is a secret name as well.
  */
 const NEVER_COMMIT_NAMES = new Set(NEVER_COMMIT_FILES.filter((p) => !p.includes("/")).map((p) => p.toLowerCase()));
+
+/**
+ * Why a file or folder of this name is never committed, or null: the one
+ * rule for files, folders and the source folder's path, as the snapshot
+ * skips files and folders alike by name.
+ */
+function neverCommitName(name: string): ExcludeReason | null {
+  const o = originalName(winName(name));
+  if (!NEVER_COMMIT_NAMES.has(o)) return null;
+  return SECRET_FILE_NAMES.has(o) ? "secret" : "never_commit";
+}
+
+/** Folder names that are a Python virtual environment only when they hold one (`pyvenv.cfg`). */
+const PYTHON_ENV_DIRS = new Set([".venv", "venv"]);
+
+/**
+ * Whether the folder `abs` (named `name`, inside a folder named
+ * `parentName`) holds installed dependencies: the one rule the walk and
+ * refusedSource share, so a copy (`node_modules.bak`, `node_modules (2)`)
+ * is judged alike in both. `node_modules` and the like by name; `venv` /
+ * `.venv` only when it is a virtual environment (it holds `pyvenv.cfg`), so
+ * a folder that is merely named so is not; `.yarn/cache`,
+ * `.yarn/unplugged` and `.cargo/registry` under their parents.
+ */
+export function dependencyDir(abs: string, name: string, parentName: string): boolean {
+  const o = originalName(winName(name));
+  const up = originalName(winName(parentName));
+  if (up === ".yarn" && YARN_GENERATED_DIRS.has(o)) return true;
+  if (up === ".cargo" && o === "registry") return true;
+  if (!hasOwn(UPLOAD_EXCLUDED_DIRS, o) || UPLOAD_EXCLUDED_DIRS[o] !== "dependencies") return false;
+  return PYTHON_ENV_DIRS.has(o) ? isRegularFile(path.join(abs, "pyvenv.cfg")) : true;
+}
 
 /**
  * Folders that are never a source folder nor inside one: they hold secrets
@@ -318,11 +352,13 @@ export function originalName(name: string): string {
 /**
  * Install settings (and their copies): uploaded unless they hold a
  * login line, a client key or a client certificate (`key=`, `cert=`, or an
- * inline private key). A `ca=` line alone is a public CA certificate the
- * install may need, so it does not keep the file back.
+ * inline private key), or a URL with a login in it
+ * (`https-proxy=http://user:pw@host`, `registry=https://user:pw@host/`).
+ * A `ca=` line alone is a public CA certificate the install may need, so it
+ * does not keep the file back.
  */
 export const INSTALL_SETTING_FILES = new Set([".npmrc", ".yarnrc", ".yarnrc.yml"]);
-const INSTALL_AUTH_RE = /(_authtoken|_auth\b|_password|\bpassword\b|npmauthtoken|npmauthident|npmalwaysauth|\busername\s*=|(^|[:\s])(key|cert)\s*=|-----BEGIN [A-Z ]*PRIVATE KEY)/im;
+const INSTALL_AUTH_RE = /(_authtoken|_auth\b|_password|\bpassword\b|npmauthtoken|npmauthident|npmalwaysauth|\busername\s*=|(^|[:\s])(key|cert)\s*=|:\/\/[^/\s]*@|-----BEGIN [A-Z ]*PRIVATE KEY)/im;
 /** Said wherever these files are reported. */
 const INSTALL_LEFT_OUT = "they hold a login, client key or client certificate line";
 
@@ -359,10 +395,14 @@ export function excludedFile(name: string): ExcludeReason | null {
 
 const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 
-/** Why a folder of this name is left out whole, or null. A copy of a secret or history folder (`.verse8.bak`, `.ssh copy`) counts as that folder. */
+/**
+ * Why a folder of this name is left out whole, or null. A copy of a secret
+ * or history folder (`.verse8.bak`, `.ssh copy`) counts as that folder.
+ * Dependency folders are dependencyDir's to judge (it may look inside).
+ */
 export function excludedDir(name: string): ExcludeReason | null {
   const n = winName(name);
-  if (hasOwn(UPLOAD_EXCLUDED_DIRS, n)) return UPLOAD_EXCLUDED_DIRS[n];
+  if (hasOwn(UPLOAD_EXCLUDED_DIRS, n)) return UPLOAD_EXCLUDED_DIRS[n] === "dependencies" ? null : UPLOAD_EXCLUDED_DIRS[n];
   const o = originalName(n);
   const why = hasOwn(UPLOAD_EXCLUDED_DIRS, o) ? UPLOAD_EXCLUDED_DIRS[o] : null;
   return why === "secret" || why === "repository_history" ? why : null;
@@ -404,24 +444,27 @@ function isInside(child: string, parent: string): boolean {
 export function refusedSource(sourceDir: string, home: string = os.homedir()): string | null {
   const real = realOr(sourceDir);
   for (const candidate of [path.resolve(sourceDir), real]) {
-    const parts = candidate.split(/[\\/]+/).filter((x) => x.length > 0);
-    for (let i = 0; i < parts.length; i++) {
-      const p = parts[i];
+    // Each folder of the path with its parent's name, judged by the walk's
+    // own rules; the outermost one found is named.
+    let found: string | null = null;
+    for (let dir = candidate; path.dirname(dir) !== dir; dir = path.dirname(dir)) {
+      const p = path.basename(dir);
+      const parent = path.basename(path.dirname(dir));
       const n = NEVER_SOURCE_DIRS.has(winName(p)) ? winName(p) : originalName(winName(p));
       if (NEVER_SOURCE_DIRS.has(n)) {
-        return `it is, or sits inside, a \`${p}\` folder, which holds ${UPLOAD_EXCLUDED_DIRS[n] === "repository_history" ? "repository history (and, in a clone, the token in its origin URL)" : "secret values"}`;
-      }
-      // A tool's login folder under a `.config` or `Roaming` folder (copies
-      // of either too: `.config.bak/gh`), and Windows' `AppData/Roaming/GitHub CLI`.
-      const up = i > 0 ? originalName(winName(parts[i - 1])) : "";
-      if (CONFIG_PARENT_NAMES.has(up) && CONFIG_SECRET_DIRS.has(n)) {
-        return `it is, or sits inside, the \`${parts[i - 1]}/${p}\` folder, which holds a tool's login`;
-      }
-      // Inside installed dependencies (`node_modules/some-lib`): not a game's own folder.
-      if (UPLOAD_EXCLUDED_DIRS[n] === "dependencies" && hasOwn(UPLOAD_EXCLUDED_DIRS, n)) {
-        return `it is, or sits inside, a \`${p}\` folder of installed dependencies`;
+        found = `it is, or sits inside, a \`${p}\` folder, which holds ${UPLOAD_EXCLUDED_DIRS[n] === "repository_history" ? "repository history (and, in a clone, the token in its origin URL)" : "secret values"}`;
+      } else if (CONFIG_PARENT_NAMES.has(originalName(winName(parent))) && CONFIG_SECRET_DIRS.has(n)) {
+        // A tool's login folder under a `.config` or `Roaming` folder (copies
+        // of either too: `.config.bak/gh`), and Windows' `AppData/Roaming/GitHub CLI`.
+        found = `it is, or sits inside, the \`${parent}/${p}\` folder, which holds a tool's login`;
+      } else if (neverCommitName(p)) {
+        found = `it is, or sits inside, a \`${p}\` folder, which a checkpoint never commits`;
+      } else if (dependencyDir(dir, p, parent)) {
+        // Inside installed dependencies (`node_modules/some-lib`): not a game's own folder.
+        found = `it is, or sits inside, a \`${p}\` folder of installed dependencies`;
       }
     }
+    if (found) return found;
   }
   if (isInside(real, realOr(verse8ConfigDir()))) return "it is, or sits inside, the Verse8 config folder (the login token and the upload record)";
   // The config roots themselves: they hold many tools' logins side by side.
@@ -662,9 +705,10 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitigno
         // `dist`, `.next` and the like always, and `build` only with a
         // package.json (a Unity WebGL export's `Build/` is the game).
         if (why === "build_output" && !besidePackage && (relDir !== "" || n === "build")) why = null;
-        if (!why && parentName === ".yarn" && YARN_GENERATED_DIRS.has(n)) why = "dependencies";
+        // A `.secret` or `.deployed` folder, as the snapshot skips it: the same name rule as for files.
+        if (!why) why = neverCommitName(name);
+        if (!why && dependencyDir(abs, name, parentName)) why = "dependencies";
         if (!why && CONFIG_PARENT_NAMES.has(originalName(parentName)) && CONFIG_SECRET_DIRS.has(originalName(n))) why = "secret";
-        if (!why && parentName === ".cargo" && n === "registry") why = "dependencies";
         if (!why && config && st.dev === config.dev && st.ino === config.ino) why = "secret";
         if (!why && isBareRepository(abs)) why = "repository_history";
         if (!why && gitignored(levels, posixRel(rel), true, budget)) why = "gitignore";
@@ -678,10 +722,10 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitigno
       // `.git` as a file (a worktree or submodule pointer) is history too.
       let why: ExcludeReason | null = n === ".git" ? "repository_history" : excludedFile(name);
       // Local state a checkpoint never commits (`.secret`, `.deployed`), by the checkpoint's own list.
-      if (!why && NEVER_COMMIT_NAMES.has(originalName(n))) why = "never_commit";
+      if (!why) why = neverCommitName(name);
       // The original game's verse identity, at the top only, as agent8's fork does.
       if (!why && relDir === "" && ROOT_VERSE_IDENTITY_FILES.has(originalName(n))) why = "verse_identity";
-      if (!why && parentName === ".yarn" && YARN_GENERATED_FILES.has(n)) why = "cache";
+      if (!why && originalName(parentName) === ".yarn" && YARN_GENERATED_FILES.has(originalName(n))) why = "cache";
       if (!why && gitignored(levels, posixRel(rel), false, budget)) why = "gitignore";
       if (why) {
         excluded.push({ path: posixRel(rel), reason: why });
@@ -1639,6 +1683,11 @@ export async function runUploadProject(input: UploadProjectInput, cwd: string = 
     claim = await updateRecords(
       (all) => {
         if (isCancelledNow(host)) return cancelled();
+        // The login is read again: one changed while the prompt was open
+        // (logged out, or in as someone else) is not the one the user confirmed for.
+        if (resolveToken(cwd).token !== token) {
+          return opFail("plan_mismatch", "Nothing was sent: the Verse8 login changed while the confirmation was open. Preview again (no planId) so the user confirms the upload for the current login.");
+        }
         const found = all.attempts.find((a) => a.planId === id);
         if (found) return recorded(sendThis.sourceDir, found);
         const sending = all.attempts.find((a) => a.folder === folder && statusOf(a) === "sending");

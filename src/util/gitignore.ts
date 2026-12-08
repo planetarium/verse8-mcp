@@ -2,8 +2,9 @@
  * The patterns of one .gitignore file, matched the way git matches them
  * (gitignore(5), git's wildmatch), against one path at a time:
  *
- *  - a UTF-8 byte-order mark at the start of the file is skipped; file
- *    names are compared composed (NFC), patterns as written;
+ *  - a UTF-8 byte-order mark at the start of the file is skipped; patterns
+ *    are taken as written, and file names are made composed (NFC) on
+ *    macOS only, as git does there;
  *  - a blank line or a line starting with `#` is skipped (`\#` is a `#`);
  *    trailing spaces are dropped unless escaped with `\`;
  *  - a leading `!` re-includes (`\!` is a `!`);
@@ -235,9 +236,8 @@ function trimTrailingSpaces(line: string): string {
 export function parseGitignore(text: string, ignorecase: boolean): GitignoreRule[] & { skipped: number } {
   const rules = [] as unknown as GitignoreRule[] & { skipped: number };
   rules.skipped = 0;
-  // Patterns are taken as written; only file names are made composed (NFC),
-  // as git on macOS does (core.precomposeunicode): macOS hands out
-  // decomposed (NFD) names.
+  // Patterns are taken as written; file names are made composed (NFC) on
+  // macOS only, as git does there (see PRECOMPOSE_NAMES).
   const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   for (const raw of body.split("\n")) {
     if (rules.length >= MAX_GITIGNORE_RULES) {
@@ -361,6 +361,14 @@ function matches(tokens: Token[], text: string, ignorecase: boolean): boolean {
 }
 
 /**
+ * Whether file names are made composed (NFC) before matching: on macOS
+ * only, as git does there (core.precomposeunicode; macOS hands out
+ * decomposed names). Elsewhere git compares the bytes as they are, so a
+ * decomposed pattern matches a decomposed name and not a composed one.
+ */
+const PRECOMPOSE_NAMES = process.platform === "darwin";
+
+/**
  * What these rules say about `relPosix` (relative to the .gitignore's
  * folder, `/`-separated, no trailing `/`): ignored, re-included, or
  * neither when no rule matches. `isDir`: the path is a folder. `budget`:
@@ -373,7 +381,7 @@ export function matchGitignore(
   isDir: boolean,
   budget?: GitignoreBudget,
 ): { ignored: boolean; unignored: boolean } {
-  relPosix = relPosix.normalize("NFC");
+  if (PRECOMPOSE_NAMES) relPosix = relPosix.normalize("NFC");
   const name = relPosix.slice(relPosix.lastIndexOf("/") + 1);
   for (let i = rules.length - 1; i >= 0; i--) {
     const r = rules[i];
