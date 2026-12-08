@@ -845,6 +845,26 @@ test("runDeploy dryRun: a type the server lists that the tool schema does not kn
   assert.deepEqual(ok.warnings, [], "a list fallback is a notice, not a warning that asks for confirmation");
 });
 
+test("runDeploy (real run): a tag with a comma is refused before anything is committed, built or uploaded", async () => {
+  const dir = makeProject();
+  fs.writeFileSync(path.join(dir, "pending.txt"), "not committed yet\n");
+  const { calls, handler } = router(updateRoutes());
+  const real = deployInputSchema.parse({ projectDir: dir, skipAttachCheck: true, ...NOTES, tags: ["x,__MSU", "RPG, Puzzle"] });
+  const res = await withEnvToken(() => withFetch(handler, () => runDeploy(real, dir)));
+  assert.equal(res.ok, false, JSON.stringify(res));
+  assert.equal(res.stage, "validate");
+  assert.equal(res.error, "invalid_input");
+  assert.deepEqual(res.rejectedTags.map((t) => t.tag), ["x,__MSU", "RPG, Puzzle"]);
+  assert.match(res.hint, /contains a comma/);
+  assert.deepEqual(calls.filter((c) => !c.key.startsWith("GET")), [], "nothing uploaded or published");
+  assert.throws(() => execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, stdio: "pipe" }), "the checkpoint did not commit");
+});
+
+test("deployInputSchema: a tag is at most 50 characters, as in verse8_verse", () => {
+  assert.ok(deployInputSchema.parse({ tags: ["x".repeat(50)] }));
+  assert.throws(() => deployInputSchema.parse({ tags: ["x".repeat(51)] }));
+});
+
 test("runDeploy dryRun: a tag that is a system tag once trimmed is refused before any network call", async () => {
   const dir = makeProject();
   const { calls, handler } = router(firstDeployRoutes());

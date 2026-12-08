@@ -410,6 +410,38 @@ test("update tags: a stored system tag with a leading space is still a system ta
   });
 });
 
+test("update tags: a tag with a comma is refused before any write (the server splits tags on commas)", async () => {
+  const dir = project();
+  await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async (calls) => {
+    const r = await run(dir, { action: "update", tags: ["RPG, Puzzle"] });
+    assert.equal(r.error, "invalid_input");
+    assert.deepEqual(r.rejectedTags.map((t) => t.tag), ["RPG, Puzzle"]);
+    assert.match(r.hint, /contains a comma.*pass each tag as its own item/);
+    assert.deepEqual(writes(calls), []);
+  });
+});
+
+test("release_note_update: the host cancelled the call before the write → nothing is written", async () => {
+  const dir = project();
+  const host = { canAsk: true, ask: async () => ({ action: "accept", content: { choice: "Run" } }), isCancelled: () => true };
+  await withApi(
+    {
+      [`GET /v1/verse/${VERSE}/release-notes/version/3`]: () => json(200, NOTE),
+      "GET /v1/auth/verify": () => json(200, { userUid: 100012, walletAddress: "0xabc" }),
+      "PUT /v1/release-notes/92": (_u, body) => json(200, { ...NOTE, ...body }),
+    },
+    async (calls) => {
+      const input = { action: "release_note_update", buildVersion: 3, releaseNoteTitle: "v3.1" };
+      const pre = await run(dir, input);
+      const r = await runVerseOps(verseOpsInputSchema.parse({ projectDir: dir, ...input, planId: pre.planId }), dir, host);
+      assert.equal(r.ok, false, JSON.stringify(r));
+      assert.equal(r.error, "confirm_unavailable");
+      assert.match(r.hint, /^Nothing was changed: the host cancelled this tool call/);
+      assert.deepEqual(writes(calls), []);
+    },
+  );
+});
+
 test("update tags: the same tags in another case are no change", async () => {
   const dir = project();
   await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async (calls) => {

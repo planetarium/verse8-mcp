@@ -21,7 +21,7 @@
  * A list that cannot be read falls back to the built-in rules, reported as a
  * notice (not a warning: it says nothing about the listing itself). A new tag
  * the web's tag picker could not type is still sent (the server takes it),
- * with a notice; only an empty tag is refused. Colors that cannot be read are
+ * with a notice; only an empty tag or one with a comma is refused. Colors that cannot be read are
  * left out with a warning and never stop a deploy.
  */
 
@@ -136,7 +136,7 @@ export function normalizeTag(tag: string): string {
 
 /**
  * Why the web's tag picker could not create this tag, or null when it could.
- * Only an empty tag is refused (matchTags); any other answer is a notice —
+ * Only an empty tag (or one with a comma) is refused (matchTags); any other answer is a notice —
  * the server takes such a tag, the web just could not type it.
  */
 export function newTagProblem(tag: string): string | null {
@@ -187,7 +187,7 @@ export type TagResolution =
       /** List-read failures and search limits: what was not checked. */
       notices: string[];
     }
-  /** Only an empty tag (after trimming) is refused. */
+  /** Only an empty tag (after trimming) or one with a comma is refused. */
   | { ok: false; rejected: Array<{ tag: string; reason: string }>; notices: string[] };
 
 /**
@@ -197,7 +197,7 @@ export type TagResolution =
  * for it (the places the web picker shows); a match is sent with the existing
  * spelling. A tag with no match is a new tag. One the web's tag picker could
  * not type (too long, other characters) is still sent — the server takes it —
- * with a notice saying so; only an empty tag is refused.
+ * with a notice saying so; only an empty tag or one with a comma is refused.
  */
 export async function resolveUserTags(given: readonly string[], onGame: readonly string[], official: OfficialTags): Promise<TagResolution> {
   return matchTags(given, onGame, await lookUpTags(given, official, onGame));
@@ -277,6 +277,14 @@ export function matchTags(given: readonly string[], onGame: readonly string[], l
   const webCannotType: Array<{ tag: string; reason: string }> = [];
   const out: string[] = [];
   given.forEach((t, i) => {
+    // The server stores tags as a comma-separated list (g2-sync simple-array),
+    // so "RPG, Puzzle" would come back as two tags (one with a leading space,
+    // and past the 5-tag limit) and "x,__MSU" is refused only after the game
+    // files are uploaded. Refused up front, like an empty tag.
+    if (normalizeTag(t).includes(",")) {
+      rejected.push({ tag: t, reason: COMMA_REASON });
+      return;
+    }
     const existing = known[i] ?? searched[i];
     let tag: string;
     if (existing !== undefined) {
@@ -304,10 +312,12 @@ export function matchTags(given: readonly string[], onGame: readonly string[], l
   return { ok: true, tags: out, matched, notices };
 }
 
-/** The refusal text: only an empty tag is refused. */
+const COMMA_REASON = "contains a comma; the server splits tags on commas, so pass each tag as its own item";
+
+/** The refusal text: a tag is refused only when empty or when it contains a comma. */
 export function rejectedTagsHint(rejected: Array<{ tag: string; reason: string }>, options: string[] | null): string {
   const listed = rejected.map((r) => `"${r.tag}" (${r.reason})`).join(", ");
-  return `These tags are empty once their surrounding spaces are removed: ${listed}. Pass 1–5 tags with text; an existing tag can be used in any letter case.${options ? ` Existing tags: ${options.join(", ")}.` : ""}`;
+  return `These tags cannot be sent: ${listed}. Pass 1–5 tags, one tag per item, each with text and no comma; an existing tag can be used in any letter case.${options ? ` Existing tags: ${options.join(", ")}.` : ""}`;
 }
 
 /** A given tag that is a system tag once its surrounding spaces go. */
@@ -371,14 +381,25 @@ export const COVER_DOWNLOAD_TIMEOUT_MS = 15_000;
  */
 export const COVER_HOST = "contents.verse8.net";
 const LEGACY_COVER_HOST = "contents.verse8.io";
+/**
+ * Where image_asset_generate and verse8_upload_asset put their files
+ * (mcp-agent8 develop fbb0d748 packages/server/src/tools/asset-generate/
+ * common/constants.ts GAME_SERVER_ASSET_ORIGIN:
+ * `https://agent8-games.verse8.io/<verse>/mcp-uploads/static-assets/<file>`).
+ * The deploy hint tells the agent to pass such a result as imageUrl; the host
+ * answers directly, without a redirect.
+ */
+export const GENERATED_ASSET_HOST = "agent8-games.verse8.io";
 
 /**
- * The URL a hosted cover is downloaded from, or null when it is not on the
- * content CDN. Only `https://contents.verse8.net` is read; a
- * `contents.verse8.io` URL is rewritten to it before the request (instead of
- * following its redirect, which is never followed). The URL comes from the
- * agent or a stored listing and the bytes go on to verse8.io, so no other
- * host is read; a cover elsewhere gets no new theme colors.
+ * The URL a hosted cover is downloaded from, or null when it is on neither
+ * host covers come from. Only `https://contents.verse8.net` (the content
+ * CDN) and `https://agent8-games.verse8.io` (generated and uploaded assets)
+ * are read; a `contents.verse8.io` URL is rewritten to `.net` before the
+ * request (instead of following its redirect, which is never followed). The
+ * URL comes from the agent or a stored listing and the bytes go on to
+ * verse8.io, so no other host is read; a cover elsewhere gets no new theme
+ * colors.
  */
 export function coverDownloadUrl(url: string): URL | null {
   let u: URL;
@@ -390,7 +411,7 @@ export function coverDownloadUrl(url: string): URL | null {
   if (u.protocol !== "https:" || u.port !== "" || u.username !== "" || u.password !== "") return null;
   const host = u.hostname.toLowerCase();
   if (host === LEGACY_COVER_HOST) u.hostname = COVER_HOST;
-  else if (host !== COVER_HOST) return null;
+  else if (host !== COVER_HOST && host !== GENERATED_ASSET_HOST) return null;
   return u;
 }
 
@@ -416,7 +437,10 @@ async function downloadImage(url: string): Promise<{ ok: true; blob: Blob; filen
     } catch {
       /* keep "not a URL" */
     }
-    return { ok: false, reason: `the cover is not on the verse8 content CDN (https://${COVER_HOST}), so it was not downloaded: ${where}` };
+    return {
+      ok: false,
+      reason: `the cover is not on the verse8 content CDN (https://${COVER_HOST}) or the generated-asset host (https://${GENERATED_ASSET_HOST}), so it was not downloaded: ${where}`,
+    };
   }
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), COVER_DOWNLOAD_TIMEOUT_MS);

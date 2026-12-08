@@ -32,7 +32,7 @@ import {
   deriveProjectPathFromOrigin,
   detectGameserver,
 } from "./preview.js";
-import { confirmGate, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
+import { confirmGate, isCancelledNow, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
 import type { ThemeColors } from "../api/verse8Web.js";
 import {
@@ -195,11 +195,11 @@ export const deployInputSchema = checkpointInputSchema
       .optional()
       .describe("Public (listed), Unlisted (link only), Private (owner only). First deploy default Public; update keeps the current value."),
     tags: z
-      .array(z.string().min(1))
+      .array(z.string().min(1).max(50))
       .max(WEB_PUBLISH_FORM.TAGS_MAX)
       .optional()
       .describe(
-        "User tags (1–5, no `__` prefix). First deploy needs at least one; update keeps the current user tags when omitted. Prefer existing tags (dryRun lists them as tagOptions); one that matches an existing tag in another letter case is sent with the existing spelling. A new tag the web could not type (over 15 characters, characters other than letters, digits and spaces) is still sent, with a notice.",
+        "User tags (1–5, each ≤50 characters with no comma, no `__` prefix). First deploy needs at least one; update keeps the current user tags when omitted. Prefer existing tags (dryRun lists them as tagOptions); one that matches an existing tag in another letter case is sent with the existing spelling. A new tag the web could not type (over 15 characters, characters other than letters, digits and spaces) is still sent, with a notice.",
       ),
     allowRemix: z.boolean().optional(),
     isMobileSupported: z.boolean().optional(),
@@ -1613,6 +1613,18 @@ export async function runDeploy(
     } else warnings.push(themeColorFailedWarning(read.reason));
   }
   const publishBody = buildPublishBody({ mode, verseId, playUrl, fields, tags: publishTags, existing: current, parentVerseId });
+  // A call the host has already given up on (its tool timeout passed during
+  // the build) must not write the verse record behind the agent's back: the
+  // agent has reported a failure and may run the deploy again. The files are
+  // uploaded by now, so the result says so (filesLive).
+  if (isCancelledNow(host)) {
+    return fail(
+      "publish",
+      "confirm_unavailable",
+      `The host cancelled this tool call while the deploy was still running (its tool timeout is shorter than the build), so the verse record was not written. The game files are already uploaded at ${playUrl}; only the verse record was not updated. Raise the host's tool timeout for this server (Claude Code: MCP_TIMEOUT; Codex: tool_timeout_sec) and run verse8_deploy again.`,
+      { steps: completed, playUrl, filesLive: true },
+    );
+  }
   let published;
   try {
     published = mode === "first" ? await createVerse(publishBody, token) : await updateVerse(verseId, publishBody, token);

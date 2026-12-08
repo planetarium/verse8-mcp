@@ -82,7 +82,7 @@ export const verseOpsInputSchema = z
       .max(WEB_PUBLISH_FORM.TAGS_MAX)
       .optional()
       .describe(
-        "update: user tags (1–5, no `__` prefix). System tags already on the verse are kept by the server. An existing tag in another letter case is sent with its existing spelling; a new tag the web could not type (over 15 characters, other characters) is still sent, with a notice.",
+        "update: user tags (1–5, each ≤50 characters with no comma, no `__` prefix). System tags already on the verse are kept by the server. An existing tag in another letter case is sent with its existing spelling; a new tag the web could not type (over 15 characters, other characters) is still sent, with a notice.",
       ),
     thumbnailPath: z.string().min(1).optional().describe("update: local cover image (png/jpg/gif/webp ≤4 MB), uploaded when it runs."),
     imageUrl: z.string().url().optional().describe("update: already-hosted cover image URL."),
@@ -212,7 +212,7 @@ async function runVerseOpsWith(input: VerseOpsInput, serverCwd: string, auth: To
       }
       case "release_note_update":
         if (!ctx.ok) return ctx as OpFail;
-        return await runReleaseNoteUpdate(input, ctx.projectDir, ctx.verseId, ctx.token);
+        return await runReleaseNoteUpdate(input, ctx.projectDir, ctx.verseId, ctx.token, host);
       case "analytics":
         if (!ctx.ok) return ctx as OpFail;
         return await runAnalytics(input, ctx.verseId, ctx.token);
@@ -481,7 +481,7 @@ async function findReleaseNote(verseId: string, input: VerseOpsInput): Promise<{
   return note ? { ok: true, note } : opFail("not_found", `No release note with id ${input.releaseNoteId} among this verse's latest 100.`);
 }
 
-async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, verseId: string, token: string): Promise<VerseOpsResult> {
+async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, verseId: string, token: string, host?: ConfirmHost): Promise<VerseOpsResult> {
   if (input.buildVersion === undefined && input.releaseNoteId === undefined) {
     return opFail("invalid_input", "release_note_update needs buildVersion or releaseNoteId (see action release_notes).");
   }
@@ -557,6 +557,8 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
     if (!up.ok) return opFail(up.error, `releaseNoteImagePath: ${up.hint}`);
     body.imageUrl = up.url;
   }
+  // A call the host has already given up on (e.g. during the image upload) must not write.
+  if (isCancelledNow(host)) return cancelledWhileWaiting(!!input.releaseNoteImagePath);
   const r = await v8Request<ReleaseNote>("PUT", `/v1/release-notes/${note.id}`, { token, body });
   if (!r.ok) return apiFail(`PUT /v1/release-notes/${note.id}`, r);
   return { ok: true, action: "release_note_update", dryRun: false, verseId, releaseNote: r.data ?? { id: note.id }, changes, warnings, ...(notices.length > 0 ? { notices } : {}) };

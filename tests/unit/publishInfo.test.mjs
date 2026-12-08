@@ -10,6 +10,7 @@ import {
   COVER_DOWNLOAD_TIMEOUT_MS,
   COVER_HOST,
   coverDownloadUrl,
+  GENERATED_ASSET_HOST,
   RELEASE_TYPES_FAILURE_TTL_MS,
   RELEASE_TYPES_TTL_MS,
   newTagProblem,
@@ -236,7 +237,17 @@ test("resolveUserTags: a new tag the web's tag picker could not type is sent as 
   const empty = await withFetch(answer(200, { tags: [] }), () => resolveUserTags(["RPG", "  "], [], { names: ["RPG"] }));
   assert.equal(empty.ok, false);
   assert.deepEqual(empty.rejected, [{ tag: "  ", reason: "empty" }]);
-  assert.match(rejectedTagsHint(empty.rejected, ["RPG"]), /empty once their surrounding spaces are removed: "  ".*Existing tags: RPG/);
+  assert.match(rejectedTagsHint(empty.rejected, ["RPG"]), /cannot be sent: "  " \(empty\).*one tag per item.*Existing tags: RPG/);
+});
+
+test("resolveUserTags: a tag with a comma is refused (the server splits tags on commas), whatever it would match", async () => {
+  const r = await withFetch(answer(200, { tags: [{ id: 1, name: "RPG" }] }), () =>
+    resolveUserTags(["RPG, Puzzle", "x,__MSU", "Action"], [], { names: ["RPG", "Action"] }),
+  );
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.rejected.map((x) => x.tag), ["RPG, Puzzle", "x,__MSU"]);
+  assert.ok(r.rejected.every((x) => /contains a comma.*pass each tag as its own item/.test(x.reason)));
+  assert.match(rejectedTagsHint(r.rejected, null), /"RPG, Puzzle" \(contains a comma/);
 });
 
 test("resolveUserTags: a full search page with no exact match → the tag is sent as new, and the notice says one may have been missed", async () => {
@@ -378,6 +389,22 @@ test("readThemeColors: a contents.verse8.io cover is read from contents.verse8.n
   assert.deepEqual(seen, ["contents.verse8.net/verses/a/c.jpg", "verse8.io/api/analyze-image"]);
   assert.equal(coverDownloadUrl("https://contents.verse8.io/x.png?v=1").href, "https://contents.verse8.net/x.png?v=1");
   assert.equal(COVER_HOST, "contents.verse8.net");
+});
+
+test("readThemeColors: a generated asset on agent8-games.verse8.io (image_asset_generate / verse8_upload_asset) is downloaded as is", async () => {
+  const seen = [];
+  const handler = async (url) => {
+    const u = new URL(url);
+    seen.push(`${u.host}${u.pathname}`);
+    if (u.host === "agent8-games.verse8.io") return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } });
+    return new Response(JSON.stringify({ imageQuadrants: QUADS }), { status: 200 });
+  };
+  const url = "https://agent8-games.verse8.io/0xabc-1700000000000/mcp-uploads/static-assets/cover-1710000000000.png";
+  const r = await withFetch(handler, () => readThemeColors({ kind: "url", url }));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(seen, ["agent8-games.verse8.io/0xabc-1700000000000/mcp-uploads/static-assets/cover-1710000000000.png", "verse8.io/api/analyze-image"]);
+  assert.equal(coverDownloadUrl(url).href, url);
+  assert.equal(GENERATED_ASSET_HOST, "agent8-games.verse8.io");
 });
 
 test("readThemeColors: no other host, scheme, port or credentials is downloaded from", async () => {

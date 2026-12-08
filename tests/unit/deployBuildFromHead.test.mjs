@@ -862,6 +862,19 @@ test("deploy with visibility Private: whatever the game became during the build,
   assert.equal(posts[0].visibility, "Private");
 });
 
+test("deploy: the host cancelled the call during the build → no publish; the result says the files are already uploaded (filesLive)", async () => {
+  const dir = freshProject();
+  // A host whose tool timeout passed while the deploy ran.
+  const host = { canAsk: false, ask: async () => ({ action: "cancel" }), isCancelled: () => true };
+  const { res, posts } = await deployOverTime(dir, { readings: [{ visibility: "Public" }], host });
+  assert.equal(res.ok, false, JSON.stringify(res).slice(0, 400));
+  assert.equal(res.stage, "publish");
+  assert.equal(res.error, "confirm_unavailable");
+  assert.equal(res.filesLive, true);
+  assert.match(res.hint, /host cancelled this tool call.*game files are already uploaded at https:\/\/agent8-games\.verse8\.io\//);
+  assert.deepEqual(posts, [], "no POST /v1/verse/update");
+});
+
 test("deploy: the game cannot be read again before publishing → not published, and the result says the files are already uploaded", async () => {
   const dir = freshProject();
   const { bin } = fakeToolchain(dir);
