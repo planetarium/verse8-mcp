@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import ignore, { type Ignore } from "ignore";
+import { matchGitignore, parseGitignore, type GitignoreRule } from "../util/gitignore.js";
 import { z } from "zod";
 import { getAgent8BackendBaseUrl, tolerantJsonParse } from "../api/agent8Backend.js";
 import { getConfigTokenPath, rejectedTokenHint, resolveToken, type TokenWhere } from "../context/token.js";
@@ -115,7 +115,7 @@ export type ExcludeReason =
   | "unreadable";
 
 const REASON_TEXT: Record<ExcludeReason, string> = {
-  gitignore: "matched by a .gitignore in the folder (git would not commit it, so the project does not get it either)",
+  gitignore: "matched by a .gitignore inside the folder, read with git's pattern rules (also when git already tracks the file; .gitignore files above the folder are not read)",
   secret: "a file or folder with a known secret name, or install settings holding a login, client key or client certificate line (keys, tokens, passwords)",
   dependencies: "installed dependencies (reinstalled from the package files)",
   build_output: "build output next to a package.json or at the top (made again by the build)",
@@ -203,10 +203,39 @@ const SECRET_FILE_NAMES = new Set([
   "credentials.json",
   "secrets.json",
   "client_secret.json",
+  // Tools' credential files, by the names those tools give them: AWS
+  // (`credentials`), Cargo (`credentials.toml`), gcloud
+  // (`application_default_credentials.json`, `adc.json`, `credentials.db`,
+  // `access_tokens.db`). None of them is a name a game's own file takes.
+  "credentials",
+  "credentials.toml",
   "application_default_credentials.json",
+  "adc.json",
+  "credentials.db",
+  "access_tokens.db",
 ]);
+/**
+ * Key, certificate-store and Terraform state / variable extensions, rare in
+ * source names: wherever they stand in the name (`server.pem.bak`,
+ * `terraform.tfvars.json`, `prod.auto.tfvars.json`, `x.p12.png`).
+ */
+const SECRET_EXTS_ANYWHERE = new Set(["pem", "p12", "pfx", "jks", "keystore", "tfvars", "tfstate"]);
+/** Key and secret-variable extensions that are also common words in source names: `env`, `key`. */
+const SECRET_EXTS_WORDS = new Set(["key", "env"]);
 /** Key, certificate-store and secret-variable files, by their last extension (after copy suffixes are dropped). */
-const SECRET_LAST_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "env", "tfvars", "tfstate"]);
+const SECRET_LAST_EXTS = new Set([...SECRET_EXTS_ANYWHERE, ...SECRET_EXTS_WORDS]);
+/**
+ * Last extensions of a game's own files: code, data, markup, images, audio,
+ * video, 3D, fonts. A name that ends in one of these is a game's file even
+ * with `env` or `key` before it (`config.env.test.ts`, `door.key.png`).
+ */
+const SAFE_LAST_EXTS = new Set([
+  "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc", "json5", "yaml", "yml", "toml", "xml", "csv",
+  "md", "mdx", "html", "htm", "css", "scss", "sass", "less", "vue", "svelte", "glsl", "vert", "frag", "wgsl", "hlsl", "lua", "py",
+  "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico", "bmp", "tga", "dds", "ktx", "ktx2", "basis", "hdr", "exr", "psd",
+  "mp3", "ogg", "wav", "m4a", "aac", "flac", "opus", "mid", "midi", "mp4", "webm", "mov",
+  "glb", "gltf", "fbx", "obj", "mtl", "vrm", "ttf", "otf", "woff", "woff2", "atlas",
+]);
 /** Deployment stages that follow `.env.` / `.key.` in env and key file names. */
 const STAGE_WORDS = new Set(["local", "dev", "development", "prod", "production", "staging", "stage", "test", "testing", "qa"]);
 /** Plain-text last extensions a key or env file is saved under. */
@@ -255,16 +284,20 @@ export function excludedFile(name: string): ExcludeReason | null {
   if (n.startsWith(".env") || o.startsWith(".env")) return "secret";
   if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(o)) return "secret";
   if (SECRET_FILE_NAMES.has(o) || SECRET_NAME_RE.test(o)) return "secret";
-  const dot = o.lastIndexOf(".");
-  if (dot > 0 && SECRET_LAST_EXTS.has(o.slice(dot + 1))) return "secret";
-  // A secret extension before the last one, in the shapes env and key files
+  const segs = o.split(".").slice(1);
+  const last = segs.length > 0 ? segs[segs.length - 1] : "";
+  if (SECRET_LAST_EXTS.has(last)) return "secret";
+  if (segs.some((s) => SECRET_EXTS_ANYWHERE.has(s))) return "secret";
+  // `env` / `key` before the last extension, in the shapes env and key files
   // take: followed by a deployment stage (`prod.env.local`,
   // `staging.env.production`, `api.env.dev`) or ending in a text extension
-  // (`server.key.txt`). A game's own `level.env.yaml`, `piano.key.mid` and
-  // `door.key.dds` are neither and go up.
-  const segs = o.split(".").slice(1);
-  for (let i = 0; i < segs.length - 1; i++) {
-    if (SECRET_LAST_EXTS.has(segs[i]) && (STAGE_WORDS.has(segs[i + 1]) || TEXT_LAST_EXTS.has(segs[segs.length - 1]))) return "secret";
+  // (`server.key.txt`) — unless the name ends like a game's own file
+  // (`config.env.test.ts`, `api.key.dev.js`, `settings.env.local.ts`).
+  // `level.env.yaml`, `piano.key.mid` and `door.key.dds` go up too.
+  if (!SAFE_LAST_EXTS.has(last)) {
+    for (let i = 0; i < segs.length - 1; i++) {
+      if (SECRET_EXTS_WORDS.has(segs[i]) && (STAGE_WORDS.has(segs[i + 1]) || TEXT_LAST_EXTS.has(last))) return "secret";
+    }
   }
   if (SYSTEM_FILE_NAMES.has(n)) return "system_file";
   if (n === ".eslintcache") return "cache";
@@ -392,12 +425,15 @@ const isRegularFile = (p: string): boolean => {
 // with git's rules (patterns relative to the file's own folder, `!`
 // re-includes, `dir/` matches folders only, a deeper file's match wins over
 // a shallower one's, nothing inside an ignored folder is looked at). The
-// patterns are matched by the `ignore` package (pinned), not by git: git
-// is never run on a folder from elsewhere, whose config could make it run
-// programs (core.fsmonitor and the like). The global excludes file and
-// `.git/info/exclude` are not read: one is outside the folder, the other
-// inside the repository history that is not uploaded. A .gitignore that is
-// a link is not followed, and is not read.
+// patterns are matched by util/gitignore.ts, not by git: git is never run
+// on a folder from elsewhere, whose config could make it run programs
+// (core.fsmonitor and the like). Where this differs from what git would
+// commit: a file git already tracks stays in git even when a .gitignore
+// matches it, but here it is left out (there is no index to ask); and the
+// .gitignore files of folders above the uploaded one, the global excludes
+// file and `.git/info/exclude` are not read: they are outside the folder,
+// or inside the repository history that is not uploaded. A .gitignore that
+// is a link is not followed, and is not read.
 
 /** The .gitignore files the walk read, and the ones it did not. */
 export interface GitignoreSeen {
@@ -408,7 +444,7 @@ export interface GitignoreSeen {
 interface GitignoreLevel {
   /** The folder the .gitignore is in, relative to the source folder (posix, "" at the top). */
   base: string;
-  ig: Ignore;
+  rules: GitignoreRule[];
 }
 
 const MAX_GITIGNORE_BYTES = 1024 * 1024;
@@ -439,24 +475,7 @@ function readGitignore(root: string, relDir: string, seen: GitignoreSeen): Gitig
     return null;
   }
   seen.read.push(rel);
-  return { base: relDir === "" ? "" : posixRel(relDir), ig: ignore({ ignorecase: caseless }).add(bytes.toString("utf8")) };
-}
-
-type RuleTest = (p: string, checkUnignored: boolean, mode: string) => { ignored: boolean; unignored: boolean };
-
-/**
- * This file's own patterns against the path itself, as git matches them.
- * `Ignore.test` also answers "ignored" when one of the file's patterns
- * matches a parent folder, but git judges a path's parent folders only
- * while walking — and the walk has already let this path's folders in
- * (a deeper `.gitignore` may re-include one, as `!build/` under a
- * top-level `build/`). So the rule list is asked for the path alone. It is
- * an internal of the pinned `ignore` 7.0.5; were it ever missing, the public
- * test is used, which can only leave out more.
- */
-function ownVerdict(ig: Ignore, p: string): { ignored: boolean; unignored: boolean } {
-  const rules = (ig as unknown as { _rules?: { test?: RuleTest } })._rules;
-  return rules && typeof rules.test === "function" ? rules.test.call(rules, p, true, "regex") : ig.test(p);
+  return { base: relDir === "" ? "" : posixRel(relDir), rules: parseGitignore(bytes.toString("utf8"), caseless) };
 }
 
 /**
@@ -464,13 +483,14 @@ function ownVerdict(ig: Ignore, p: string): { ignored: boolean; unignored: boole
  * (shallowest first): each file that has a matching pattern decides, and a
  * deeper one decides last. `isDir`: match folder-only patterns too. The
  * path's folders are not judged here: the walk only gets here for a path
- * whose folders were all let in.
+ * whose folders were all let in (a deeper .gitignore may have re-included
+ * one, as `!gen/` under a top-level `gen/`).
  */
-export function gitignored(levels: Array<{ base: string; ig: Ignore }>, relPosix: string, isDir: boolean): boolean {
+export function gitignored(levels: Array<{ base: string; rules: GitignoreRule[] }>, relPosix: string, isDir: boolean): boolean {
   let out = false;
   for (const l of levels) {
     const sub = l.base === "" ? relPosix : relPosix.slice(l.base.length + 1);
-    const t = ownVerdict(l.ig, isDir ? `${sub}/` : sub);
+    const t = matchGitignore(l.rules, sub, isDir);
     if (t.ignored) out = true;
     else if (t.unignored) out = false;
   }
@@ -1129,7 +1149,7 @@ function excludedView(excluded: Excluded[]) {
     reasons: Object.fromEntries(Object.keys(byReason).map((r) => [r, REASON_TEXT[r as ExcludeReason]])),
     list: excluded.slice(0, MAX_LISTED_EXCLUDED),
     ...(excluded.length > MAX_LISTED_EXCLUDED ? { notListed: excluded.length - MAX_LISTED_EXCLUDED } : {}),
-    note: "Left out: what the folder's .gitignore files leave out (as git would), and always, whatever the arguments and even when a .gitignore re-includes it: files and folders with known secret names, install settings that hold a login, client key or client certificate line, dependencies, build output, repository history, caches and links.",
+    note: "Left out: what the folder's .gitignore files leave out (git's pattern rules, with two differences: a file git already tracks is left out too when a pattern matches it, and .gitignore files in folders above this one are not read), and always, whatever the arguments and even when a .gitignore re-includes it: files and folders with known secret names, install settings that hold a login, client key or client certificate line, dependencies, build output, repository history, caches and links.",
   };
 }
 

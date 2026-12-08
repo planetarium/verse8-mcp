@@ -1026,11 +1026,11 @@ test("a source folder that is or sits inside .config/gcloud, .config/gh or AppDa
 });
 
 test("secret extensions: last, or before a deployment stage or a text extension — env and key files are left out, a game's own piano.key.mid, door.key.dds, level.env.yaml go up", () => {
-  for (const n of ["config.env.ts", "app.env.js", "door.key.png", "player.key.json", "monkey.ts", "key.ts", "env.d.ts", "piano.key.mid", "door.key.dds", "level.env.yaml", "x.p12.png"]) {
+  for (const n of ["config.env.ts", "app.env.js", "door.key.png", "player.key.json", "monkey.ts", "key.ts", "env.d.ts", "piano.key.mid", "door.key.dds", "level.env.yaml", "config.env.test.ts", "api.key.dev.js", "settings.env.local.ts"]) {
     assert.equal(excludedFile(n), null, n);
   }
   for (const n of ["server.key", "prod.env", "a.pem", "x.p12", "prod.tfvars"]) assert.equal(excludedFile(n), "secret", n);
-  for (const n of ["prod.env.local", "staging.env.production", "api.env.dev", "server.key.txt", "server.key.1", "tls.key.copy", "web.pem.staging"]) assert.equal(excludedFile(n), "secret", n);
+  for (const n of ["prod.env.local", "staging.env.production", "api.env.dev", "server.key.txt", "server.key.1", "tls.key.copy", "web.pem.staging", "x.p12.png", "terraform.tfvars.json", "prod.auto.tfvars.json", "state.tfstate.backup"]) assert.equal(excludedFile(n), "secret", n);
 });
 
 test("a source folder inside a copy of a secret or history folder is refused; a copy of a build folder is not", () => {
@@ -1044,7 +1044,8 @@ test("a secret name is not escaped by a backup or copy suffix, Finder's and Expl
   for (const n of ["server.key.1", "tls.key.copy", "prod.env.bak", "server.key.old", "server.pem.bak", "x.p12.orig", "server copy.key", "server - Copy.key", "server (2).key", "credentials.json.bak", "credentials - Copy.json", ".netrc.old", "secrets.json.copy", "my-service-account.json.bak", "application_default_credentials.json.orig", "id_rsa (2)", "id_ed25519~"]) {
     assert.equal(excludedFile(n), "secret", n);
   }
-  for (const n of ["credentials.ts", "hosts.yml", "hosts.yml.1", "secrets.json.md", "credentials", "credentials.toml"]) assert.equal(excludedFile(n), null, n);
+  for (const n of ["credentials.ts", "hosts.yml", "hosts.yml.1", "secrets.json.md"]) assert.equal(excludedFile(n), null, n);
+  for (const n of ["credentials", "credentials.toml", "credentials.db", "access_tokens.db", "adc.json", "credentials.bak", "adc (2).json"]) assert.equal(excludedFile(n), "secret", n);
   for (const n of [".verse8.bak", ".verse8 copy", ".ssh.old", ".git (2)"]) assert.ok(["secret", "repository_history"].includes(excludedDir(n)), n);
   assert.equal(excludedDir("dist.old"), null, "only secret and history folders are matched through a copy suffix");
 });
@@ -1248,5 +1249,70 @@ test(".gitignore: one that is a link is not followed or applied, and the preview
     assert.match(r.warnings.join("\n"), /\.gitignore was not read \(it is a link/);
     assert.doesNotMatch(r.warnings.join("\n"), /has no \.gitignore/, "there is one; it was not applied");
     assert.match(r.warnings.join("\n"), /No \.gitignore of this folder was applied/);
+  });
+});
+
+// ── round 8: our own .gitignore matcher, scoped wording ──
+
+test(".gitignore matcher: classes, `?`, escapes, `**` forms, anchored and folder-only patterns agree with git check-ignore", async () => {
+  const root = plainFolder(0, "pattern-game");
+  write(root, ".gitignore", [
+    "# a comment",
+    "\#hash.txt",
+    "\!bang.txt",
+    "space\ ",
+    "trail   ",
+    "*.[oa]",
+    "lib[!x].js",
+    "?.tmp",
+    "**/logs",
+    "data/**",
+    "a/**/b.txt",
+    "docs/*.md",
+    "/rootonly.cfg",
+    "cache/",
+    "assets/raw/",
+    "!assets/raw/keep.png",
+    "",
+  ].join("\n"));
+  const paths = [
+    "#hash.txt", "!bang.txt", "space ", "trail", "x.o", "x.a", "x.c", "liba.js", "libx.js", "1.tmp", "12.tmp",
+    "logs", "deep/logs/x.txt", "data/x.json", "data/y/z.json", "a/b.txt", "a/q/r/b.txt", "a/b.txt.bak",
+    "docs/readme.md", "docs/sub/readme.md", "rootonly.cfg", "sub/rootonly.cfg", "cache/c.bin", "sub/cache/c.bin",
+    "cachefile", "assets/raw/img.png", "assets/raw/keep.png", "notes.md",
+  ];
+  for (const p of paths) {
+    if (process.platform === "win32" && /[ ]$/.test(p)) continue; // Windows drops a trailing space from a file name
+    write(root, p, `${p}\n`);
+  }
+  assert.equal(fixtureGit(root, ["init", "-q"]).status, 0, "git init");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const listed = new Set(r.files.list);
+    for (const p of paths) {
+      if (!fs.existsSync(path.join(root, p))) continue;
+      assert.equal(!listed.has(p), gitIgnores(root, p), `${p}: upload ${listed.has(p)}, git ignores ${gitIgnores(root, p)}`);
+    }
+  });
+});
+
+test("the upload matches .gitignore patterns with its own code: no `ignore` package, no library internals", () => {
+  const src = fs.readFileSync(new URL("../../src/tools/uploadProject.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /_rules/);
+  assert.doesNotMatch(src, /from "ignore"/);
+  const pkg = JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+  assert.equal((pkg.dependencies ?? {}).ignore, undefined);
+});
+
+test("the preview says what differs from git: tracked files matching a pattern are left out too, and no .gitignore above the folder is read", async () => {
+  const root = plainFolder(1, "scope-game");
+  write(root, ".gitignore", "*.log\n");
+  write(root, "a.log", "x");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.match(r.excluded.note, /a file git already tracks is left out too when a pattern matches it/);
+    assert.match(r.excluded.note, /\.gitignore files in folders above this one are not read/);
+    assert.match(r.excluded.reasons.gitignore, /also when git already tracks the file; \.gitignore files above the folder are not read/);
   });
 });
