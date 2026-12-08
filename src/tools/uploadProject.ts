@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { matchGitignore, parseGitignore, type GitignoreRule } from "../util/gitignore.js";
+import { GitignoreBudgetError, MAX_GITIGNORE_LINE, MAX_GITIGNORE_RULES, matchGitignore, parseGitignore, type GitignoreBudget, type GitignoreRule } from "../util/gitignore.js";
 import { z } from "zod";
 import { getAgent8BackendBaseUrl, tolerantJsonParse } from "../api/agent8Backend.js";
 import { getConfigTokenPath, rejectedTokenHint, resolveToken, type TokenWhere } from "../context/token.js";
@@ -439,6 +439,8 @@ const isRegularFile = (p: string): boolean => {
 export interface GitignoreSeen {
   read: string[];
   notRead: Array<{ path: string; why: string }>;
+  /** Read, but some lines were over the limits and not applied. */
+  partial: Array<{ path: string; why: string }>;
 }
 
 interface GitignoreLevel {
@@ -475,7 +477,11 @@ function readGitignore(root: string, relDir: string, seen: GitignoreSeen): Gitig
     return null;
   }
   seen.read.push(rel);
-  return { base: relDir === "" ? "" : posixRel(relDir), rules: parseGitignore(bytes.toString("utf8"), caseless) };
+  const rules = parseGitignore(bytes.toString("utf8"), caseless);
+  if (rules.skipped > 0) {
+    seen.partial.push({ path: rel, why: `${rules.skipped} line(s) over ${MAX_GITIGNORE_LINE} characters or past the first ${MAX_GITIGNORE_RULES} patterns were not applied` });
+  }
+  return { base: relDir === "" ? "" : posixRel(relDir), rules };
 }
 
 /**
@@ -486,11 +492,11 @@ function readGitignore(root: string, relDir: string, seen: GitignoreSeen): Gitig
  * whose folders were all let in (a deeper .gitignore may have re-included
  * one, as `!gen/` under a top-level `gen/`).
  */
-export function gitignored(levels: Array<{ base: string; rules: GitignoreRule[] }>, relPosix: string, isDir: boolean): boolean {
+export function gitignored(levels: Array<{ base: string; rules: GitignoreRule[] }>, relPosix: string, isDir: boolean, budget?: GitignoreBudget): boolean {
   let out = false;
   for (const l of levels) {
     const sub = l.base === "" ? relPosix : relPosix.slice(l.base.length + 1);
-    const t = matchGitignore(l.rules, sub, isDir);
+    const t = matchGitignore(l.rules, sub, isDir, budget);
     if (t.ignored) out = true;
     else if (t.unignored) out = false;
   }
@@ -505,10 +511,21 @@ export function gitignored(levels: Array<{ base: string; rules: GitignoreRule[] 
  * .gitignore re-includes with `!` is still left out when its name is a
  * secret one; then the .gitignore files.
  */
+/** Matching steps the .gitignore files may take per walk (see GitignoreBudget). */
+export const GITIGNORE_BUDGET = 1_000_000_000;
+let gitignoreBudget = GITIGNORE_BUDGET;
+/** Test-only: a smaller budget (null puts the default back). */
+export function _setGitignoreBudgetForTests(n: number | null): void {
+  gitignoreBudget = n ?? GITIGNORE_BUDGET;
+}
+
 function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitignore: GitignoreSeen } | OpFail {
   const files: Candidate[] = [];
   const excluded: Excluded[] = [];
-  const gitignoreSeen: GitignoreSeen = { read: [], notRead: [] };
+  const gitignoreSeen: GitignoreSeen = { read: [], notRead: [], partial: [] };
+  // Matching steps the .gitignore files may take for this whole walk: plenty
+  // for any real project, bounded for a crafted one.
+  const budget: GitignoreBudget = { left: gitignoreBudget };
   const levelsOf = new Map<string, GitignoreLevel[]>([["", []]]);
   const stack: string[] = [""];
   let config: fs.BigIntStats | null = null;
@@ -563,7 +580,7 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitigno
         if (!why && (parentName === ".config" || parentName === "roaming") && CONFIG_SECRET_DIRS.has(n)) why = "secret";
         if (!why && parentName === ".cargo" && n === "registry") why = "dependencies";
         if (!why && config && st.dev === config.dev && st.ino === config.ino) why = "secret";
-        if (!why && gitignored(levels, posixRel(rel), true)) why = "gitignore";
+        if (!why && gitignored(levels, posixRel(rel), true, budget)) why = "gitignore";
         if (why) excluded.push({ path: `${posixRel(rel)}/`, reason: why });
         else {
           stack.push(rel);
@@ -574,7 +591,7 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitigno
       // `.git` as a file (a worktree or submodule pointer) is history too.
       let why: ExcludeReason | null = n === ".git" ? "repository_history" : excludedFile(name);
       if (!why && parentName === ".yarn" && YARN_GENERATED_FILES.has(n)) why = "cache";
-      if (!why && gitignored(levels, posixRel(rel), false)) why = "gitignore";
+      if (!why && gitignored(levels, posixRel(rel), false, budget)) why = "gitignore";
       if (why) {
         excluded.push({ path: posixRel(rel), reason: why });
         continue;
@@ -646,6 +663,10 @@ const headerOf = (title: string, projectRepo: string): string => `${JSON.stringi
  * kept (a preview, or the first reading of a run).
  */
 function scan(sourceDir: string, keep: boolean): Scanned | OpFail {
+  // By name first: a secret or history folder is refused whether or not it
+  // exists, and the same on a case-sensitive and a case-insensitive disk.
+  const refused = refusedSource(sourceDir);
+  if (refused) return opFail("invalid_input", `Nothing was uploaded: ${sourceDir} is never uploaded — ${refused}. Pass the game's own folder.`);
   let st: fs.Stats;
   try {
     st = fs.lstatSync(sourceDir);
@@ -656,13 +677,17 @@ function scan(sourceDir: string, keep: boolean): Scanned | OpFail {
     return opFail("invalid_input", `Nothing was uploaded: ${sourceDir} is a link (symbolic link or junction), and links are not followed. Pass the folder it points to.`);
   }
   if (!st.isDirectory()) return opFail("invalid_input", `Nothing was uploaded: ${sourceDir} is not a folder.`);
-  const refused = refusedSource(sourceDir);
-  if (refused) return opFail("invalid_input", `Nothing was uploaded: ${sourceDir} is never uploaded — ${refused}. Pass the game's own folder.`);
   // The walk and the plan use the real path, so a junction or short name
   // above it cannot make one folder look like two.
   const real = realOr(sourceDir);
 
-  const walked = walk(real);
+  let walked: ReturnType<typeof walk>;
+  try {
+    walked = walk(real);
+  } catch (e) {
+    if (!(e instanceof GitignoreBudgetError)) throw e;
+    return opFail("invalid_input", `Nothing was uploaded: ${real} holds .gitignore patterns that would take too long to apply to its files (crafted or unusually complex wildcards). Simplify the .gitignore files, or pass the game's own folder.`);
+  }
   if ("ok" in walked) return walked;
   const { files, excluded } = walked;
 
@@ -1180,7 +1205,7 @@ function preview(s: Scanned, title: string, projectRepo: string, requestBytes: n
       ...(s.manifest.length > MAX_LISTED ? { notListed: s.manifest.length - MAX_LISTED } : {}),
     },
     excluded: view,
-    gitignore: { read: s.gitignore.read, ...(s.gitignore.notRead.length > 0 ? { notRead: s.gitignore.notRead } : {}) },
+    gitignore: { read: s.gitignore.read, ...(s.gitignore.notRead.length > 0 ? { notRead: s.gitignore.notRead } : {}), ...(s.gitignore.partial.length > 0 ? { partial: s.gitignore.partial } : {}) },
     creates: "A NEW Verse8 project owned by the logged-in account, with these files as its first commit on develop. The backend checks that the account has credit; the import does not spend any. The local folder is not changed.",
   };
 }
@@ -1450,6 +1475,7 @@ export async function runUploadProject(input: UploadProjectInput, cwd: string = 
     warnings.push("No .gitignore of this folder was applied (see the next warnings), so only the name rules were. Check the file list for anything else that should not go up.");
   }
   for (const g of s.gitignore.notRead) warnings.push(`${g.path} was not read (${g.why}), so its patterns were not applied.`);
+  for (const g of s.gitignore.partial) warnings.push(`${g.path} was applied only in part: ${g.why}. Check the file list for files its other lines would leave out.`);
   if (s.installSettingsLeftOut.length > 0) {
     warnings.push(`Install settings left out because ${INSTALL_LEFT_OUT}: ${s.installSettingsLeftOut.join(", ")}. The project's install may behave differently without them; the user can add the settings again without those lines.`);
   }

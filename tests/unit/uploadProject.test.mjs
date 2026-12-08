@@ -40,6 +40,7 @@ import {
   uploadProjectInputSchema,
   uploadRecordPath,
   _setRecordReaderForTests,
+  _setGitignoreBudgetForTests,
 } from "../../dist/tools/uploadProject.js";
 import { createServer } from "../../dist/server.js";
 import { clearLog, peekAll } from "../../dist/util/v8CallLog.js";
@@ -799,7 +800,8 @@ test("already a Verse8 project: .git/config is read as a file, git is not run (G
       fs.mkdirSync(path.join(linked, ".git"));
       try {
         fs.symlinkSync(path.join(root, ".git", "config"), path.join(linked, ".git", "config"));
-        assert.equal((await run(linked)).warnings, undefined);
+        // Only the Verse8 check is under test here; a folder without a .gitignore also gets that warning.
+        assert.equal(((await run(linked)).warnings ?? []).some((w) => /Verse8 project|clone/.test(w)), false);
       } catch (e) {
         if (e.code !== "EPERM") throw e;
       }
@@ -1258,9 +1260,10 @@ test(".gitignore matcher: classes, `?`, escapes, `**` forms, anchored and folder
   const root = plainFolder(0, "pattern-game");
   write(root, ".gitignore", [
     "# a comment",
-    "\#hash.txt",
-    "\!bang.txt",
-    "space\ ",
+    // Written with the backslash in the file: `\#`, `\!` and an escaped trailing space.
+    String.raw`\#hash.txt`,
+    String.raw`\!bang.txt`,
+    String.raw`space\ `,
     "trail   ",
     "*.[oa]",
     "lib[!x].js",
@@ -1314,5 +1317,76 @@ test("the preview says what differs from git: tracked files matching a pattern a
     assert.match(r.excluded.note, /a file git already tracks is left out too when a pattern matches it/);
     assert.match(r.excluded.note, /\.gitignore files in folders above this one are not read/);
     assert.match(r.excluded.reasons.gitignore, /also when git already tracks the file; \.gitignore files above the folder are not read/);
+  });
+});
+
+// ── round 9: the .gitignore matcher on hostile and unusual input ──
+
+test(".gitignore matcher: a BOM, bad classes, POSIX classes and `\d` in a class agree with git check-ignore, and nothing throws", async () => {
+  const root = plainFolder(0, "odd-pattern-game");
+  const lines = [
+    "hidden-first.txt", // the first line, after the BOM
+    "[z-a].bad", // a range whose start is after its end: matches nothing
+    "x[9-0]", // the same
+    "[abc", // a class that is never closed: matches nothing
+    "trail\\", // a trailing lone backslash: matches nothing
+    "[[:digit:]].num",
+    "[[:nosuch:]].pos", // an unknown POSIX class: matches nothing
+    String.raw`[\d].cls`, // `\d` in a class is a literal d
+    "[!a-c].neg",
+    "keep-me.txt.never-matched",
+    "",
+  ];
+  write(root, ".gitignore", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(lines.join("\n"))]));
+  const paths = ["hidden-first.txt", "z.bad", "a.bad", "x9", "x0", "a", "trail", "1.num", "a.num", "1.pos", "d.cls", "1.cls", "d.neg", "b.neg", "x.txt"];
+  for (const p of paths) write(root, p, `${p}\n`);
+  assert.equal(fixtureGit(root, ["init", "-q"]).status, 0, "git init");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const listed = new Set(r.files.list);
+    for (const p of paths) assert.equal(!listed.has(p), gitIgnores(root, p), `${p}: upload ${listed.has(p)}, git ignores ${gitIgnores(root, p)}`);
+    assert.ok(!listed.has("hidden-first.txt"), "the first line after a BOM applies");
+  });
+});
+
+test(".gitignore matcher: a pattern that makes a backtracking matcher explode ends quickly on a long name", async () => {
+  const root = plainFolder(1, "slow-pattern-game");
+  write(root, ".gitignore", `${"*a".repeat(14)}*b\n`);
+  write(root, `${"a".repeat(200)}.txt`, "x");
+  await withBackend(async () => {
+    const started = Date.now();
+    const r = await run(root);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+    assert.ok(r.files.list.includes(`${"a".repeat(200)}.txt`), "no `b`: not matched, as in git");
+  });
+});
+
+test(".gitignore matcher: a walk that would spend more than its matching budget is refused, not left running", async () => {
+  const root = plainFolder(3, "budget-game");
+  write(root, ".gitignore", "f*[0-9]*.t?t\n");
+  try {
+    _setGitignoreBudgetForTests(10);
+    await withBackend(async (calls) => {
+      const r = await run(root);
+      assert.equal(r.error, "invalid_input", JSON.stringify(r));
+      assert.match(r.hint, /\.gitignore patterns that would take too long/);
+      assert.equal(calls.length, 0);
+    });
+  } finally {
+    _setGitignoreBudgetForTests(null);
+  }
+});
+
+test(".gitignore matcher: a line over the length limit is skipped and the preview says the file was applied only in part", async () => {
+  const root = plainFolder(1, "long-line-game");
+  write(root, ".gitignore", `${"x".repeat(5000)}\n*.log\n`);
+  write(root, "a.log", "x");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.ok(!r.files.list.includes("a.log"), "the other lines still apply");
+    assert.match(r.warnings.join("\n"), /\.gitignore was applied only in part: 1 line\(s\) over 4096 characters/);
+    assert.equal(r.gitignore.partial.length, 1);
   });
 });
