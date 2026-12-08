@@ -778,7 +778,9 @@ function uploadProjectConfirm(p: Plan): ConfirmText {
   const earlier = Array.isArray(st.earlier) ? (st.earlier as unknown[]).map(String) : [];
   const again =
     (earlier.length > 0 ? `; earlier uploads of this folder with this title: ${earlier.join("; ")}` : "") +
-    (typeof st.verse8Project === "string" ? `; this folder ${st.verse8Project} — uploading makes a separate copy` : "");
+    (typeof st.verse8Project === "string"
+      ? `; this folder ${st.verse8Project}${st.verse8Project.includes("was not checked") ? "" : " — uploading makes a separate copy"}`
+      : "");
   return {
     question: "Upload this local folder to Verse8 as a NEW project?",
     target: `Folder: ${full(p.target.sourceDir)}`,

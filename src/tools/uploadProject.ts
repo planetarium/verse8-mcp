@@ -113,7 +113,7 @@ export type ExcludeReason =
   | "unreadable";
 
 const REASON_TEXT: Record<ExcludeReason, string> = {
-  secret: "a file or folder with a known secret name, or install settings holding a login (keys, tokens, passwords)",
+  secret: "a file or folder with a known secret name, or install settings holding a login, client key or client certificate line (keys, tokens, passwords)",
   dependencies: "installed dependencies (reinstalled from the package files)",
   build_output: "build output next to a package.json or at the top (made again by the build)",
   repository_history: "version-control history (the new project starts its own)",
@@ -197,39 +197,71 @@ const SECRET_FILE_NAMES = new Set([
   "secrets.json",
   "client_secret.json",
 ]);
-/** Key and secret extensions rare in source names: wherever they stand in the name (`server.pem.bak` too). */
+/** Key and secret extensions rare in source names: wherever they stand in the name, whatever follows (`server.pem.bak`, `x.p12.png`). */
 const SECRET_EXTS_ANYWHERE = new Set(["pem", "p12", "pfx", "jks", "keystore", "tfvars", "tfstate"]);
 /**
- * Extensions that are also common words in source names (`config.env.ts`,
- * `door.key.png`): only as the last extension, or followed by backup
- * extensions only (`prod.env.bak`).
+ * Extensions that are also common words in source names: wherever they
+ * stand (`prod.env.local`, `api.env.dev`, `server.key.txt`, `tls.key.copy`),
+ * unless the name ends in a code, data or media extension (`config.env.ts`,
+ * `door.key.png`), which is what a game's own file looks like.
  */
-const SECRET_EXTS_LAST = new Set(["key", "env"]);
-const BACKUP_EXTS = new Set(["bak", "old", "orig", "backup", "save", "tmp", "swp"]);
-const SECRET_NAME_RE = /(service[-_]?account|firebase-adminsdk|client_secret).*\.json$/;
+const SECRET_EXTS_WORDS = new Set(["key", "env"]);
+/** Last extensions of a game's own files: code, data, markup, images, audio, video, 3D, fonts. */
+const SAFE_LAST_EXTS = new Set([
+  "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc", "md", "mdx", "html", "css", "scss", "sass", "less",
+  "vue", "svelte", "glsl", "vert", "frag", "wgsl", "lua", "py",
+  "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico", "bmp", "tga", "ktx2", "basis", "hdr", "exr",
+  "mp3", "ogg", "wav", "m4a", "aac", "flac", "opus", "mp4", "webm", "mov",
+  "glb", "gltf", "fbx", "obj", "mtl", "vrm", "ttf", "otf", "woff", "woff2", "atlas",
+]);
+/** `service-account.json`, `my-firebase-adminsdk-x.json`, `client_secret_123.json` — and their copies (`….json.bak`). */
+const SECRET_NAME_RE = /(service[-_]?account|firebase-adminsdk|client_secret)[^/\\]*\.json(\.|$)/;
 /** Credentials of command-line tools, by name (gcloud, gh). */
 const TOOL_CREDENTIAL_FILES = new Set(["application_default_credentials.json", "adc.json", "hosts.yml", "access_tokens.db", "credentials.db"]);
 const SYSTEM_FILE_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
-/** Install settings: uploaded unless they hold a login line or an inline key / certificate. */
+/**
+ * Install settings (and their copies, namesOf): uploaded unless they hold a
+ * login line, a client key or a client certificate (`key=`, `cert=`, or an
+ * inline private key). A `ca=` line alone is a public CA certificate the
+ * install may need, so it does not keep the file back.
+ */
 export const INSTALL_SETTING_FILES = new Set([".npmrc", ".yarnrc", ".yarnrc.yml"]);
-const INSTALL_AUTH_RE = /(_authtoken|_auth\b|_password|\bpassword\b|npmauthtoken|npmauthident|npmalwaysauth|\busername\s*=|(^|[:\s])(key|cert)\s*=|-----BEGIN)/im;
+const INSTALL_AUTH_RE = /(_authtoken|_auth\b|_password|\bpassword\b|npmauthtoken|npmauthident|npmalwaysauth|\busername\s*=|(^|[:\s])(key|cert)\s*=|-----BEGIN [A-Z ]*PRIVATE KEY)/im;
+/** Said wherever these files are reported. */
+const INSTALL_LEFT_OUT = "they hold a login, client key or client certificate line";
 
 /** A name as Windows compares it: trailing dots and spaces are dropped. */
 const winName = (n: string): string => n.toLowerCase().replace(/[. ]+$/, "") || n.toLowerCase();
+
+/**
+ * The name and the names it was copied from: `credentials.json.bak`,
+ * `hosts.yml.1` and `.npmrc.old` are also `credentials.json`, `hosts.yml`
+ * and `.npmrc`. A trailing extension is dropped until one a game's own file
+ * ends in (SAFE_LAST_EXTS) is reached, so an exact-name rule is not escaped
+ * by a backup or copy suffix.
+ */
+export function namesOf(name: string): string[] {
+  const out = [name];
+  let s = name;
+  for (;;) {
+    const i = s.lastIndexOf(".");
+    if (i <= 0 || SAFE_LAST_EXTS.has(s.slice(i + 1))) return out;
+    s = s.slice(0, i);
+    out.push(s);
+  }
+}
 
 /** Why a file of this name is always left out, or null when it is uploaded. Names compare in lower case. */
 export function excludedFile(name: string): ExcludeReason | null {
   const n = winName(name);
   // `.env`, `.env.local`, `.envrc`, `.env_local`, `.env.example`: all of them.
   if (n.startsWith(".env")) return "secret";
-  if (SECRET_FILE_NAMES.has(n)) return "secret";
   if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(n)) return "secret";
   if (SECRET_NAME_RE.test(n)) return "secret";
-  if (TOOL_CREDENTIAL_FILES.has(n)) return "secret";
+  if (namesOf(n).some((s) => SECRET_FILE_NAMES.has(s) || TOOL_CREDENTIAL_FILES.has(s))) return "secret";
   const exts = n.split(".").slice(1);
   if (exts.some((ext) => SECRET_EXTS_ANYWHERE.has(ext))) return "secret";
-  while (exts.length > 0 && BACKUP_EXTS.has(exts[exts.length - 1])) exts.pop();
-  if (exts.length > 0 && SECRET_EXTS_LAST.has(exts[exts.length - 1])) return "secret";
+  if (exts.some((ext) => SECRET_EXTS_WORDS.has(ext)) && !SAFE_LAST_EXTS.has(exts[exts.length - 1])) return "secret";
   if (SYSTEM_FILE_NAMES.has(n)) return "system_file";
   if (n === ".eslintcache") return "cache";
   return null;
@@ -329,7 +361,7 @@ interface Scanned {
   /** Bytes of the request body the file lines make (the header excluded). */
   lineBytes: number;
   excluded: Excluded[];
-  /** Install-settings files left out because they hold a login line. */
+  /** Install-settings files left out because they hold a login, client key or client certificate line. */
   installSettingsLeftOut: string[];
 }
 
@@ -415,7 +447,7 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFa
         excluded.push({ path: posixRel(rel), reason: "not_regular_file" });
         continue;
       }
-      files.push({ rel: posixRel(rel), abs, size: Number(st.size), dev: st.dev, ino: st.ino, installSettings: INSTALL_SETTING_FILES.has(n) });
+      files.push({ rel: posixRel(rel), abs, size: Number(st.size), dev: st.dev, ino: st.ino, installSettings: namesOf(n).some((x) => INSTALL_SETTING_FILES.has(x)) });
       if (files.length > MAX_UPLOAD_FILES) return tooMany(`${MAX_UPLOAD_FILES} files`);
     }
   }
@@ -645,7 +677,7 @@ export function verse8ProjectOf(sourceDir: string): string | null {
     }
     if (gitFile) {
       const where = samePath(dir, sourceDir) ? "has" : `is inside ${dir}, which has`;
-      return `${where} a .git file (a git worktree or submodule), so it may be a clone of a Verse8 project`;
+      return `${where} a .git file (a git worktree or submodule), so whether it belongs to a Verse8 project was not checked; it may have nothing to do with Verse8`;
     }
     const up = path.dirname(dir);
     if (up === dir) return null;
@@ -980,7 +1012,7 @@ function excludedView(excluded: Excluded[]) {
     reasons: Object.fromEntries(Object.keys(byReason).map((r) => [r, REASON_TEXT[r as ExcludeReason]])),
     list: excluded.slice(0, MAX_LISTED_EXCLUDED),
     ...(excluded.length > MAX_LISTED_EXCLUDED ? { notListed: excluded.length - MAX_LISTED_EXCLUDED } : {}),
-    note: "Always left out, whatever the arguments: files and folders with known secret names, install settings that hold a login, dependencies, build output, repository history, caches and links.",
+    note: "Always left out, whatever the arguments: files and folders with known secret names, install settings that hold a login, client key or client certificate line, dependencies, build output, repository history, caches and links.",
   };
 }
 
@@ -1267,9 +1299,15 @@ export async function runUploadProject(input: UploadProjectInput, cwd: string = 
   if (done) warnings.push(`This folder with this title was already uploaded at ${done.at} as ${done.project?.path}. Running this plan creates ANOTHER project; to open the existing one use ${OPEN_NEXT}.`);
   if (earlierAttempts.some((a) => statusOf(a) === "sending")) warnings.push("An upload of this folder with this title is being sent now. Wait for it to finish before running this plan.");
   if (earlierAttempts.some((a) => statusOf(a) === "unknown")) warnings.push("An earlier upload of this folder with this title has an unknown outcome, so a project may already exist. Ask the user to check their projects on the Verse8 web before running this plan.");
-  if (verse8Project) warnings.push(`This folder ${verse8Project}. Uploading it makes a separate copy; to save or publish that project use verse8_checkpoint / verse8_deploy instead.`);
+  if (verse8Project) {
+    warnings.push(
+      !verse8Project.includes("was not checked")
+        ? `This folder ${verse8Project}. Uploading it makes a separate copy; to save or publish that project use verse8_checkpoint / verse8_deploy instead.`
+        : `This folder ${verse8Project}. Only if it is a clone of a Verse8 project does uploading make a separate copy of it; ask the user if unsure.`,
+    );
+  }
   if (s.installSettingsLeftOut.length > 0) {
-    warnings.push(`Install settings left out because they hold a login line: ${s.installSettingsLeftOut.join(", ")}. The project's install may behave differently without them; the user can add the settings again without the login.`);
+    warnings.push(`Install settings left out because ${INSTALL_LEFT_OUT}: ${s.installSettingsLeftOut.join(", ")}. The project's install may behave differently without them; the user can add the settings again without those lines.`);
   }
 
   const shown = {

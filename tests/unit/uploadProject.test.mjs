@@ -858,7 +858,7 @@ test("build output is left out only at the top or next to a package.json; a game
   });
 });
 
-test("install settings: .yarn keeps releases / plugins / sdks; .npmrc / .yarnrc.yml go up unless they hold a login line, which is left out and said", async () => {
+test("install settings: .yarn keeps releases / plugins / sdks; .npmrc / .yarnrc.yml go up unless they hold a login, client key or client certificate line, which is left out and said", async () => {
   const root = plainFolder(1, "yarn-game");
   write(root, ".yarn/releases/yarn-4.cjs", "release");
   write(root, ".yarn/plugins/p.cjs", "plugin");
@@ -878,7 +878,7 @@ test("install settings: .yarn keeps releases / plugins / sdks; .npmrc / .yarnrc.
     assert.equal(ex[".yarn/install-state.gz"], "cache");
     assert.equal(ex["sub/.npmrc"], "secret");
     assert.deepEqual(r.installSettingsLeftOut, ["sub/.npmrc"]);
-    assert.match(r.warnings.join("\n"), /Install settings left out because they hold a login line: sub\/\.npmrc/);
+    assert.match(r.warnings.join("\n"), /Install settings left out because they hold a login, client key or client certificate line: sub\/\.npmrc/);
     assert.ok(!JSON.stringify(r).includes(SECRET));
   });
 });
@@ -1024,29 +1024,46 @@ test("a source folder that is or sits inside .config/gcloud, .config/gh or AppDa
   assert.equal(refusedSource(path.join(base, ".config/app"), home), null);
 });
 
-test("secret extensions: key and env only as the last extension (backups too); pem and the like anywhere", () => {
-  for (const n of ["config.env.ts", "app.env.js", "door.key.png", "player.key.json", "monkey.ts"]) assert.equal(excludedFile(n), null, n);
-  for (const n of ["server.key", "prod.env", "prod.env.bak", "server.key.old", "server.pem.bak", "x.p12.orig"]) assert.equal(excludedFile(n), "secret", n);
+test("secret extensions: key and env wherever they stand unless the name ends like a game's own file; pem and the like anywhere", () => {
+  for (const n of ["config.env.ts", "app.env.js", "door.key.png", "player.key.json", "monkey.ts", "key.ts", "env.d.ts"]) assert.equal(excludedFile(n), null, n);
+  for (const n of ["server.key", "prod.env", "prod.env.bak", "server.key.old", "server.pem.bak", "x.p12.orig", "x.p12.png"]) assert.equal(excludedFile(n), "secret", n);
+  for (const n of ["prod.env.local", "staging.env.production", "api.env.dev", "server.key.txt", "server.key.1", "tls.key.copy"]) assert.equal(excludedFile(n), "secret", n);
 });
 
-test(".npmrc with an inline key or certificate is left out like one with a token", async () => {
+test("an exact secret name is not escaped by a backup or copy suffix", () => {
+  for (const n of ["credentials.json.bak", "hosts.yml.1", ".netrc.old", "secrets.json.copy", "my-service-account.json.bak", "application_default_credentials.json.orig"]) {
+    assert.equal(excludedFile(n), "secret", n);
+  }
+  for (const n of ["credentials.ts", "hosts.yml.ts", "secrets.json.md"]) assert.equal(excludedFile(n), null, n);
+});
+
+test(".npmrc with an inline key or client certificate is left out like one with a token, its copies too; a CA certificate alone goes up", async () => {
   const root = plainFolder(1, "npmrc-keys");
   write(root, "a/.npmrc", "key=-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----\n");
   write(root, "b/.npmrc", "//registry.example.com/:cert=abc\n");
   write(root, "c/.npmrc", "engine-strict=true\n");
+  write(root, "d/.npmrc", 'ca="-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----"\n');
+  write(root, "e/.npmrc.bak", `//registry.npmjs.org/:_authToken=${SECRET}\n`);
   await withBackend(async () => {
     const r = await run(root);
-    assert.deepEqual(r.installSettingsLeftOut, ["a/.npmrc", "b/.npmrc"]);
-    assert.ok(r.files.list.includes("c/.npmrc"));
+    assert.deepEqual(r.installSettingsLeftOut, ["a/.npmrc", "b/.npmrc", "e/.npmrc.bak"]);
+    for (const p of ["c/.npmrc", "d/.npmrc"]) assert.ok(r.files.list.includes(p), p);
+    assert.match(r.warnings.join("\n"), /because they hold a login, client key or client certificate line: a\/\.npmrc/);
+    assert.ok(!JSON.stringify(r).includes(SECRET));
   });
 });
 
-test("a folder whose .git is a file (worktree or submodule) may be a clone: the preview says so", async () => {
+test("a folder whose .git is a file (worktree or submodule): the preview says it was not checked and may be unrelated to Verse8", async () => {
   const root = plainFolder(1, "worktree-game");
   write(root, ".git", "gitdir: /somewhere/.git/worktrees/x\n");
   await withBackend(async () => {
     const r = await run(root);
-    assert.match(r.warnings.join("\n"), /has a \.git file \(a git worktree or submodule\), so it may be a clone of a Verse8 project/);
+    const w = r.warnings.join("\n");
+    assert.match(w, /has a \.git file \(a git worktree or submodule\), so whether it belongs to a Verse8 project was not checked; it may have nothing to do with Verse8/);
+    assert.match(w, /Only if it is a clone of a Verse8 project/);
+    assert.doesNotMatch(w, /Uploading it makes a separate copy/);
+    assert.match(r.confirmation, /was not checked; it may have nothing to do with Verse8/);
+    assert.doesNotMatch(r.confirmation, /uploading makes a separate copy/);
   });
 });
 
