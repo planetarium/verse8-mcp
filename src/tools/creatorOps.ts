@@ -759,7 +759,29 @@ export const RUN_RULES: Readonly<Record<string, RunRule>> = {
     confirm: gitTokensConfirm,
     portal: gitTokensPortal,
   },
+  // Uploading a local folder as a new project (verse8_upload_project). The
+  // agent picks the folder, the files leave this machine, and the project
+  // it creates cannot be removed from here — so the user is asked.
+  "verse8_upload_project.upload": {
+    condition: "user_confirm",
+    confirm: uploadProjectConfirm,
+    portal: () => `the web editor's project import (${getCreateBaseUrl()}: upload the folder as a ZIP)`,
+  },
 };
+
+/** The prompt of verse8_upload_project: the folder, the title, how much goes out, and what was left out. */
+function uploadProjectConfirm(p: Plan): ConfirmText {
+  const st = rec(p.state);
+  const n = Number(st.fileCount ?? 0);
+  const size = `${(Number(st.rawBytes ?? 0) / 1024 / 1024).toFixed(1)} MB`;
+  const again = Number(rec(p.target).attempt ?? 0) > 0 ? "; an earlier upload of this folder with this title exists or may exist — see the preview" : "";
+  return {
+    question: "Upload this local folder to Verse8 as a NEW project?",
+    target: `Folder: ${full(p.target.sourceDir)}`,
+    change: `Sends ${n} file${n === 1 ? "" : "s"} (${size}) to a new project titled ${full(rec(p.body).title)}; secret files, dependencies, build output, history and links are left out (listed in the preview)${again}`,
+    undo: "Undo: none from here — the new project and its files stay on Verse8; the local folder is not changed",
+  };
+}
 
 /** The run condition of a plan, or null when its op has no row in RUN_RULES. */
 export function runConditionOf(p: Plan): GatedCondition | null {

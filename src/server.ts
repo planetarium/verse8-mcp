@@ -61,6 +61,7 @@ import {
   runNewProjectStart,
 } from "./tools/newProject.js";
 import { openProjectInputSchema, runOpenProject } from "./tools/openProject.js";
+import { runUploadProject, uploadProjectInputSchema } from "./tools/uploadProject.js";
 import { runStatus, statusInputSchema } from "./tools/status.js";
 import {
   creditShortfallNote,
@@ -180,6 +181,12 @@ const BASE_TOOLS: Tool[] = [
     description:
       "Bring an EXISTING Verse8 game that is not cloned on this machine yet onto it to keep working locally — wherever it was made (the web editor, verse8_new_project_confirm on another machine, a local clone that was deleted). Pass `project` exactly as the user gave it: a project path like `owner/game-slug`, the web editor URL (`.../creator/editor?chat=owner/game-slug`), or a gitlab.verse8.io URL. Optional `targetDir` = parent folder (default: cwd). Grants a 30-day project token, clones branch `develop` into `<targetDir>/<slug>`, and installs the verse8 hooks + AGENTS.md (same as verse8_attach). Does NOT create a project — use verse8_new_project_start for a new game. Returns {projectDir, webEditor, agentsDoc, nextCallRequires:{projectDir}} (relay `agentsDoc.warning` if present) — pass `projectDir` on every later verse8_checkpoint / verse8_preview call. `clone_target_exists`: the folder is already there and was NOT overwritten — follow the hint (verse8_attach if it is the same project, else another targetDir). `token_check_failed` / `token_grant_failed` carry the backend's `status` and message: on a 4xx (e.g. the project belongs to someone else, or the token limit is reached) show the message to the user and do not retry — follow the hint; on a 5xx or a network error (`status` 0) you may retry once. `environment_mismatch`: the editor URL is from another Verse8 environment than this server.",
     inputSchema: zodToJsonSchema(openProjectInputSchema),
+  },
+  {
+    name: "verse8_upload_project",
+    description:
+      "Upload a LOCAL game folder (made here or brought from elsewhere, not a Verse8 project yet) as a NEW Verse8 project, like the web editor's project import. `sourceDir` = the folder, `title` = the project title the user wants. Without `planId` it PREVIEWS and sends nothing: file count, size against the 95 MB limit, the largest files, and what is left out and why — secret files (.env, keys, .npmrc, .verse8/), dependencies (node_modules), build output (dist, build), history (.git), caches and links (never followed); these are always left out, whatever the arguments. Show the summary, the left-out list and any `warnings` to the user. After they approve, call again with the same arguments plus that `planId`: the host then asks the user in its own prompt and it uploads only if they choose Run and the files are still as previewed. Returns {projectPath, webEditor, next} — then call `next.tool` (verse8_open_project) with `next.args` to clone the new project here and keep working in that clone; the uploaded folder is not changed. One planId creates at most one project: calling it again returns the same project (`alreadyUploaded`). If the call timed out, call again with the same planId (`upload_in_flight` while it is still sending). `upload_outcome_unknown`: a project may exist — have the user check the web before previewing again. `upload_too_large`: show `largest` to the user. `plan_mismatch`: the files changed — preview again. `user_cancelled` / `confirm_unavailable`: nothing was sent — relay the hint, do not retry.",
+    inputSchema: zodToJsonSchema(uploadProjectInputSchema),
   },
   {
     name: "verse8_attach",
@@ -486,6 +493,14 @@ export function createServer(): Server {
         );
         // Cloned + attached, same as new_project_confirm.
         if (result.ok) notifyToolListChanged();
+        return { content: jsonContent(result), isError: !result.ok };
+      }
+
+      if (name === "verse8_upload_project") {
+        const parsed = uploadProjectInputSchema.parse(args ?? {});
+        const result = await dispatchTool(name, () =>
+          runUploadProject(parsed, cwd, confirmHostFor(extra.signal)),
+        );
         return { content: jsonContent(result), isError: !result.ok };
       }
 
