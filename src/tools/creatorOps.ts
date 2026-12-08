@@ -782,7 +782,7 @@ function uploadProjectConfirm(p: Plan): ConfirmText {
   return {
     question: "Upload this local folder to Verse8 as a NEW project?",
     target: `Folder: ${full(p.target.sourceDir)}`,
-    change: `Sends ${n} file${n === 1 ? "" : "s"} (${size}) to a new project titled ${full(rec(p.body).title)}; secret files, dependencies, build output, history and links are left out (listed in the preview)${again}`,
+    change: `Sends ${n} file${n === 1 ? "" : "s"} (${size}) to a new project titled ${full(rec(p.body).title)}; files with known secret names (not a content scan), dependencies, build output, history and links are left out (listed in the preview)${again}`,
     undo: "Undo: none from here — the new project and its files stay on Verse8; the local folder is not changed",
   };
 }

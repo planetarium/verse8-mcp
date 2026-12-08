@@ -16,7 +16,6 @@
 //    lets it run again, and an unreadable or unwritable record stops it
 
 import { test, after } from "node:test";
-import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -39,6 +38,7 @@ import {
   runUploadProject,
   uploadProjectInputSchema,
   uploadRecordPath,
+  _setRecordReaderForTests,
 } from "../../dist/tools/uploadProject.js";
 import { createServer } from "../../dist/server.js";
 import { clearLog, peekAll } from "../../dist/util/v8CallLog.js";
@@ -198,7 +198,7 @@ test("preview: sends nothing, lists the files that go out and everything left ou
       ...(fileLink ? { "linked-file.txt": "link" } : {}),
       "packages/a/node_modules/": "dependencies",
     });
-    assert.match(r.confirmation, /^Upload this local folder to Verse8 as a NEW project\? Folder: ".*my-game" \/ Sends 4 files \(94 B\) to a new project titled "My Game!"; secret files, dependencies, build output, history and links are left out/);
+    assert.match(r.confirmation, /^Upload this local folder to Verse8 as a NEW project\? Folder: ".*my-game" \/ Sends 4 files \(94 B\) to a new project titled "My Game!"; files with known secret names \(not a content scan\), dependencies, build output, history and links are left out/);
     assert.ok(!JSON.stringify(r).includes(SECRET));
   });
 });
@@ -660,11 +660,12 @@ test("record: a damaged record stops a run with nothing sent, says it is damaged
 
 test("lock: a lock left by a process that is gone is cleared at once", async () => {
   const root = plainFolder(1);
-  const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+  // A pid no process can have (pids stay below 2^22 on Linux and are multiples of 4 on Windows), written by this host.
+  const gone = 2 ** 31 - 3;
   await withBackend(async (calls) => {
     const pre = await run(root);
     fs.mkdirSync(path.dirname(uploadRecordPath()), { recursive: true });
-    fs.writeFileSync(`${uploadRecordPath()}.lock`, `${gone}\n`);
+    fs.writeFileSync(`${uploadRecordPath()}.lock`, `${gone} ${os.hostname()}\n`);
     const started = Date.now();
     const r = await run(root, { planId: pre.planId }, hostThat(RUN));
     assert.equal(r.ok, true, JSON.stringify(r));
@@ -990,4 +991,126 @@ test("sizes read as B / KB / MB; a reserved or non-ASCII title still gives a usa
   assert.equal(projectRepoFor("Files!"), "files-game");
   assert.equal(projectRepoFor("게임", "My Folder"), "my-folder");
   assert.equal(projectRepoFor("게임"), "project");
+});
+
+// ── round 4: a test for every rule that had none ──
+
+test("tool logins under .config (gcloud, gh) and Cargo's registry are left out; their credential files by name too", async () => {
+  const root = plainFolder(1, "dotfiles-game");
+  write(root, ".config/gcloud/application_default_credentials.json", SECRET);
+  write(root, ".config/gh/hosts.yml", `oauth_token: ${SECRET}\n`);
+  write(root, ".config/app/settings.json", "{}");
+  write(root, ".cargo/registry/index/x", "x");
+  write(root, ".cargo/config.toml", "[build]\n");
+  write(root, "elsewhere/application_default_credentials.json", SECRET);
+  await withBackend(async () => {
+    const r = await run(root);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    assert.equal(ex[".config/gcloud/"], "secret");
+    assert.equal(ex[".config/gh/"], "secret");
+    assert.equal(ex[".cargo/registry/"], "dependencies");
+    assert.equal(ex["elsewhere/application_default_credentials.json"], "secret");
+    for (const p of [".config/app/settings.json", ".cargo/config.toml"]) assert.ok(r.files.list.includes(p), p);
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+});
+
+test("a source folder that is or sits inside .config/gcloud, .config/gh or AppData/Roaming/gcloud is refused; a Windows trailing dot is refused on every platform", () => {
+  const base = tmp("verse8-upload-cfgsrc-");
+  const home = path.join(base, "not-home");
+  for (const rel of [".config/gcloud", ".config/gh/sub", "AppData/Roaming/gcloud", "proj/.git./hooks", "proj/.GIT /x"]) {
+    assert.ok(refusedSource(path.join(base, rel), home), rel);
+  }
+  assert.equal(refusedSource(path.join(base, ".config/app"), home), null);
+});
+
+test("secret extensions: key and env only as the last extension (backups too); pem and the like anywhere", () => {
+  for (const n of ["config.env.ts", "app.env.js", "door.key.png", "player.key.json", "monkey.ts"]) assert.equal(excludedFile(n), null, n);
+  for (const n of ["server.key", "prod.env", "prod.env.bak", "server.key.old", "server.pem.bak", "x.p12.orig"]) assert.equal(excludedFile(n), "secret", n);
+});
+
+test(".npmrc with an inline key or certificate is left out like one with a token", async () => {
+  const root = plainFolder(1, "npmrc-keys");
+  write(root, "a/.npmrc", "key=-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----\n");
+  write(root, "b/.npmrc", "//registry.example.com/:cert=abc\n");
+  write(root, "c/.npmrc", "engine-strict=true\n");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.deepEqual(r.installSettingsLeftOut, ["a/.npmrc", "b/.npmrc"]);
+    assert.ok(r.files.list.includes("c/.npmrc"));
+  });
+});
+
+test("a folder whose .git is a file (worktree or submodule) may be a clone: the preview says so", async () => {
+  const root = plainFolder(1, "worktree-game");
+  write(root, ".git", "gitdir: /somewhere/.git/worktrees/x\n");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.match(r.warnings.join("\n"), /has a \.git file \(a git worktree or submodule\), so it may be a clone of a Verse8 project/);
+  });
+});
+
+test("lock: an old lock is cleared by its age even when its pid is alive", async () => {
+  const root = plainFolder(1);
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    const lock = `${uploadRecordPath()}.lock`;
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, `${process.pid} ${os.hostname()}\n`);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(lock, old, old);
+    const started = Date.now();
+    const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+    assert.equal(posts(calls).length, 1);
+  });
+});
+
+test("lock: a fresh lock from another host is not cleared by its pid", async () => {
+  const root = plainFolder(1);
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    const lock = `${uploadRecordPath()}.lock`;
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, `${2 ** 31 - 3} another-host\n`);
+    const running = run(root, { planId: pre.planId }, hostThat(RUN));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(fs.existsSync(lock), "a pid from another host does not say whether its holder is alive");
+    assert.equal(posts(calls).length, 0);
+    fs.rmSync(lock);
+    assert.equal((await running).ok, true);
+  });
+});
+
+test("record reads: a passing EBUSY is tried again; a lasting one says 'just now'; a lasting EACCES says permissions", async () => {
+  const root = plainFolder(1);
+  const fail = (code) => Object.assign(new Error(code), { code });
+  try {
+    await withBackend(async (calls) => {
+      const pre = await run(root);
+      let n = 0;
+      _setRecordReaderForTests((file) => {
+        if (n++ === 0) throw fail("EBUSY");
+        return fs.readFileSync(file, "utf8");
+      });
+      const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.equal(posts(calls).length, 1);
+      _setRecordReaderForTests(() => {
+        throw fail("EBUSY");
+      });
+      const busy = await run(root);
+      assert.equal(busy.error, "upload_failed");
+      assert.match(busy.hint, /could not be read just now \(EBUSY/);
+      _setRecordReaderForTests(() => {
+        throw fail("EACCES");
+      });
+      const denied = await run(root);
+      assert.equal(denied.error, "upload_failed");
+      assert.match(denied.hint, /is not readable by this user \(EACCES/);
+    });
+  } finally {
+    _setRecordReaderForTests(null);
+  }
 });

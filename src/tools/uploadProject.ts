@@ -197,13 +197,22 @@ const SECRET_FILE_NAMES = new Set([
   "secrets.json",
   "client_secret.json",
 ]);
-/** Key and secret extensions, wherever they stand in the name (`server.pem.bak` too). */
-const SECRET_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "env", "tfvars", "tfstate"]);
+/** Key and secret extensions rare in source names: wherever they stand in the name (`server.pem.bak` too). */
+const SECRET_EXTS_ANYWHERE = new Set(["pem", "p12", "pfx", "jks", "keystore", "tfvars", "tfstate"]);
+/**
+ * Extensions that are also common words in source names (`config.env.ts`,
+ * `door.key.png`): only as the last extension, or followed by backup
+ * extensions only (`prod.env.bak`).
+ */
+const SECRET_EXTS_LAST = new Set(["key", "env"]);
+const BACKUP_EXTS = new Set(["bak", "old", "orig", "backup", "save", "tmp", "swp"]);
 const SECRET_NAME_RE = /(service[-_]?account|firebase-adminsdk|client_secret).*\.json$/;
+/** Credentials of command-line tools, by name (gcloud, gh). */
+const TOOL_CREDENTIAL_FILES = new Set(["application_default_credentials.json", "adc.json", "hosts.yml", "access_tokens.db", "credentials.db"]);
 const SYSTEM_FILE_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
-/** Install settings: uploaded unless they hold a login line. */
+/** Install settings: uploaded unless they hold a login line or an inline key / certificate. */
 export const INSTALL_SETTING_FILES = new Set([".npmrc", ".yarnrc", ".yarnrc.yml"]);
-const INSTALL_AUTH_RE = /(_authtoken|_auth\b|_password|\bpassword\b|npmauthtoken|npmauthident|npmalwaysauth|\busername\s*=)/i;
+const INSTALL_AUTH_RE = /(_authtoken|_auth\b|_password|\bpassword\b|npmauthtoken|npmauthident|npmalwaysauth|\busername\s*=|(^|[:\s])(key|cert)\s*=|-----BEGIN)/im;
 
 /** A name as Windows compares it: trailing dots and spaces are dropped. */
 const winName = (n: string): string => n.toLowerCase().replace(/[. ]+$/, "") || n.toLowerCase();
@@ -216,7 +225,11 @@ export function excludedFile(name: string): ExcludeReason | null {
   if (SECRET_FILE_NAMES.has(n)) return "secret";
   if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(n)) return "secret";
   if (SECRET_NAME_RE.test(n)) return "secret";
-  if (n.split(".").slice(1).some((ext) => SECRET_EXTS.has(ext))) return "secret";
+  if (TOOL_CREDENTIAL_FILES.has(n)) return "secret";
+  const exts = n.split(".").slice(1);
+  if (exts.some((ext) => SECRET_EXTS_ANYWHERE.has(ext))) return "secret";
+  while (exts.length > 0 && BACKUP_EXTS.has(exts[exts.length - 1])) exts.pop();
+  if (exts.length > 0 && SECRET_EXTS_LAST.has(exts[exts.length - 1])) return "secret";
   if (SYSTEM_FILE_NAMES.has(n)) return "system_file";
   if (n === ".eslintcache") return "cache";
   return null;
@@ -263,10 +276,18 @@ function isInside(child: string, parent: string): boolean {
 export function refusedSource(sourceDir: string, home: string = os.homedir()): string | null {
   const real = realOr(sourceDir);
   for (const candidate of [path.resolve(sourceDir), real]) {
-    for (const p of candidate.split(/[\\/]+/).filter((x) => x.length > 0)) {
+    const parts = candidate.split(/[\\/]+/).filter((x) => x.length > 0);
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
       const n = winName(p);
       if (NEVER_SOURCE_DIRS.has(n)) {
         return `it is, or sits inside, a \`${p}\` folder, which holds ${UPLOAD_EXCLUDED_DIRS[n] === "repository_history" ? "repository history (and, in a clone, the token in its origin URL)" : "secret values"}`;
+      }
+      // `.config/gcloud`, `.config/gh`, `.config/verse8`, and Windows' `AppData/Roaming/gcloud`.
+      const up = i > 0 ? winName(parts[i - 1]) : "";
+      const up2 = i > 1 ? winName(parts[i - 2]) : "";
+      if ((up === ".config" && CONFIG_SECRET_DIRS.has(n)) || (up2 === "appdata" && up === "roaming" && CONFIG_SECRET_DIRS.has(n))) {
+        return `it is, or sits inside, the \`${parts[i - 1]}/${p}\` folder, which holds a tool's login`;
       }
     }
   }
@@ -376,7 +397,7 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFa
         let why = excludedDir(name);
         if (why === "build_output" && !besidePackage) why = null;
         if (!why && parentName === ".yarn" && YARN_GENERATED_DIRS.has(n)) why = "dependencies";
-        if (!why && parentName === ".config" && CONFIG_SECRET_DIRS.has(n)) why = "secret";
+        if (!why && (parentName === ".config" || parentName === "roaming") && CONFIG_SECRET_DIRS.has(n)) why = "secret";
         if (!why && parentName === ".cargo" && n === "registry") why = "dependencies";
         if (!why && config && st.dev === config.dev && st.ino === config.ino) why = "secret";
         if (why) excluded.push({ path: `${posixRel(rel)}/`, reason: why });
@@ -614,6 +635,18 @@ export function verse8ProjectOf(sourceDir: string): string | null {
       const what = project ? `${project}` : "it has a .verse8 folder";
       return samePath(dir, sourceDir) ? `is a Verse8 project: ${what}` : `is inside the Verse8 project at ${dir}: ${what}`;
     }
+    // A worktree or submodule: `.git` is a file naming the real git folder.
+    // That folder is not followed; the folder may still be a Verse8 clone.
+    let gitFile = false;
+    try {
+      gitFile = fs.lstatSync(path.join(dir, ".git")).isFile();
+    } catch {
+      /* none */
+    }
+    if (gitFile) {
+      const where = samePath(dir, sourceDir) ? "has" : `is inside ${dir}, which has`;
+      return `${where} a .git file (a git worktree or submodule), so it may be a clone of a Verse8 project`;
+    }
     const up = path.dirname(dir);
     if (up === dir) return null;
     dir = up;
@@ -695,12 +728,20 @@ class RecordError extends Error {}
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const TRANSIENT = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN"]);
 
+type RecordReader = (file: string) => string;
+const readRecordFile: RecordReader = (file) => fs.readFileSync(file, "utf8");
+let recordReader: RecordReader = readRecordFile;
+/** Test-only: read the record through `reader` (null puts the file read back). */
+export function _setRecordReaderForTests(reader: RecordReader | null): void {
+  recordReader = reader ?? readRecordFile;
+}
+
 /** The record. Missing is empty; a passing read error is tried again; anything else is an error, never "empty". */
 async function readRecords(): Promise<RecordFile> {
   let raw = "";
   for (let i = 0; ; i++) {
     try {
-      raw = fs.readFileSync(uploadRecordPath(), "utf8");
+      raw = recordReader(uploadRecordPath());
       break;
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code ?? "";
@@ -708,6 +749,9 @@ async function readRecords(): Promise<RecordFile> {
       if (TRANSIENT.has(code) && i < 4) {
         await sleep(50);
         continue;
+      }
+      if (code === "EACCES" || code === "EPERM") {
+        throw new RecordError(`is not readable by this user (${code}, still after retries): fix its permissions or move it aside`);
       }
       throw new RecordError(`could not be read just now (${code || safeErrorHint(e)}; another program may hold it). Try again in a moment`);
     }
@@ -742,7 +786,7 @@ async function takeLock(lock: string): Promise<number> {
     try {
       const fd = fs.openSync(lock, "wx", 0o600);
       try {
-        fs.writeSync(fd, `${process.pid}\n`);
+        fs.writeSync(fd, `${process.pid} ${os.hostname()}\n`);
       } catch {
         /* the pid is a hint; the file is the lock */
       }
@@ -757,12 +801,17 @@ async function takeLock(lock: string): Promise<number> {
       continue; // released meanwhile
     }
     let holder = NaN;
+    let host = "";
     try {
-      holder = Number.parseInt(fs.readFileSync(lock, "utf8"), 10);
+      const [pid, h] = fs.readFileSync(lock, "utf8").trim().split(/\s+/);
+      holder = Number.parseInt(pid, 10);
+      host = h ?? "";
     } catch {
       /* unreadable: judged by its age */
     }
-    const dead = Number.isInteger(holder) && holder !== process.pid && !pidAlive(holder);
+    // A pid means something only on the machine (and pid namespace) that
+    // wrote it: a lock from another host or container is judged by its age.
+    const dead = Number.isInteger(holder) && host === os.hostname() && holder !== process.pid && !pidAlive(holder);
     if (dead || Date.now() - before.mtimeMs > LOCK_STALE_MS) {
       let cleared = false;
       try {
