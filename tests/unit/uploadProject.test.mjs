@@ -16,6 +16,7 @@
 //    lets it run again, and an unreadable or unwritable record stops it
 
 import { test, after } from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -204,7 +205,7 @@ test("preview: sends nothing, lists the files that go out and everything left ou
 });
 
 test("excludedFile / excludedDir / projectRepoFor: every listed name, in any letter case", () => {
-  const secrets = [".env", ".env.example", ".Env.local", ".ENVRC", ".env_local", "prod.env", ".netrc", "_netrc", ".git-credentials", ".pypirc", ".pgpass", ".htpasswd", ".dev.vars", "credentials.json", "Secrets.json", "id_rsa", "id_dsa", "ID_ECDSA", "id_ed25519.pub", "a.key", "B.PEM", "store.p12", "c.pfx", "d.JKS", "e.keystore", "server.pem.bak", "my-service-account-1a2b.json", "app-firebase-adminsdk-x.json", "prod.tfvars", "terraform.tfstate", "credentials", "credentials.toml"];
+  const secrets = [".env", ".env.example", ".Env.local", ".ENVRC", ".env_local", "prod.env", ".netrc", "_netrc", ".git-credentials", ".pypirc", ".pgpass", ".htpasswd", ".dev.vars", "credentials.json", "Secrets.json", "id_rsa", "id_dsa", "ID_ECDSA", "id_ed25519.pub", "a.key", "B.PEM", "store.p12", "c.pfx", "d.JKS", "e.keystore", "server.pem.bak", "my-service-account-1a2b.json", "app-firebase-adminsdk-x.json", "prod.tfvars", "terraform.tfstate"];
   for (const n of secrets) assert.equal(excludedFile(n), "secret", n);
   for (const n of [".DS_Store", "Thumbs.db", "desktop.ini"]) assert.equal(excludedFile(n), "system_file", n);
   for (const n of ["main.ts", "env.ts", "environment.json", "keys.ts", "README.md", "secret-level.json"]) assert.equal(excludedFile(n), null, n);
@@ -1024,17 +1025,20 @@ test("a source folder that is or sits inside .config/gcloud, .config/gh or AppDa
   assert.equal(refusedSource(path.join(base, ".config/app"), home), null);
 });
 
-test("secret extensions: key and env wherever they stand unless the name ends like a game's own file; pem and the like anywhere", () => {
-  for (const n of ["config.env.ts", "app.env.js", "door.key.png", "player.key.json", "monkey.ts", "key.ts", "env.d.ts"]) assert.equal(excludedFile(n), null, n);
-  for (const n of ["server.key", "prod.env", "prod.env.bak", "server.key.old", "server.pem.bak", "x.p12.orig", "x.p12.png"]) assert.equal(excludedFile(n), "secret", n);
-  for (const n of ["prod.env.local", "staging.env.production", "api.env.dev", "server.key.txt", "server.key.1", "tls.key.copy"]) assert.equal(excludedFile(n), "secret", n);
+test("secret extensions count as the last one only: a game's own piano.key.mid, door.key.dds, level.env.yaml go up (a .gitignore decides the rest)", () => {
+  for (const n of ["config.env.ts", "app.env.js", "door.key.png", "player.key.json", "monkey.ts", "key.ts", "env.d.ts", "piano.key.mid", "door.key.dds", "level.env.yaml", "x.p12.png", "prod.env.local", "server.key.txt"]) {
+    assert.equal(excludedFile(n), null, n);
+  }
+  for (const n of ["server.key", "prod.env", "a.pem", "x.p12", "prod.tfvars"]) assert.equal(excludedFile(n), "secret", n);
 });
 
-test("an exact secret name is not escaped by a backup or copy suffix", () => {
-  for (const n of ["credentials.json.bak", "hosts.yml.1", ".netrc.old", "secrets.json.copy", "my-service-account.json.bak", "application_default_credentials.json.orig"]) {
+test("a secret name is not escaped by a backup or copy suffix, Finder's and Explorer's included", () => {
+  for (const n of ["server.key.1", "tls.key.copy", "prod.env.bak", "server.key.old", "server.pem.bak", "x.p12.orig", "server copy.key", "server - Copy.key", "server (2).key", "credentials.json.bak", "credentials - Copy.json", ".netrc.old", "secrets.json.copy", "my-service-account.json.bak", "application_default_credentials.json.orig", "id_rsa (2)", "id_ed25519~"]) {
     assert.equal(excludedFile(n), "secret", n);
   }
-  for (const n of ["credentials.ts", "hosts.yml.ts", "secrets.json.md"]) assert.equal(excludedFile(n), null, n);
+  for (const n of ["credentials.ts", "hosts.yml", "hosts.yml.1", "secrets.json.md", "credentials", "credentials.toml"]) assert.equal(excludedFile(n), null, n);
+  for (const n of [".verse8.bak", ".verse8 copy", ".ssh.old", ".git (2)"]) assert.ok(["secret", "repository_history"].includes(excludedDir(n)), n);
+  assert.equal(excludedDir("dist.old"), null, "only secret and history folders are matched through a copy suffix");
 });
 
 test(".npmrc with an inline key or client certificate is left out like one with a token, its copies too; a CA certificate alone goes up", async () => {
@@ -1130,4 +1134,87 @@ test("record reads: a passing EBUSY is tried again; a lasting one says 'just now
   } finally {
     _setRecordReaderForTests(null);
   }
+});
+
+// ── .gitignore ──
+
+/** What git itself says about `rel` in the test's own fixture repository (never a folder from elsewhere). */
+function gitIgnores(root, rel) {
+  const r = spawnSync("git", ["check-ignore", "-q", "--no-index", rel], { cwd: root });
+  if (r.status !== 0 && r.status !== 1) throw new Error(`git check-ignore failed: ${r.stderr}`);
+  return r.status === 0;
+}
+
+test(".gitignore: the top and nested files, `!`, folder patterns and a deeper file's precedence decide as git does", async () => {
+  const root = plainFolder(0, "ignored-game");
+  write(root, ".gitignore", ["*.log", "!keep.log", "secrets/", "!secrets/ok.txt", "/top-only.txt", "saves/*", "!saves/default.json", "*.wav", ""].join("\n"));
+  write(root, "sub/.gitignore", ["!b.log", "local.txt", "!*.wav", ""].join("\n"));
+  const paths = [
+    "index.html", "a.log", "keep.log", "secrets/x.txt", "secrets/ok.txt", "sub/secrets/y.txt", "top-only.txt", "sub/top-only.txt",
+    "saves/slot1.json", "saves/default.json", "sub/b.log", "sub/c.log", "sub/local.txt", "local.txt", "music.wav", "sub/music.wav",
+  ];
+  for (const p of paths) write(root, p, `${p}\n`);
+  spawnSync("git", ["init", "-q"], { cwd: root });
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const listed = new Set(r.files.list);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    const goesUp = (p) => listed.has(p);
+    for (const p of paths) {
+      assert.equal(!goesUp(p), gitIgnores(root, p), `${p}: upload ${goesUp(p)}, git ignores ${gitIgnores(root, p)}`);
+    }
+    assert.equal(ex["secrets/"], "gitignore");
+    assert.equal(ex["sub/secrets/"], "gitignore");
+    assert.equal(ex["a.log"], "gitignore");
+    assert.ok(listed.has(".gitignore") && listed.has("sub/.gitignore"), "the .gitignore files themselves go up, as git commits them");
+    assert.deepEqual(r.gitignore.read.sort(), [".gitignore", "sub/.gitignore"]);
+    assert.equal(r.excluded.byReason.gitignore >= 5, true);
+    assert.equal((r.warnings ?? []).some((w) => /no \.gitignore/.test(w)), false);
+  });
+});
+
+test(".gitignore: a folder without one says only the name rules were applied", async () => {
+  const root = plainFolder(1, "no-ignore-game");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.deepEqual(r.gitignore.read, []);
+    assert.match(r.warnings.join("\n"), /This folder has no \.gitignore, so only the name rules were applied/);
+  });
+});
+
+test(".gitignore: a secret name it re-includes with `!` is still left out, as a secret", async () => {
+  const root = plainFolder(1, "reinclude-game");
+  write(root, ".gitignore", ["*.key", "!server.key", "!.env", "!id_rsa", ""].join("\n"));
+  write(root, "server.key", SECRET);
+  write(root, ".env", SECRET);
+  write(root, "id_rsa", SECRET);
+  write(root, "other.key", SECRET);
+  await withBackend(async () => {
+    const r = await run(root);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    for (const p of ["server.key", ".env", "id_rsa", "other.key"]) assert.equal(ex[p], "secret", p);
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+});
+
+test(".gitignore: one that is a link is not followed or applied, and the preview says so", async () => {
+  const root = plainFolder(1, "linked-ignore-game");
+  const elsewhere = tmp("verse8-upload-ignore-target-");
+  write(elsewhere, "patterns", "*.txt\n");
+  try {
+    fs.symlinkSync(path.join(elsewhere, "patterns"), path.join(root, ".gitignore"));
+  } catch (e) {
+    if (e.code !== "EPERM") throw e;
+    // No privilege for file links (Windows): a junction is a link to lstat as well.
+    dirLink(elsewhere, path.join(root, ".gitignore"));
+  }
+  write(root, "notes.txt", "notes");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.deepEqual(r.gitignore.read, []);
+    assert.deepEqual(r.gitignore.notRead, [{ path: ".gitignore", why: "it is a link, and links are not followed" }]);
+    assert.ok(r.files.list.includes("notes.txt"), "the link's patterns are not applied");
+    assert.match(r.warnings.join("\n"), /\.gitignore was not read \(it is a link/);
+  });
 });

@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import ignore, { type Ignore } from "ignore";
 import { z } from "zod";
 import { getAgent8BackendBaseUrl, tolerantJsonParse } from "../api/agent8Backend.js";
 import { getConfigTokenPath, rejectedTokenHint, resolveToken, type TokenWhere } from "../context/token.js";
@@ -102,6 +103,7 @@ export const MAX_LISTED_EXCLUDED = 100;
 // ── what is always left out ──
 
 export type ExcludeReason =
+  | "gitignore"
   | "secret"
   | "dependencies"
   | "build_output"
@@ -113,6 +115,7 @@ export type ExcludeReason =
   | "unreadable";
 
 const REASON_TEXT: Record<ExcludeReason, string> = {
+  gitignore: "matched by a .gitignore in the folder (git would not commit it, so the project does not get it either)",
   secret: "a file or folder with a known secret name, or install settings holding a login, client key or client certificate line (keys, tokens, passwords)",
   dependencies: "installed dependencies (reinstalled from the package files)",
   build_output: "build output next to a package.json or at the top (made again by the build)",
@@ -183,6 +186,12 @@ const NEVER_SOURCE_DIRS = new Set(
     .map(([name]) => name),
 );
 
+/**
+ * The name rules below are the ones that are certain. Everything a project
+ * keeps out of git is its .gitignore's to say (gitignoredBy), and these
+ * rules apply on top of it — also to a file a .gitignore re-includes with
+ * `!`, and in a folder without a .gitignore.
+ */
 const SECRET_FILE_NAMES = new Set([
   ".netrc",
   "_netrc",
@@ -191,36 +200,37 @@ const SECRET_FILE_NAMES = new Set([
   ".pgpass",
   ".htpasswd",
   ".dev.vars",
-  "credentials",
   "credentials.json",
-  "credentials.toml",
   "secrets.json",
   "client_secret.json",
+  "application_default_credentials.json",
 ]);
-/** Key and secret extensions rare in source names: wherever they stand in the name, whatever follows (`server.pem.bak`, `x.p12.png`). */
-const SECRET_EXTS_ANYWHERE = new Set(["pem", "p12", "pfx", "jks", "keystore", "tfvars", "tfstate"]);
-/**
- * Extensions that are also common words in source names: wherever they
- * stand (`prod.env.local`, `api.env.dev`, `server.key.txt`, `tls.key.copy`),
- * unless the name ends in a code, data or media extension (`config.env.ts`,
- * `door.key.png`), which is what a game's own file looks like.
- */
-const SECRET_EXTS_WORDS = new Set(["key", "env"]);
-/** Last extensions of a game's own files: code, data, markup, images, audio, video, 3D, fonts. */
-const SAFE_LAST_EXTS = new Set([
-  "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc", "md", "mdx", "html", "css", "scss", "sass", "less",
-  "vue", "svelte", "glsl", "vert", "frag", "wgsl", "lua", "py",
-  "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico", "bmp", "tga", "ktx2", "basis", "hdr", "exr",
-  "mp3", "ogg", "wav", "m4a", "aac", "flac", "opus", "mp4", "webm", "mov",
-  "glb", "gltf", "fbx", "obj", "mtl", "vrm", "ttf", "otf", "woff", "woff2", "atlas",
-]);
-/** `service-account.json`, `my-firebase-adminsdk-x.json`, `client_secret_123.json` — and their copies (`….json.bak`). */
-const SECRET_NAME_RE = /(service[-_]?account|firebase-adminsdk|client_secret)[^/\\]*\.json(\.|$)/;
-/** Credentials of command-line tools, by name (gcloud, gh). */
-const TOOL_CREDENTIAL_FILES = new Set(["application_default_credentials.json", "adc.json", "hosts.yml", "access_tokens.db", "credentials.db"]);
+/** Key, certificate-store and secret-variable files, by their last extension (after copy suffixes are dropped). */
+const SECRET_LAST_EXTS = new Set(["pem", "key", "p12", "pfx", "jks", "keystore", "env", "tfvars", "tfstate"]);
+/** `service-account.json`, `my-firebase-adminsdk-x.json`, `client_secret_123.json`. */
+const SECRET_NAME_RE = /(service[-_]?account|firebase-adminsdk|client_secret).*\.json$/;
 const SYSTEM_FILE_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
+/** Backup and copy suffixes, at the end: `.bak`, `.old`, `.orig`, `.backup`, `.save`, `.tmp`, `.swp`, `.copy`, `.1`, `~`, ` copy`, ` - copy`, ` (2)`. */
+const COPY_SUFFIX_RE = /(\.(bak|old|orig|backup|save|tmp|swp|copy|\d+)|~| copy( \d+)?| - copy( \(\d+\))?| \(\d+\))$/;
+/** The same, before the last extension, as Finder and Explorer name copies: `server copy.key`, `credentials - Copy.json`, `id_rsa (2)`. */
+const COPY_BEFORE_EXT_RE = /( copy( \d+)?| - copy( \(\d+\))?| \(\d+\))(?=\.[^.]+$)/;
+
 /**
- * Install settings (and their copies, namesOf): uploaded unless they hold a
+ * The name a backup or copy was made from: `server.key.1`, `tls.key.copy`,
+ * `credentials.json.bak`, `.verse8.bak`, `server copy.key` and
+ * `.npmrc (2)` are `server.key`, `tls.key`, `credentials.json`, `.verse8`,
+ * `server.key` and `.npmrc`. A secret name is not escaped by a copy suffix.
+ */
+export function originalName(name: string): string {
+  let s = name;
+  for (;;) {
+    const next = s.replace(COPY_SUFFIX_RE, "").replace(COPY_BEFORE_EXT_RE, "");
+    if (next === s || next.length === 0) return s;
+    s = next;
+  }
+}
+/**
+ * Install settings (and their copies): uploaded unless they hold a
  * login line, a client key or a client certificate (`key=`, `cert=`, or an
  * inline private key). A `ca=` line alone is a public CA certificate the
  * install may need, so it does not keep the file back.
@@ -233,43 +243,30 @@ const INSTALL_LEFT_OUT = "they hold a login, client key or client certificate li
 /** A name as Windows compares it: trailing dots and spaces are dropped. */
 const winName = (n: string): string => n.toLowerCase().replace(/[. ]+$/, "") || n.toLowerCase();
 
-/**
- * The name and the names it was copied from: `credentials.json.bak`,
- * `hosts.yml.1` and `.npmrc.old` are also `credentials.json`, `hosts.yml`
- * and `.npmrc`. A trailing extension is dropped until one a game's own file
- * ends in (SAFE_LAST_EXTS) is reached, so an exact-name rule is not escaped
- * by a backup or copy suffix.
- */
-export function namesOf(name: string): string[] {
-  const out = [name];
-  let s = name;
-  for (;;) {
-    const i = s.lastIndexOf(".");
-    if (i <= 0 || SAFE_LAST_EXTS.has(s.slice(i + 1))) return out;
-    s = s.slice(0, i);
-    out.push(s);
-  }
-}
-
-/** Why a file of this name is always left out, or null when it is uploaded. Names compare in lower case. */
+/** Why a file of this name is always left out, or null when the name rules let it go up. Names compare in lower case. */
 export function excludedFile(name: string): ExcludeReason | null {
   const n = winName(name);
+  const o = originalName(n);
   // `.env`, `.env.local`, `.envrc`, `.env_local`, `.env.example`: all of them.
-  if (n.startsWith(".env")) return "secret";
-  if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(n)) return "secret";
-  if (SECRET_NAME_RE.test(n)) return "secret";
-  if (namesOf(n).some((s) => SECRET_FILE_NAMES.has(s) || TOOL_CREDENTIAL_FILES.has(s))) return "secret";
-  const exts = n.split(".").slice(1);
-  if (exts.some((ext) => SECRET_EXTS_ANYWHERE.has(ext))) return "secret";
-  if (exts.some((ext) => SECRET_EXTS_WORDS.has(ext)) && !SAFE_LAST_EXTS.has(exts[exts.length - 1])) return "secret";
+  if (n.startsWith(".env") || o.startsWith(".env")) return "secret";
+  if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(o)) return "secret";
+  if (SECRET_FILE_NAMES.has(o) || SECRET_NAME_RE.test(o)) return "secret";
+  const dot = o.lastIndexOf(".");
+  if (dot > 0 && SECRET_LAST_EXTS.has(o.slice(dot + 1))) return "secret";
   if (SYSTEM_FILE_NAMES.has(n)) return "system_file";
   if (n === ".eslintcache") return "cache";
   return null;
 }
 
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
+/** Why a folder of this name is left out whole, or null. A copy of a secret or history folder (`.verse8.bak`, `.ssh copy`) counts as that folder. */
 export function excludedDir(name: string): ExcludeReason | null {
   const n = winName(name);
-  return Object.prototype.hasOwnProperty.call(UPLOAD_EXCLUDED_DIRS, n) ? UPLOAD_EXCLUDED_DIRS[n] : null;
+  if (hasOwn(UPLOAD_EXCLUDED_DIRS, n)) return UPLOAD_EXCLUDED_DIRS[n];
+  const o = originalName(n);
+  const why = hasOwn(UPLOAD_EXCLUDED_DIRS, o) ? UPLOAD_EXCLUDED_DIRS[o] : null;
+  return why === "secret" || why === "repository_history" ? why : null;
 }
 
 /** The folder holding the Verse8 login token and the upload record. */
@@ -311,7 +308,7 @@ export function refusedSource(sourceDir: string, home: string = os.homedir()): s
     const parts = candidate.split(/[\\/]+/).filter((x) => x.length > 0);
     for (let i = 0; i < parts.length; i++) {
       const p = parts[i];
-      const n = winName(p);
+      const n = NEVER_SOURCE_DIRS.has(winName(p)) ? winName(p) : originalName(winName(p));
       if (NEVER_SOURCE_DIRS.has(n)) {
         return `it is, or sits inside, a \`${p}\` folder, which holds ${UPLOAD_EXCLUDED_DIRS[n] === "repository_history" ? "repository history (and, in a clone, the token in its origin URL)" : "secret values"}`;
       }
@@ -361,6 +358,7 @@ interface Scanned {
   /** Bytes of the request body the file lines make (the header excluded). */
   lineBytes: number;
   excluded: Excluded[];
+  gitignore: GitignoreSeen;
   /** Install-settings files left out because they hold a login, client key or client certificate line. */
   installSettingsLeftOut: string[];
 }
@@ -374,14 +372,92 @@ const isRegularFile = (p: string): boolean => {
   }
 };
 
+// ── .gitignore ──
+//
+// The uploaded folder becomes a git repository on the server, so what git
+// would not commit stays here: every .gitignore inside the folder is read,
+// with git's rules (patterns relative to the file's own folder, `!`
+// re-includes, `dir/` matches folders only, a deeper file's match wins over
+// a shallower one's, nothing inside an ignored folder is looked at). The
+// patterns are matched by the `ignore` package (pinned), not by git: git
+// is never run on a folder from elsewhere, whose config could make it run
+// programs (core.fsmonitor and the like). The global excludes file and
+// `.git/info/exclude` are not read: one is outside the folder, the other
+// inside the repository history that is not uploaded. A .gitignore that is
+// a link is not followed, and is not read.
+
+/** The .gitignore files the walk read, and the ones it did not. */
+export interface GitignoreSeen {
+  read: string[];
+  notRead: Array<{ path: string; why: string }>;
+}
+
+interface GitignoreLevel {
+  /** The folder the .gitignore is in, relative to the source folder (posix, "" at the top). */
+  base: string;
+  ig: Ignore;
+}
+
+const MAX_GITIGNORE_BYTES = 1024 * 1024;
+
+/** The rules of `<dir>/.gitignore`, or null when there is none or it may not be read. */
+function readGitignore(root: string, relDir: string, seen: GitignoreSeen): GitignoreLevel | null {
+  const rel = relDir === "" ? ".gitignore" : `${posixRel(relDir)}/.gitignore`;
+  const file = path.join(root, relDir, ".gitignore");
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(file);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink()) {
+    seen.notRead.push({ path: rel, why: "it is a link, and links are not followed" });
+    return null;
+  }
+  if (!st.isFile() || st.size > MAX_GITIGNORE_BYTES) {
+    seen.notRead.push({ path: rel, why: st.isFile() ? "it is over 1 MB" : "it is not a regular file" });
+    return null;
+  }
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    seen.notRead.push({ path: rel, why: "it could not be read" });
+    return null;
+  }
+  seen.read.push(rel);
+  return { base: relDir === "" ? "" : posixRel(relDir), ig: ignore({ ignorecase: caseless }).add(text) };
+}
+
+/**
+ * Whether git would leave `relPosix` out under these .gitignore files
+ * (shallowest first): each file that has a matching pattern decides, and a
+ * deeper one decides last. `isDir`: match folder-only patterns too.
+ */
+export function gitignored(levels: Array<{ base: string; ig: Ignore }>, relPosix: string, isDir: boolean): boolean {
+  let out = false;
+  for (const l of levels) {
+    const sub = l.base === "" ? relPosix : relPosix.slice(l.base.length + 1);
+    const t = l.ig.test(isDir ? `${sub}/` : sub);
+    if (t.ignored) out = true;
+    else if (t.unignored) out = false;
+  }
+  return out;
+}
+
 /**
  * Every file under `root` that would be uploaded, and everything left out.
- * Nothing is read yet. Links are lstat'ed, never followed, and the walk
- * stops at MAX_UPLOAD_FILES files or MAX_UPLOAD_ENTRIES entries.
+ * Nothing is read yet but .gitignore files. Links are lstat'ed, never
+ * followed, and the walk stops at MAX_UPLOAD_FILES files or
+ * MAX_UPLOAD_ENTRIES entries. The name rules decide first, so a file a
+ * .gitignore re-includes with `!` is still left out when its name is a
+ * secret one; then the .gitignore files.
  */
-function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFail {
+function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitignore: GitignoreSeen } | OpFail {
   const files: Candidate[] = [];
   const excluded: Excluded[] = [];
+  const gitignoreSeen: GitignoreSeen = { read: [], notRead: [] };
+  const levelsOf = new Map<string, GitignoreLevel[]>([["", []]]);
   const stack: string[] = [""];
   let config: fs.BigIntStats | null = null;
   try {
@@ -407,6 +483,9 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFa
     }
     const parentName = winName(path.basename(relDir));
     const besidePackage = relDir === "" || isRegularFile(path.join(root, relDir, "package.json"));
+    const own = readGitignore(root, relDir, gitignoreSeen);
+    const levels = own ? [...(levelsOf.get(relDir) ?? []), own] : (levelsOf.get(relDir) ?? []);
+    levelsOf.delete(relDir);
     for (const name of names) {
       if (++seen > MAX_UPLOAD_ENTRIES) return tooMany(`${MAX_UPLOAD_ENTRIES} entries`);
       const rel = relDir === "" ? name : path.join(relDir, name);
@@ -432,13 +511,18 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFa
         if (!why && (parentName === ".config" || parentName === "roaming") && CONFIG_SECRET_DIRS.has(n)) why = "secret";
         if (!why && parentName === ".cargo" && n === "registry") why = "dependencies";
         if (!why && config && st.dev === config.dev && st.ino === config.ino) why = "secret";
+        if (!why && gitignored(levels, posixRel(rel), true)) why = "gitignore";
         if (why) excluded.push({ path: `${posixRel(rel)}/`, reason: why });
-        else stack.push(rel);
+        else {
+          stack.push(rel);
+          levelsOf.set(rel, levels);
+        }
         continue;
       }
       // `.git` as a file (a worktree or submodule pointer) is history too.
       let why: ExcludeReason | null = n === ".git" ? "repository_history" : excludedFile(name);
       if (!why && parentName === ".yarn" && YARN_GENERATED_FILES.has(n)) why = "cache";
+      if (!why && gitignored(levels, posixRel(rel), false)) why = "gitignore";
       if (why) {
         excluded.push({ path: posixRel(rel), reason: why });
         continue;
@@ -447,12 +531,12 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[] } | OpFa
         excluded.push({ path: posixRel(rel), reason: "not_regular_file" });
         continue;
       }
-      files.push({ rel: posixRel(rel), abs, size: Number(st.size), dev: st.dev, ino: st.ino, installSettings: namesOf(n).some((x) => INSTALL_SETTING_FILES.has(x)) });
+      files.push({ rel: posixRel(rel), abs, size: Number(st.size), dev: st.dev, ino: st.ino, installSettings: INSTALL_SETTING_FILES.has(n) || INSTALL_SETTING_FILES.has(originalName(n)) });
       if (files.length > MAX_UPLOAD_FILES) return tooMany(`${MAX_UPLOAD_FILES} files`);
     }
   }
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
-  return { files, excluded };
+  return { files, excluded, gitignore: gitignoreSeen };
 }
 
 /**
@@ -558,7 +642,7 @@ function scan(sourceDir: string, keep: boolean): Scanned | OpFail {
     lineBytes += Buffer.byteLength(lineOf(line), "utf8");
   }
   excluded.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { sourceDir: real, lines, manifest, rawBytes, lineBytes, excluded, installSettingsLeftOut };
+  return { sourceDir: real, lines, manifest, rawBytes, lineBytes, excluded, gitignore: walked.gitignore, installSettingsLeftOut };
 }
 
 function tooLarge(sourceDir: string, bytes: number, files: Array<{ rel: string; size: number }>, excluded: Excluded[], request = false): OpFail {
@@ -1012,7 +1096,7 @@ function excludedView(excluded: Excluded[]) {
     reasons: Object.fromEntries(Object.keys(byReason).map((r) => [r, REASON_TEXT[r as ExcludeReason]])),
     list: excluded.slice(0, MAX_LISTED_EXCLUDED),
     ...(excluded.length > MAX_LISTED_EXCLUDED ? { notListed: excluded.length - MAX_LISTED_EXCLUDED } : {}),
-    note: "Always left out, whatever the arguments: files and folders with known secret names, install settings that hold a login, client key or client certificate line, dependencies, build output, repository history, caches and links.",
+    note: "Left out: what the folder's .gitignore files leave out (as git would), and always, whatever the arguments and even when a .gitignore re-includes it: files and folders with known secret names, install settings that hold a login, client key or client certificate line, dependencies, build output, repository history, caches and links.",
   };
 }
 
@@ -1043,6 +1127,7 @@ function preview(s: Scanned, title: string, projectRepo: string, requestBytes: n
       ...(s.manifest.length > MAX_LISTED ? { notListed: s.manifest.length - MAX_LISTED } : {}),
     },
     excluded: view,
+    gitignore: { read: s.gitignore.read, ...(s.gitignore.notRead.length > 0 ? { notRead: s.gitignore.notRead } : {}) },
     creates: "A NEW Verse8 project owned by the logged-in account, with these files as its first commit on develop. The backend checks that the account has credit; the import does not spend any. The local folder is not changed.",
   };
 }
@@ -1306,6 +1391,10 @@ export async function runUploadProject(input: UploadProjectInput, cwd: string = 
         : `This folder ${verse8Project}. Only if it is a clone of a Verse8 project does uploading make a separate copy of it; ask the user if unsure.`,
     );
   }
+  if (s.gitignore.read.length === 0) {
+    warnings.push("This folder has no .gitignore, so only the name rules were applied (dependencies, build output, history, caches and files with known secret names). Check the file list for anything else that should not go up.");
+  }
+  for (const g of s.gitignore.notRead) warnings.push(`${g.path} was not read (${g.why}), so its patterns were not applied.`);
   if (s.installSettingsLeftOut.length > 0) {
     warnings.push(`Install settings left out because ${INSTALL_LEFT_OUT}: ${s.installSettingsLeftOut.join(", ")}. The project's install may behave differently without them; the user can add the settings again without those lines.`);
   }

@@ -20,7 +20,7 @@ Then ask Claude to make a game, for example "Make a 3D platformer on Verse8". Cl
 | `verse8_logout` | Sign out on this machine, or switch accounts |
 | `verse8_new_project_start`, `verse8_new_project_confirm` | Create a Verse8 project from a template and clone it |
 | `verse8_open_project` | Clone an existing Verse8 game (project path or web editor URL) and set it up |
-| `verse8_upload_project` | Upload a local game folder as a new Verse8 project (preview first, then your confirmation; files with known secret names, dependencies, build output, `.git` and links are always left out) |
+| `verse8_upload_project` | Upload a local game folder as a new Verse8 project (preview first, then your confirmation; what its .gitignore files leave out stays here, and files with known secret names, dependencies, build output, `.git` and links are always left out) |
 | `verse8_attach` | Set up an existing clone (git hooks, `AGENTS.md`, skills) |
 | `verse8_checkpoint` | Commit and push in Verse8's commit-message format |
 | `verse8_preview` | Commit, install dependencies and start the local dev server |
