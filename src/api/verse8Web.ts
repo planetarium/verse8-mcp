@@ -7,6 +7,8 @@
  *   - POST /api/upload                  multipart {file, category} → {publicUrl}
  *   - POST /api/upload/video-presigned  {category, fileSize} → {uploadUrl, publicUrl, contentType}
  *     followed by a PUT of the bytes to the presigned R2 `uploadUrl`.
+ *   - POST /api/analyze-image           multipart {image} → {imageQuadrants}
+ *     (theme colors; needs no token, so none is sent)
  *
  * Base URL resolves from env `VERSE8_WEB_URL` (default https://verse8.io),
  * restricted to *.verse8.io / loopback because the Bearer token is sent there.
@@ -137,6 +139,53 @@ export async function uploadVerseImage(input: {
     };
   }
   return { ok: true, url: data.publicUrl };
+}
+
+/** The listing's theme colors, as the web publish dialog sends them (`colors`). */
+export interface ThemeColors {
+  primary: string;
+  secondary: string;
+  tertiary: string;
+  quaternary: string;
+}
+
+/** How long the theme color read may take before the publish goes on without it. */
+export const ANALYZE_IMAGE_TIMEOUT_MS = 20_000;
+
+/**
+ * POST /api/analyze-image multipart {image} → {imageQuadrants: [4 hex]} —
+ * the dominant color of each quarter of the image as "#rrggbb", in the
+ * order top-left, top-right, bottom-left, bottom-right (verse8-vibe develop
+ * 3fd95339 `src/app/(main)/api/analyze-image/route.ts` gridDominants, 2×2,
+ * left to right then top to bottom), mapped to primary…quaternary in that
+ * order as `src/hooks/useAnalyzeImage.ts` does (imageQuadrants[0]…[3]). The route needs no login and stores nothing, so no
+ * token is sent. It answers 500 for bytes it cannot read as an image.
+ * Never throws: a failure is a reason for a warning, not for a failed deploy.
+ */
+export async function analyzeImageColors(image: Blob, filename = "cover.png"): Promise<{ ok: true; colors: ThemeColors } | { ok: false; reason: string }> {
+  const form = new FormData();
+  // Like the web's useAnalyzeImage: the field `image`, a typed image file.
+  form.append("image", image, filename);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ANALYZE_IMAGE_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${getVerse8WebBaseUrl()}/api/analyze-image`, { method: "POST", body: form, signal: ac.signal });
+    const raw = await res.text();
+    if (res.status < 200 || res.status >= 300) {
+      const data = tolerantJsonParse<{ error?: string }>(raw);
+      return { ok: false, reason: safeHint(`HTTP ${res.status}${data && typeof data.error === "string" ? ` (${data.error})` : ""}`) };
+    }
+    const q = tolerantJsonParse<{ imageQuadrants?: unknown }>(raw)?.imageQuadrants;
+    if (!Array.isArray(q) || q.length < 4 || !q.slice(0, 4).every((c) => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c))) {
+      return { ok: false, reason: `unexpected answer: ${redactHead(raw, 120)}` };
+    }
+    const [primary, secondary, tertiary, quaternary] = q as string[];
+    return { ok: true, colors: { primary, secondary, tertiary, quaternary } };
+  } catch (e) {
+    return { ok: false, reason: ac.signal.aborted ? `no answer within ${ANALYZE_IMAGE_TIMEOUT_MS / 1000} s` : safeHint(`fetch failed: ${(e as Error).message}`) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Presigned two-step upload for mp4 videos (what the web dialog uses). */

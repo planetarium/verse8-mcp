@@ -4,8 +4,27 @@ import { resolveToken, type TokenResolution } from "../context/token.js";
 import { getVerse, updateVerse, v8Request, verifyToken, type VerseInfo } from "../api/v8MemeApi.js";
 import { safeErrorHint } from "../util/redact.js";
 import { LOGIN_HINT } from "../util/hints.js";
-import { apiFail, checkPlan, diff, isApproved, mediaPath, opFail, planGate, planIdField, planStillHolds, PROBED, rereadWith, withRejectedTokenHint, type ConfirmHost, type OpFail, type Plan, type PlanProbe } from "./creatorOps.js";
-import { RELEASE_NOTE_TYPES, WEB_PUBLISH_FORM } from "./deploy.js";
+import { apiFail, cancelledWhileWaiting, checkPlan, diff, isApproved, isCancelledNow, mediaPath, opFail, planGate, planIdField, planStillHolds, PROBED, rereadWith, withRejectedTokenHint, type ConfirmHost, type OpFail, type Plan, type PlanProbe } from "./creatorOps.js";
+import { WEB_PUBLISH_FORM } from "./deploy.js";
+import { getCreateBaseUrl } from "./preview.js";
+import {
+  readOfficialTags,
+  readReleaseTypeOptions,
+  readThemeColors,
+  rejectedTagsHint,
+  releaseTypeFallbackNotice,
+  reservedTags,
+  themeColorStandInWarning,
+  RELEASE_NOTE_TYPES,
+  lookUpTags,
+  matchTags,
+  type TagLookup,
+  tagOptionsOf,
+  themeColorFailedWarning,
+  themeColorPlaceholder,
+  themeColorSource,
+  unknownReleaseTypes,
+} from "./publishInfo.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
 import { projectDirField, resolveVerseContext, verseIdField } from "./verseContext.js";
 
@@ -62,7 +81,9 @@ export const verseOpsInputSchema = z
       .min(1)
       .max(WEB_PUBLISH_FORM.TAGS_MAX)
       .optional()
-      .describe("update: user tags (1–5, no `__` prefix). System tags already on the verse are kept by the server."),
+      .describe(
+        "update: user tags (1–5, each ≤50 characters with no comma, no `__` prefix). System tags already on the verse are kept by the server. An existing tag in another letter case is sent with its existing spelling; a new tag the web could not type (over 15 characters, other characters) is still sent, with a notice.",
+      ),
     thumbnailPath: z.string().min(1).optional().describe("update: local cover image (png/jpg/gif/webp ≤4 MB), uploaded when it runs."),
     imageUrl: z.string().url().optional().describe("update: already-hosted cover image URL."),
     videoPath: z.string().min(1).optional().describe("update: local preview video (mp4 ≤10 MiB), uploaded when it runs."),
@@ -84,7 +105,7 @@ export const verseOpsInputSchema = z
       .min(1)
       .max(WEB_PUBLISH_FORM.RELEASE_NOTE_TYPES_MAX)
       .optional()
-      .describe("release_note_update: 1–3 types."),
+      .describe("release_note_update: 1–3 types the server offers."),
     releaseNoteDescription: z.string().min(1).max(WEB_PUBLISH_FORM.RELEASE_NOTE_DESCRIPTION_MAX).optional().describe("release_note_update: body (≤1000)."),
     releaseNoteImagePath: z.string().min(1).optional().describe("release_note_update: local image, uploaded when it runs."),
     releaseNoteImageUrl: z.string().url().max(500).optional().describe("release_note_update: already-hosted image URL."),
@@ -191,7 +212,7 @@ async function runVerseOpsWith(input: VerseOpsInput, serverCwd: string, auth: To
       }
       case "release_note_update":
         if (!ctx.ok) return ctx as OpFail;
-        return await runReleaseNoteUpdate(input, ctx.projectDir, ctx.verseId, ctx.token);
+        return await runReleaseNoteUpdate(input, ctx.projectDir, ctx.verseId, ctx.token, host);
       case "analytics":
         if (!ctx.ok) return ctx as OpFail;
         return await runAnalytics(input, ctx.verseId, ctx.token);
@@ -224,12 +245,22 @@ async function runVerseOpsWith(input: VerseOpsInput, serverCwd: string, auth: To
   }
 }
 
-async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: string, token: string, host: ConfirmHost | undefined, probe?: PlanProbe): Promise<VerseOpsResult> {
+async function runUpdate(
+  input: VerseOpsInput,
+  projectDir: string,
+  verseId: string,
+  token: string,
+  host: ConfirmHost | undefined,
+  probe?: PlanProbe,
+  /** What the first pass of this call already looked up; a re-read reuses it. */
+  known?: { tagLookup: TagLookup | null },
+): Promise<VerseOpsResult> {
   if (input.thumbnailPath && input.imageUrl) return opFail("invalid_input", "Pass either thumbnailPath or imageUrl, not both.");
   if ([input.videoPath, input.videoUrl, input.clearVideo ? "x" : undefined].filter(Boolean).length > 1) {
     return opFail("invalid_input", "Pass only one of videoPath, videoUrl, clearVideo.");
   }
-  const reserved = (input.tags ?? []).filter((t) => t.startsWith("__"));
+  // Judged after trimming, as the tag matching is.
+  const reserved = reservedTags(input.tags);
   if (reserved.length > 0) return opFail("invalid_input", `Tags starting with '__' are reserved: ${reserved.join(", ")}`);
   for (const [field, kind] of [["thumbnailPath", "image"], ["videoPath", "video"]] as const) {
     const p = input[field];
@@ -240,19 +271,52 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     if (!check.ok) return opFail(check.error, `${field}: ${check.hint}`, { field });
   }
 
+  // The tag lists are asked before the game is read, so the game read is the
+  // last request before the write on every path (the body re-sends the
+  // visibility it saw; a slow list read after it could put back a visibility
+  // changed on the web meanwhile). The game's own tags are matched afterwards
+  // in memory (matchTags). Looked up once per call: the re-reads of this run
+  // (after the user's Run, after the uploads) are handed this lookup
+  // (`known`), so a list that fails for a moment cannot change the plan.
+  const given = input.tags;
+  const tagLookup = given ? known?.tagLookup ?? (await lookUpTags(given, await readOfficialTags())) : null;
+
   const owned = await loadOwnedVerse(verseId, token);
   if (!owned.ok) return owned;
   const cur = owned.verse;
   if (!cur.visibility) {
     return opFail("upstream_error", "The verse record has no visibility; refusing to send an update that could change it.");
   }
-  const currentUserTags = (cur.tag ?? []).filter((t) => !t.startsWith("__"));
+  // NFC like the resolved tags, so the same tags compare equal.
+  // System tags judged after trimming, as in the matching (userTagsOf) and reservedTags.
+  const currentUserTags = (cur.tag ?? []).filter((t) => !t.trim().startsWith("__")).map((t) => t.normalize("NFC"));
+  const warnings: string[] = [];
+  // What the server's lists could not tell; no confirmation is needed for these.
+  const notices: string[] = [];
+  // The tags as the web would save them (publishInfo lookUpTags + matchTags).
+  let tags: string[] | undefined;
+  let tagsMatched: Array<{ from: string; to: string }> = [];
+  if (given && tagLookup) {
+    const official = tagLookup.official;
+    const resolved = matchTags(given, cur.tag ?? [], tagLookup);
+    notices.push(...resolved.notices);
+    if (!resolved.ok) {
+      const tagOptions = tagOptionsOf(official);
+      return opFail("invalid_input", rejectedTagsHint(resolved.rejected, tagOptions), {
+        rejectedTags: resolved.rejected,
+        tagOptions,
+        notices: resolved.notices,
+      });
+    }
+    tags = resolved.tags;
+    tagsMatched = resolved.matched;
+  }
   const orientation = input.orientation === undefined ? undefined : input.orientation === "auto" ? null : input.orientation;
   const changes = diff([
     ["title", cur.title, input.title],
     ["shortDescription", cur.shortDescription, input.shortDescription],
     ["description", cur.description, input.description],
-    ["tag", currentUserTags, input.tags],
+    ["tag", currentUserTags, tags],
     ["imageUrl", cur.imageUrl, input.thumbnailPath ? `<upload:${input.thumbnailPath}>` : input.imageUrl],
     ["videoUrl", cur.videoUrl, input.videoPath ? `<upload:${input.videoPath}>` : input.clearVideo ? null : input.videoUrl],
     ["allowRemix", cur.allowRemix, input.allowRemix],
@@ -262,15 +326,26 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
   ]);
   if (changes.length === 0) return opFail("invalid_input", "Nothing to change: every given value equals the current one (or no field was given).");
 
-  const warnings: string[] = [];
   const vis = changes.find((c) => c.field === "visibility");
   if (vis) warnings.push(...visibilityWarnings(cur, String(vis.to)));
-  if (changes.some((c) => c.field === "imageUrl" || c.field === "videoUrl")) {
-    warnings.push("The listing's theme colors are not recomputed from the new cover / video (the web editor's Save does that); they keep their current values.");
-  }
+  // A changed cover / video reads the theme colors again, as the web's Save
+  // does (publishInfo themeColorSource). Only a field that really changes
+  // counts: an imageUrl equal to the current one is not a new cover.
+  const changed = (f: string) => changes.some((c) => c.field === f);
+  const colorPlan = themeColorSource({
+    newImagePath: changed("imageUrl") && input.thumbnailPath ? mediaPath(projectDir, input.thumbnailPath) : undefined,
+    newImageUrl: changed("imageUrl") && !input.thumbnailPath ? input.imageUrl : undefined,
+    newVideo: changed("videoUrl") && !input.clearVideo,
+    clearVideo: changed("videoUrl") && input.clearVideo === true,
+    currentImageUrl: cur.imageUrl,
+    currentVideoUrl: cur.videoUrl,
+  });
   // visibility: always sent — the new one, or the current one (see the module comment).
   const body: Record<string, unknown> = { visibility: input.visibility ?? cur.visibility, sendNotificationToFollowers: false };
   for (const c of changes) body[c.field] = c.to;
+  // The preview shows where the colors will be read from; the run replaces
+  // the placeholder with them (or leaves them out when they cannot be read).
+  if (colorPlan) body.colors = themeColorPlaceholder(colorPlan);
 
   // The current value of every field asked about, and of what is always re-sent.
   // A visibility change also reads the title: the user confirmation of a
@@ -279,7 +354,7 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     ["title", input.title ?? input.visibility, cur.title],
     ["shortDescription", input.shortDescription, cur.shortDescription],
     ["description", input.description, cur.description],
-    ["tag", input.tags ?? input.visibility, cur.tag ?? []],
+    ["tag", tags ?? input.visibility, cur.tag ?? []],
     ["imageUrl", input.thumbnailPath ?? input.imageUrl, cur.imageUrl],
     ["videoUrl", input.videoPath ?? input.videoUrl ?? input.clearVideo, cur.videoUrl],
     ["allowRemix", input.allowRemix, cur.allowRemix],
@@ -302,13 +377,15 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     probe.plan = plan;
     return PROBED;
   }
-  const again = rereadWith((pr) => runUpdate(input, projectDir, verseId, token, undefined, pr));
+  const again = rereadWith((pr) => runUpdate(input, projectDir, verseId, token, undefined, pr, { tagLookup }));
   const gate = await planGate(plan, input.planId, {
     action: "update" as const,
     verseId,
     changes,
     ...(vis ? {} : { keptVisibility: cur.visibility }),
     warnings,
+    ...(notices.length > 0 ? { notices } : {}),
+    ...(tagsMatched.length > 0 ? { tagsMatched } : {}),
     publishBody: body,
   }, host, again);
   if (!isApproved(gate)) return gate;
@@ -324,15 +401,38 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     if (!up.ok) return opFail(up.error, `videoPath: ${up.hint}`);
     uploadedUrls.videoUrl = up.url;
   }
-  if (input.thumbnailPath || input.videoPath) {
-    // The uploads took time (a video up to 10 MiB), and the body re-sends
-    // the visibility read before them: read the game once more before the
-    // write, so a game set to Private on the web meanwhile is not put back.
-    // (Before the uploaded URLs go into the body: the plan holds the body
-    // as previewed.)
-    const still = await planStillHolds(plan, again, gate);
+  // The theme colors are read before the last check below, not between it
+  // and the write: the read can take up to 35 s (download + analysis). From
+  // the cover bytes the user's Run approved (and that were uploaded).
+  let colorRead: Awaited<ReturnType<typeof readThemeColors>> | undefined;
+  if (colorPlan) {
+    const bytes = colorPlan.source.kind === "file" && input.thumbnailPath ? gate.files.thumbnailPath : undefined;
+    colorRead = await readThemeColors(colorPlan.source, bytes);
+  }
+  const uploaded = !!(input.thumbnailPath || input.videoPath);
+  if (uploaded || colorPlan) {
+    // The uploads and the color read took time (a video up to 10 MiB), and
+    // the body re-sends the visibility read before them: read the game once
+    // more right before the write, so a game set to Private on the web
+    // meanwhile is not put back. (Before the uploaded URLs and colors go into
+    // the body: the plan holds the body as previewed.) A refusal mentions an
+    // uploaded file only when one was uploaded.
+    const still = await planStillHolds(plan, again, gate, { uploaded, host });
     if (!isApproved(still)) return still;
     Object.assign(body, uploadedUrls);
+  }
+  // The waits above (up to ~35 s for the colors) can outlast the host's tool
+  // timeout: a call it has already given up on must not write.
+  if (isCancelledNow(host)) return cancelledWhileWaiting(uploaded);
+  if (colorPlan && colorRead) {
+    if (colorRead.ok) {
+      body.colors = colorRead.colors;
+      if (colorPlan.standsInForVideo) warnings.push(themeColorStandInWarning(`${getCreateBaseUrl()}/creations/${encodeURIComponent(verseId)}`));
+    } else {
+      // The preview's placeholder must not be sent.
+      delete body.colors;
+      warnings.push(themeColorFailedWarning(colorRead.reason));
+    }
   }
   const res = await updateVerse(verseId, body, token);
   if (!res.ok) return apiFail(`POST /v1/verse/update/${verseId}`, res);
@@ -342,6 +442,9 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
     dryRun: false,
     verseId,
     changes: changes.map((c) => ({ ...c, to: body[c.field] })),
+    // The theme colors saved with the listing, when they were read (the
+    // preview showed only where they would come from).
+    ...(body.colors && typeof body.colors === "object" ? { themeColors: body.colors } : {}),
     visibility: res.data.visibility ?? body.visibility,
     reviewStatus: (res.data.reviewStatus as string | undefined) ?? null,
     warnings: [
@@ -350,6 +453,8 @@ async function runUpdate(input: VerseOpsInput, projectDir: string, verseId: stri
         ? [`reviewStatus is now ${res.data.reviewStatus}: the game stays hidden from players until Verse8 review passes.`]
         : []),
     ],
+    ...(notices.length > 0 ? { notices } : {}),
+    ...(tagsMatched.length > 0 ? { tagsMatched } : {}),
   };
 }
 
@@ -376,7 +481,7 @@ async function findReleaseNote(verseId: string, input: VerseOpsInput): Promise<{
   return note ? { ok: true, note } : opFail("not_found", `No release note with id ${input.releaseNoteId} among this verse's latest 100.`);
 }
 
-async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, verseId: string, token: string): Promise<VerseOpsResult> {
+async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, verseId: string, token: string, host?: ConfirmHost): Promise<VerseOpsResult> {
   if (input.buildVersion === undefined && input.releaseNoteId === undefined) {
     return opFail("invalid_input", "release_note_update needs buildVersion or releaseNoteId (see action release_notes).");
   }
@@ -386,6 +491,22 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
   if (input.releaseNoteImagePath) {
     const check = validateLocalMedia(mediaPath(projectDir, input.releaseNoteImagePath), "image");
     if (!check.ok) return opFail(check.error, `releaseNoteImagePath: ${check.hint}`);
+  }
+  // The types the web's release note editor offers come from the server.
+  // A fallback list is a notice: it needs no confirmation.
+  const notices: string[] = [];
+  if (input.releaseNoteTypes) {
+    const options = await readReleaseTypeOptions();
+    const fallback = releaseTypeFallbackNotice(options);
+    if (fallback) notices.push(fallback);
+    const unknown = unknownReleaseTypes(input.releaseNoteTypes, options.types);
+    if (unknown.length > 0) {
+      return opFail(
+        "invalid_input",
+        `releaseNoteTypes has types the server does not offer: ${unknown.join(", ")}. Pick 1–${WEB_PUBLISH_FORM.RELEASE_NOTE_TYPES_MAX} of: ${options.types.join(", ")}.`,
+        { releaseNoteTypeOptions: options.types, ...(notices.length > 0 ? { notices } : {}) },
+      );
+    }
   }
   const found = await findReleaseNote(verseId, input);
   if (!found.ok) return found;
@@ -428,6 +549,7 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
     releaseNote: { id: note.id, buildVersion: note.buildVersion },
     changes,
     warnings,
+    ...(notices.length > 0 ? { notices } : {}),
   });
   if (!isApproved(gate)) return gate;
   if (input.releaseNoteImagePath) {
@@ -435,9 +557,11 @@ async function runReleaseNoteUpdate(input: VerseOpsInput, projectDir: string, ve
     if (!up.ok) return opFail(up.error, `releaseNoteImagePath: ${up.hint}`);
     body.imageUrl = up.url;
   }
+  // A call the host has already given up on (e.g. during the image upload) must not write.
+  if (isCancelledNow(host)) return cancelledWhileWaiting(!!input.releaseNoteImagePath);
   const r = await v8Request<ReleaseNote>("PUT", `/v1/release-notes/${note.id}`, { token, body });
   if (!r.ok) return apiFail(`PUT /v1/release-notes/${note.id}`, r);
-  return { ok: true, action: "release_note_update", dryRun: false, verseId, releaseNote: r.data ?? { id: note.id }, changes, warnings };
+  return { ok: true, action: "release_note_update", dryRun: false, verseId, releaseNote: r.data ?? { id: note.id }, changes, warnings, ...(notices.length > 0 ? { notices } : {}) };
 }
 
 /** Parse an ISO date input to epoch ms, or null when invalid. */

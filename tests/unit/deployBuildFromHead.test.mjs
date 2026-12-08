@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { resetPublishListCache } from "../../dist/tools/publishInfo.js";
 
 import {
   createCleanCheckout,
@@ -233,18 +234,46 @@ function makeDeployableRepo() {
   return { repo, dir };
 }
 
-async function deployWithFakes(dir, extra) {
+/**
+ * `routes` ("METHOD path" → (url, init) => Response) answers further calls;
+ * `sent` collects every publish body. The publish-dialog lists answer as the
+ * server does.
+ */
+async function deployWithFakes(dir, extra, routes = {}, sent = []) {
+  resetPublishListCache();
   const { bin, uploaded } = fakeToolchain(dir);
-  const saved = { fetch: globalThis.fetch, tok: process.env.VERSE8_ACCESS_TOKEN, path: process.env.PATH };
+  const saved = {
+    fetch: globalThis.fetch,
+    tok: process.env.VERSE8_ACCESS_TOKEN,
+    path: process.env.PATH,
+    web: process.env.VERSE8_WEB_URL,
+    api: process.env.VERSE8_API_URL,
+    create: process.env.VERSE8_CREATE_URL,
+  };
   process.env.VERSE8_ACCESS_TOKEN = "test-token";
   process.env.PATH = bin + path.delimiter + process.env.PATH;
+  // The default hosts, whatever the machine running the tests points them at.
+  delete process.env.VERSE8_WEB_URL;
+  delete process.env.VERSE8_API_URL;
+  delete process.env.VERSE8_CREATE_URL;
+  // Every request in order, as "METHOD path".
+  const calls = [];
   globalThis.fetch = async (url, init) => {
-    const p = new URL(url).pathname;
+    const u = new URL(url);
+    const p = u.pathname;
+    calls.push(`${init?.method ?? "GET"} ${p}`);
     const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    const route = routes[`${init?.method ?? "GET"} ${p}`];
+    if (route) return route(u, init);
     if (p === "/v1/verse/verseId") {
       return json({ verseId: VERSE, title: "Live", imageUrl: "https://contents.verse8.io/live.png", tag: ["rpg"], visibility: "Public", isOwner: true });
     }
-    if (p === `/v1/verse/update/${VERSE}` && init?.method === "POST") return json({ verseId: VERSE, title: "Live" });
+    if (p === "/v1/verse/releaseType") return json({ releaseType: ["New", "Improvements", "Balance", "Events", "Compatibility", "BugFixes"] });
+    if (p === "/v1/verse-tag/tags" || p === "/v1/verse-tag/search") return json({ total: 0, tags: [] });
+    if (p === `/v1/verse/update/${VERSE}` && init?.method === "POST") {
+      sent.push(JSON.parse(init.body));
+      return json({ verseId: VERSE, title: "Live" });
+    }
     return new Response("{}", { status: 599 });
   };
   try {
@@ -261,12 +290,14 @@ async function deployWithFakes(dir, extra) {
     const res = await runDeploy(input, dir);
     assert.equal(res.ok, true, JSON.stringify(res));
     const sha = new URL(res.playUrl).searchParams.get("sha");
-    return { res, sha, uploaded: JSON.parse(fs.readFileSync(uploaded, "utf8")) };
+    return { res, sha, calls, uploaded: JSON.parse(fs.readFileSync(uploaded, "utf8")) };
   } finally {
     globalThis.fetch = saved.fetch;
     process.env.PATH = saved.path;
-    if (saved.tok === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
-    else process.env.VERSE8_ACCESS_TOKEN = saved.tok;
+    for (const [k, v] of [["VERSE8_ACCESS_TOKEN", saved.tok], ["VERSE8_WEB_URL", saved.web], ["VERSE8_API_URL", saved.api], ["VERSE8_CREATE_URL", saved.create]]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 }
 
@@ -282,6 +313,207 @@ for (const buildFrom of ["head", "workingTree"]) {
     if (buildFrom === "head") assert.equal(worktreeCount(dir), 1, "checkout removed");
   });
 }
+
+// ── theme colors (publishInfo): a new cover sends `colors`, as the web does ──
+
+const QUADRANTS = ["#112233", "#445566", "#778899", "#aabbcc"];
+
+/**
+ * The game read is the last request before the publish (the body re-sends
+ * the visibility it saw), and no color read comes after it.
+ */
+function assertReadIsLastBeforePublish(calls) {
+  const lastRead = calls.lastIndexOf("GET /v1/verse/verseId");
+  const publish = calls.indexOf(`POST /v1/verse/update/${VERSE}`);
+  assert.ok(lastRead >= 0 && publish === lastRead + 1, calls.join("\n"));
+  assert.equal(calls.slice(lastRead).includes("POST /api/analyze-image"), false, calls.join("\n"));
+}
+
+function coverRoutes(analyze, seen) {
+  return {
+    "GET /new.png": () => new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]), { status: 200 }),
+    "POST /api/analyze-image": (u, init) => {
+      seen.push({ host: u.host, auth: init?.headers?.Authorization, image: init?.body instanceof FormData ? init.body.get("image") : null });
+      return analyze();
+    },
+  };
+}
+
+test("runDeploy update with a new cover: the theme colors read from it go into the update body", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  const ok = () => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 });
+  const { res, calls } = await deployWithFakes(dir, { imageUrl: "https://contents.verse8.net/new.png" }, coverRoutes(ok, seen), sent);
+  assert.deepEqual(sent[0].colors, { primary: "#112233", secondary: "#445566", tertiary: "#778899", quaternary: "#aabbcc" });
+  // The color read comes before the last game read, which the publish follows right away.
+  assert.ok(calls.indexOf("POST /api/analyze-image") < calls.lastIndexOf("GET /v1/verse/verseId"), calls.join("\n"));
+  assertReadIsLastBeforePublish(calls);
+  assert.equal(sent[0].imageUrl, "https://contents.verse8.net/new.png");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].host, "verse8.io", "the portal's color route");
+  assert.equal(seen[0].auth, undefined, "no token goes to the color route");
+  assert.equal((await seen[0].image.arrayBuffer()).byteLength, 7, "the downloaded cover is what is analyzed");
+  assert.ok(!res.warnings.some((w) => /theme colors/.test(w)), JSON.stringify(res.warnings));
+});
+
+test("runDeploy update with a cover URL on the legacy contents.verse8.io: downloaded from contents.verse8.net instead of following its redirect", async () => {
+  const { dir } = makeDeployableRepo();
+  const hosts = [];
+  const seen = [];
+  const sent = [];
+  const routes = {
+    ...coverRoutes(() => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 }), seen),
+    // The real legacy host answers every path with a 301 to .net; the MCP must not ask it.
+    "GET /new.png": (u) => {
+      hosts.push(u.host);
+      return u.host === "contents.verse8.io"
+        ? new Response(null, { status: 301, headers: { location: `https://contents.verse8.net${u.pathname}` } })
+        : new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } });
+    },
+  };
+  const { res } = await deployWithFakes(dir, { imageUrl: "https://contents.verse8.io/new.png" }, routes, sent);
+  assert.deepEqual(hosts, ["contents.verse8.net"]);
+  assert.equal(sent[0].colors.primary, "#112233");
+  // The listing keeps the URL as given.
+  assert.equal(sent[0].imageUrl, "https://contents.verse8.io/new.png");
+  assert.ok(!res.warnings.some((w) => /theme colors/.test(w)), JSON.stringify(res.warnings));
+});
+
+test("runDeploy update with a new cover the color route cannot read (500): published without colors, with a warning", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  const fail = () => new Response(JSON.stringify({ error: "Invalid image" }), { status: 500 });
+  const { res } = await deployWithFakes(dir, { imageUrl: "https://contents.verse8.net/new.png" }, coverRoutes(fail, seen), sent);
+  assert.equal(sent.length, 1, "the publish still happened");
+  assert.equal("colors" in sent[0], false);
+  assert.ok(res.warnings.some((w) => /theme colors could not be read .*HTTP 500/.test(w)), JSON.stringify(res.warnings));
+});
+
+test("runDeploy update with a local thumbnail: the uploaded bytes are the analyzed bytes, and the colors go into the body", async () => {
+  const { dir } = makeDeployableRepo();
+  const cover = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7]);
+  fs.writeFileSync(path.join(dir, "cover.png"), cover);
+  const seen = [];
+  const sent = [];
+  let uploadedBytes;
+  const routes = {
+    ...coverRoutes(() => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 }), seen),
+    "POST /api/upload": async (_u, init) => {
+      uploadedBytes = Buffer.from(await init.body.get("file").arrayBuffer());
+      return new Response(JSON.stringify({ publicUrl: "https://contents.verse8.io/verses/new.png" }), { status: 200 });
+    },
+  };
+  await deployWithFakes(dir, { thumbnailPath: "cover.png", files: ["game.js"] }, routes, sent);
+  const analyzed = Buffer.from(await seen[0].image.arrayBuffer());
+  assert.deepEqual(analyzed, cover);
+  assert.deepEqual(uploadedBytes, cover);
+  assert.equal(seen[0].image.type, "image/png");
+  assert.equal(sent[0].imageUrl, "https://contents.verse8.io/verses/new.png");
+  assert.equal(sent[0].colors.primary, "#112233");
+});
+
+test("runDeploy update with a new video: colors from the cover, and the result says they stand in for the video", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  const routes = {
+    ...coverRoutes(() => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 }), seen),
+    "GET /live.png": () => new Response(new Uint8Array([1, 2]), { status: 200, headers: { "content-type": "image/png" } }),
+  };
+  const { res } = await deployWithFakes(dir, { videoUrl: "https://contents.verse8.io/new.mp4" }, routes, sent);
+  assert.equal(sent[0].colors.primary, "#112233");
+  const standIn = res.warnings.find((w) => /not from a frame of the new video \(about 2 s in\)/.test(w));
+  assert.ok(standIn, JSON.stringify(res.warnings));
+  // Names the web step that does recompute them from a video: picking the
+  // file again on the creator page's General tab and saving.
+  assert.match(standIn, new RegExp(`General tab \\(https://create\\.verse8\\.io/creations/${VERSE}\\)`));
+  assert.match(standIn, /pick the video file again under "Preview Video" and press "Save Changes"/);
+  assert.doesNotMatch(standIn, /Re-save the listing/);
+});
+
+test("runDeploy: the theme colors follow the game as it is right before the publish — a video added on the web during the build keeps them", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  const order = [];
+  let reads = 0;
+  const live = { verseId: VERSE, title: "Live", imageUrl: "https://contents.verse8.io/live.png", tag: ["rpg"], visibility: "Public", isOwner: true };
+  const routes = {
+    ...coverRoutes(() => {
+      order.push("analyze");
+      return new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 });
+    }, seen),
+    // The start reading has no video; by the publish the web has added one.
+    "GET /v1/verse/verseId": () => {
+      order.push("read");
+      reads++;
+      return new Response(JSON.stringify(reads === 1 ? live : { ...live, videoUrl: "https://contents.verse8.io/v.mp4" }), { status: 200 });
+    },
+  };
+  const { calls } = await deployWithFakes(dir, { imageUrl: "https://contents.verse8.io/new.png" }, routes, sent);
+  // A new cover while a video stays: the web keeps the colors (from the video).
+  assert.equal("colors" in sent[0], false, JSON.stringify(sent[0]));
+  // The colors the start reading asked for were read once, before the last reading.
+  assert.equal(seen.length, 1);
+  assert.ok(order.indexOf("analyze") < order.lastIndexOf("read"), order.join(","));
+  assertReadIsLastBeforePublish(calls);
+});
+
+test("runDeploy: a cover changed on the web during the build → no color read after the last game read; colors left out with a warning", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  let reads = 0;
+  const live = { verseId: VERSE, title: "Live", imageUrl: "https://contents.verse8.io/live.png", videoUrl: "https://contents.verse8.io/v.mp4", tag: ["rpg"], visibility: "Public", isOwner: true };
+  const routes = {
+    ...coverRoutes(() => new Response(JSON.stringify({ imageQuadrants: QUADRANTS }), { status: 200 }), seen),
+    "GET /live2.png": () => new Response(new Uint8Array([1, 2]), { status: 200, headers: { "content-type": "image/png" } }),
+    "GET /live.png": () => new Response(new Uint8Array([1, 2]), { status: 200, headers: { "content-type": "image/png" } }),
+    // A new video: at the start the rule reads the current cover; by the
+    // publish the web has replaced that cover, so the rule points elsewhere.
+    "GET /v1/verse/verseId": () => {
+      reads++;
+      return new Response(JSON.stringify(reads === 1 ? live : { ...live, imageUrl: "https://contents.verse8.io/live2.png" }), { status: 200 });
+    },
+  };
+  const { res, calls } = await deployWithFakes(dir, { videoUrl: "https://contents.verse8.io/new.mp4" }, routes, sent);
+  assert.equal(seen.length, 1, "only the early read");
+  assert.equal("colors" in sent[0], false, JSON.stringify(sent[0]));
+  assert.ok(res.warnings.some((w) => /changed on the web during the build/.test(w)), JSON.stringify(res.warnings));
+  assertReadIsLastBeforePublish(calls);
+});
+
+test("runDeploy update without tags (real run): no tag list or search is read", async () => {
+  const { dir } = makeDeployableRepo();
+  const { calls } = await deployWithFakes(dir, {}, {}, []);
+  assert.deepEqual(calls.filter((c) => c.includes("/v1/verse-tag/")), []);
+});
+
+test("runDeploy update with tags (real run): the existing spelling is what is published, not the given one", async () => {
+  const { dir } = makeDeployableRepo();
+  const sent = [];
+  const routes = {
+    "GET /v1/verse-tag/tags": () => new Response(JSON.stringify({ total: 1, tags: [{ id: 1, name: "Action", usageCount: 9 }] }), { status: 200 }),
+  };
+  const { res, calls } = await deployWithFakes(dir, { tags: ["ACTION", "rpg", "brand new"] }, routes, sent);
+  assert.deepEqual(sent[0].tag, ["Action", "rpg", "brand new"]);
+  assert.deepEqual(res.tagsMatched, [{ from: "ACTION", to: "Action" }]);
+  // The tag lists (and the search for "brand new") come before the build; the
+  // game read right before the publish is still the last request.
+  assert.ok(calls.includes("GET /v1/verse-tag/search"), calls.join("\n"));
+  assertReadIsLastBeforePublish(calls);
+});
+
+test("runDeploy update without a new cover: no color read, and no colors sent (the server keeps the current ones)", async () => {
+  const { dir } = makeDeployableRepo();
+  const seen = [];
+  const sent = [];
+  await deployWithFakes(dir, {}, coverRoutes(() => new Response("{}", { status: 599 }), seen), sent);
+  assert.equal(seen.length, 0);
+  assert.equal("colors" in sent[0], false);
+});
 
 test("runDeploy (update, no dryRun): a stale .agent8.lock is reported after the publish, not as a question asked too late", async () => {
   const { dir } = makeDeployableRepo();
@@ -628,6 +860,19 @@ test("deploy with visibility Private: whatever the game became during the build,
   const { res, posts } = await deployOverTime(freshProject(), { extra: { visibility: "Private" }, readings: [{ visibility: "Public" }, { visibility: "Unlisted" }] });
   assert.equal(res.ok, true, JSON.stringify(res));
   assert.equal(posts[0].visibility, "Private");
+});
+
+test("deploy: the host cancelled the call during the build → no publish; the result says the files are already uploaded (filesLive)", async () => {
+  const dir = freshProject();
+  // A host whose tool timeout passed while the deploy ran.
+  const host = { canAsk: false, ask: async () => ({ action: "cancel" }), isCancelled: () => true };
+  const { res, posts } = await deployOverTime(dir, { readings: [{ visibility: "Public" }], host });
+  assert.equal(res.ok, false, JSON.stringify(res).slice(0, 400));
+  assert.equal(res.stage, "publish");
+  assert.equal(res.error, "confirm_unavailable");
+  assert.equal(res.filesLive, true);
+  assert.match(res.hint, /host cancelled this tool call.*game files are already uploaded at https:\/\/agent8-games\.verse8\.io\//);
+  assert.deepEqual(posts, [], "no POST /v1/verse/update");
 });
 
 test("deploy: the game cannot be read again before publishing → not published, and the result says the files are already uploaded", async () => {

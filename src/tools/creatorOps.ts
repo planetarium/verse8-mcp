@@ -1015,6 +1015,8 @@ export function rereadWith(run: (probe: PlanProbe) => Promise<unknown>): Reread 
 
 const AFTER_PROMPT = "Nothing was changed: it changed while the confirmation prompt was open, so the user's Run was not used —";
 const AFTER_UPLOAD = "The record was not changed (the media file is already uploaded and unused): it changed while the upload ran —";
+/** The same wait with nothing uploaded (only the theme colors were read). */
+const AFTER_WAIT = "Nothing was changed: it changed while the theme colors were read —";
 
 function noReread(p: Plan): OpFail {
   return opFail("op_not_classified", `Nothing was changed: '${p.op}' asks the user but gives no way to read its target again after the answer. This is a bug in @verse8/mcp.`);
@@ -1034,6 +1036,7 @@ function notSame(when: string, mark: Record<string, unknown>, r: OpFail, rePrevi
   if (r.rereadFailed === true) {
     const { rereadFailed: _f, ...own } = r;
     const what = when === AFTER_UPLOAD ? "The record was not changed (the media file is already uploaded and unused)" : "Nothing was changed";
+    // AFTER_WAIT and AFTER_PROMPT: nothing was uploaded, so "Nothing was changed".
     return { ...own, hint: safeHint(`${what}: the target could not be read again before the write — ${r.hint} Then run it again.`), ...mark };
   }
   return { ...r, error: "plan_mismatch", hint: safeHint(`${when} ${r.hint.replace(/^Nothing was changed: /, "")}${rePreview ? ` ${RE_PREVIEW}` : ""}`), ...mark };
@@ -1093,14 +1096,35 @@ function asksMoreThanGiven(fresh: Plan, asked: boolean, when: string, mark: Reco
  * confirmation and the user was not asked (a sale date passed during the
  * upload), it stops — asksMoreThanGiven.
  */
-export async function planStillHolds(p: Plan, reread: Reread, gate: PlanApproved): Promise<PlanApproved | OpFail> {
-  const mark = { afterUpload: true };
+export async function planStillHolds(
+  p: Plan,
+  reread: Reread,
+  gate: PlanApproved,
+  opts: {
+    /** Whether a media file was uploaded during the wait (the refusals say so only then). Default true. */
+    uploaded?: boolean;
+    /** Checked after the read: a call the host gave up on meanwhile must not write. */
+    host?: ConfirmHost;
+  } = {},
+): Promise<PlanApproved | OpFail> {
+  const uploaded = opts.uploaded ?? true;
+  const when = uploaded ? AFTER_UPLOAD : AFTER_WAIT;
+  const mark = { afterUpload: uploaded };
   const fresh = await readAgain(reread, { skipLocalFiles: true });
-  if (!isPlan(fresh)) return notSame(AFTER_UPLOAD, mark, fresh, true);
+  if (isCancelledNow(opts.host)) return cancelledWhileWaiting(uploaded);
+  if (!isPlan(fresh)) return notSame(when, mark, fresh, true);
   const serverSide = (x: Plan): Plan => ({ ...x, files: {} });
   const again = checkPlan(serverSide(fresh), planId(serverSide(p)));
-  if (!isApproved(again)) return notSame(AFTER_UPLOAD, mark, again, false);
-  return asksMoreThanGiven(fresh, gate.decided?.asked === true, AFTER_UPLOAD, mark) ?? again;
+  if (!isApproved(again)) return notSame(when, mark, again, false);
+  return asksMoreThanGiven(fresh, gate.decided?.asked === true, when, mark) ?? again;
+}
+
+/** The refusal for a call the host cancelled during a wait inside the run (an upload, the theme color read). */
+export function cancelledWhileWaiting(uploaded: boolean): OpFail {
+  return opFail(
+    "confirm_unavailable",
+    `${uploaded ? "The record was not changed (the media file is already uploaded and unused)" : "Nothing was changed"}: the host cancelled this tool call while it was still running (a tool timeout shorter than the run), so it did not write. Raise the host's tool timeout for this server and run it again.`,
+  );
 }
 
 /**
