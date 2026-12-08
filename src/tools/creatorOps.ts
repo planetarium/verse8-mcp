@@ -759,7 +759,35 @@ export const RUN_RULES: Readonly<Record<string, RunRule>> = {
     confirm: gitTokensConfirm,
     portal: gitTokensPortal,
   },
+  // Uploading a local folder as a new project (verse8_upload_project). The
+  // agent picks the folder, the files leave this machine, and the project
+  // it creates cannot be removed from here — so the user is asked.
+  "verse8_upload_project.upload": {
+    condition: "user_confirm",
+    confirm: uploadProjectConfirm,
+    portal: () => `the web editor's project import (${getCreateBaseUrl()}: upload the folder as a ZIP)`,
+  },
 };
+
+/** The prompt of verse8_upload_project: the folder, the title, how much goes out, and what was left out. */
+function uploadProjectConfirm(p: Plan): ConfirmText {
+  const st = rec(p.state);
+  const n = Number(st.fileCount ?? 0);
+  const b = Number(st.rawBytes ?? 0);
+  const size = b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`;
+  const earlier = Array.isArray(st.earlier) ? (st.earlier as unknown[]).map(String) : [];
+  const again =
+    (earlier.length > 0 ? `; earlier uploads of this folder with this title: ${earlier.join("; ")}` : "") +
+    (typeof st.verse8Project === "string"
+      ? `; this folder ${st.verse8Project}${st.verse8Project.includes("was not checked") ? "" : " — uploading makes a separate copy"}`
+      : "");
+  return {
+    question: "Upload this local folder to Verse8 as a NEW project?",
+    target: `Folder: ${full(p.target.sourceDir)}`,
+    change: `Sends ${n} file${n === 1 ? "" : "s"} (${size}) to a new project titled ${full(rec(p.body).title)}; ${st.gitignoreApplied === false ? "no .gitignore was applied, so only the name rules decided what is left out: " : "what the folder's .gitignore files leave out, and "}files with known secret names (not a content scan), dependencies, build output, history and links are left out (listed in the preview)${again}`,
+    undo: "Undo: none from here — the new project and its files stay on Verse8; the local folder is not changed",
+  };
+}
 
 /** The run condition of a plan, or null when its op has no row in RUN_RULES. */
 export function runConditionOf(p: Plan): GatedCondition | null {

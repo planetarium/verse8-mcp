@@ -41,11 +41,11 @@ CLI 헬퍼가 없거나 직접 설정 파일을 편집하고 싶을 때. 모든 
 ### Claude Code
 
 ```bash
-MCP_TIMEOUT=120000 claude mcp add verse8 -- npx -y @verse8/mcp
+claude mcp add verse8 -- npx -y @verse8/mcp
+MCP_TOOL_TIMEOUT=300000 claude
 ```
 
-Claude Code의 MCP per-tool-call 타임아웃은 `MCP_TIMEOUT` (ms)로 조정합니다.
-기본값은 60초이므로, 시작 시 환경변수로 120000(120초) 이상을 지정하세요.
+Claude Code reads the per-tool-call timeout from `MCP_TOOL_TIMEOUT`, in milliseconds, when `claude` starts (`MCP_TIMEOUT` is the server *startup* timeout, not the tool-call one). Set it to 120000 (120 s) or more; 300000 (300 s) covers `verse8_upload_project` sending a large folder.
 
 ### Codex
 

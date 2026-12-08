@@ -48,6 +48,11 @@ export const ERROR_CODES = [
   // Open existing project (verse8_open_project)
   "environment_mismatch",
   "open_in_flight",
+  // Upload a local folder as a new project (verse8_upload_project)
+  "nothing_to_upload",
+  "upload_too_large",
+  "upload_in_flight",
+  "upload_outcome_unknown",
   // Attach / verse-project
   "not_a_verse_project",
   "missing_git",

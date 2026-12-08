@@ -15,7 +15,7 @@
 | `VERSE8_CHECKPOINT_REQUIRE_FILES` | _(미설정)_ | `1`이면 `verse8_checkpoint` / `verse8_preview` / `verse8_deploy`가 `files` 없이 불렸을 때 `git add -A`를 하지 않고 `files_required`와 바뀐 파일 목록(`changedFiles`)을 돌려줍니다. 여러 세션이 한 폴더에서 일할 때 다른 세션의 작업이 섞여 커밋되지 않게 합니다. 호출의 `stageAll`이 이 값보다 우선합니다. |
 | `VERSE8_AUDIT_LOG_PATH` | `${XDG_STATE_HOME:-~/.local/state}/verse8/mcp.log` | JSONL 감사 로그 위치. 1 MB에서 회전 (`.1` 하나만 보관). 모드 `0600`. |
 | `VERSE8_PROXY_REQUEST_TIMEOUT_MS` | `120000` (120초) | 업스트림 MCP 프록시 요청의 최소 타임아웃 (ms). 모든 서비스의 타임아웃이 이 값 이하로 내려가지 않도록 보장합니다. |
-| `XDG_CONFIG_HOME` | `~/.config` | 토큰 파일 부모 디렉터리 (`verse8/token`, 모드 `0600`). |
+| `XDG_CONFIG_HOME` | `~/.config` | 토큰 파일 부모 디렉터리 (`verse8/token`, 모드 `0600`). Also holds the upload record of `verse8_upload_project` (`verse8/uploads.json`, mode `0600`, with its lock file `uploads.json.lock`); an upload stops with nothing sent when the record cannot be read or written. |
 | `XDG_STATE_HOME` | `~/.local/state` | 감사 로그 부모 디렉터리 (`VERSE8_AUDIT_LOG_PATH` 참조). |
 
 Each URL override is checked against its service’s host allowlist. The IP asset endpoints accept HTTPS on `verse8.io`, its subdomains, loopback, or exactly `vicoop-router.fly.dev`. Both must be configured. An invalid or missing value stops the request before token exchange.
