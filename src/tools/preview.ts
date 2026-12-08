@@ -21,7 +21,7 @@ import {
 import { loadToken } from "../context/token.js";
 import { deployCliCommand } from "../util/deployCli.js";
 import { resolveAgent8Pin } from "../util/gameserverPin.js";
-import { stepsUseShell, unsafeShellTokens } from "../util/shellArgv.js";
+import { stepUsesShell, unsafeShellTokens } from "../util/shellArgv.js";
 import {
   checkpointInputSchema,
   runCheckpoint,
@@ -966,18 +966,19 @@ function failedPreflightNotice(
 export const PREPARE_DEPLOYED_STEP = "prepare .deployed for the preview deploy";
 /**
  * The step a refused project file is reported as (the `.env` upload endpoint,
- * a `.deployed` that is not a regular file): with `error: "invalid_input"`,
+ * an `.env`, `.agent8.lock` or `.deployed` that is not a regular file, the
+ * deploy CLI's own location): with `error: "invalid_input"`,
  * before any step or right before the deploy step.
  */
-export const CHECK_DEPLOY_INPUTS_STEP = "check the project files the preview deploy trusts (.env upload endpoint, .deployed)";
+export const CHECK_DEPLOY_INPUTS_STEP = "check the project files the preview deploy trusts (.env upload endpoint, .agent8.lock, .deployed)";
 
 /**
  * The hint of a preview stopped by `CHECK_DEPLOY_INPUTS_STEP` right before
  * the deploy step: the reason first, and no `skipPreflight` advice — skipping
  * the preflight would only leave the preview on older server code.
  */
-function refusedInputHint(reason: string, after: string): string {
-  return `${reason} The preview deploy did not run (stopped right before it, after install and build). ${after}`;
+function refusedInputHint(reason: string, ranBefore: string, after: string): string {
+  return `${reason} The preview deploy did not run (stopped right before it, after ${ranBefore}). ${after}`;
 }
 
 function runPreflightSteps(
@@ -1005,7 +1006,7 @@ function runPreflightSteps(
     // npx is a .cmd shim on Windows, so the steps run through the shell there
     // (the gameserver build failed with `spawnSync npx ENOENT` without it).
     // The deploy step is node itself with a script path: no shell.
-    const shell = stepsUseShell() && !step.direct;
+    const shell = stepUsesShell(step);
     if (beforeDeploy && index === steps.length - 1) {
       try {
         beforeDeploy();
@@ -1141,7 +1142,7 @@ function runServerOnlyPreview(input: PreviewInput, cwd: string): PreviewResult {
       stage: "preflight_failed",
       ...(result.error ? { error: result.error } : {}),
       hint: result.error
-        ? refusedInputHint(result.failedStep.stderrTail ?? "", "The running dev server was not touched.") + hintSuffix
+        ? refusedInputHint(result.failedStep.stderrTail ?? "", "the build", "The running dev server was not touched.") + hintSuffix
         : `Server-only preview deploy aborted at: ${result.failedStep.command} (exit ${result.failedStep.exitCode}). The running dev server was not touched.` +
           hintSuffix +
           (result.failedStep.stderrTail ? `\n--- stderr (last lines) ---\n${result.failedStep.stderrTail}` : ""),
@@ -1308,7 +1309,7 @@ export async function runPreview(
         stage: "preflight_failed",
         ...(result.error ? { error: result.error } : {}),
         hint: result.error
-          ? refusedInputHint(result.failedStep.stderrTail ?? "", "Dev server NOT started.") + failed.hintSuffix
+          ? refusedInputHint(result.failedStep.stderrTail ?? "", "install and build", "Dev server NOT started.") + failed.hintSuffix
           : `Preflight aborted at: ${result.failedStep.command} (exit ${result.failedStep.exitCode}). ` +
             `Dev server NOT started — fix the failure and re-run, or pass skipPreflight: true if you have already provisioned the environment.` +
             failed.hintSuffix +

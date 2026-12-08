@@ -20,7 +20,7 @@
 
 Each URL override is checked against its service’s host allowlist. The IP asset endpoints accept HTTPS on `verse8.io`, its subdomains, loopback, or exactly `vicoop-router.fly.dev`. Both must be configured. An invalid or missing value stops the request before token exchange.
 
-One URL is not a server variable but a line in the game project's `.env`: `VITE_AGENT8_REMOTE_URL`, the upload endpoint `@agent8/deploy` uses instead of its default. `verse8_preview` and `verse8_deploy` hand that CLI the login token, so they accept the value only when it is HTTPS on `verse8.io` or its subdomains; anything else stops the call with `invalid_input` before the deploy step. Loopback (`localhost`, `127.0.0.1`, `::1`) is refused here, unlike for the server variables above: the preview starts the project's own dev server on a loopback port, which could then receive the token.
+One URL is not a server variable but a line in the game project's `.env`: `VITE_AGENT8_REMOTE_URL`, the upload endpoint `@agent8/deploy` uses instead of its default. `verse8_preview` and `verse8_deploy` hand that CLI the login token, so they accept the value only when it is HTTPS on `verse8.io` or its subdomains, written as the bare address (`https://host`, a port if needed; no path, query, fragment or user name); anything else stops the call with `invalid_input` before the deploy step. `.env` itself has to be a regular file, not a link (INV-20). Loopback (`localhost`, `127.0.0.1`, `::1`) is refused here, unlike for the server variables above: the preview starts the project's own dev server on a loopback port, which could then receive the token.
 
 ## 토큰 우선순위
 

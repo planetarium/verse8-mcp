@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
+import { parseEnvPins } from "./gameserverPin.js";
 
 /**
  * The `@agent8/deploy` CLI that verse8_preview and verse8_deploy hand the
@@ -41,14 +42,11 @@ let warnedEnvPin = false;
 /** `VERSE8_GAMESERVER_BUILD_PIN` no longer picks the deploy CLI's version; say so once. */
 function warnIgnoredEnvPin(): void {
   if (warnedEnvPin) return;
-  const asked = (process.env.VERSE8_GAMESERVER_BUILD_PIN ?? "")
-    .split(",")
-    .map((entry) => entry.split("=").map((part) => part.trim()))
-    .find(([name, version]) => name === "deploy" && version && version !== DEPLOY_CLI_VERSION);
-  if (!asked) return;
+  const asked = parseEnvPins(process.env.VERSE8_GAMESERVER_BUILD_PIN).deploy;
+  if (!asked || asked === DEPLOY_CLI_VERSION) return;
   warnedEnvPin = true;
   console.error(
-    `[verse8-deploy] ignoring deploy=${asked[1]} in VERSE8_GAMESERVER_BUILD_PIN — ${DEPLOY_CLI_PACKAGE} is fixed at ${DEPLOY_CLI_VERSION}.`,
+    `[verse8-deploy] ignoring deploy=${asked} in VERSE8_GAMESERVER_BUILD_PIN — ${DEPLOY_CLI_PACKAGE} is fixed at ${DEPLOY_CLI_VERSION}.`,
   );
 }
 

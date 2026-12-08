@@ -144,8 +144,9 @@ verify (new feature, asset swap, UI tweak, gameplay logic, bug fix), run
 2. **Preflight** — sync deps via \`installCommand\` (default \`bun update\`).
    If this is a GameServer project (\`server.ts\`, \`server.js\`, or a
    \`server/\` directory present), additionally runs
-   \`npx -y @agent8/gameserver-node build\` and
-   \`npx -y @agent8/deploy --preview\` so the local client has a freshly
+   \`npx -y @agent8/gameserver-node build\` and then
+   \`@agent8/deploy --preview\` (the deploy CLI installed with verse8-mcp,
+   not one fetched by \`npx\`) so the local client has a freshly
    deployed server to call. Each step is blocking; failure aborts before
    the dev server starts and returns \`preflight_failed\` with the
    failing step + stderr tail.

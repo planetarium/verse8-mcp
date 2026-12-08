@@ -11,6 +11,16 @@ export function stepsUseShell(platform: NodeJS.Platform = process.platform): boo
 }
 
 /**
+ * Whether one child step goes through the shell. A `direct` step names its
+ * executable by path (node itself, for the deploy CLI) and never does: it
+ * needs no `.cmd` shim, and its arguments — a script path that may hold
+ * blanks — must reach the program as they are.
+ */
+export function stepUsesShell(step: { direct?: boolean }, platform: NodeJS.Platform = process.platform): boolean {
+  return stepsUseShell(platform) && !step.direct;
+}
+
+/**
  * Under a shell every argv token is re-read by cmd.exe, so a token carrying
  * shell syntax (`&&`, `|`, `;`, redirects, quotes, `%VAR%`, `^`, parentheses,
  * `$(…)`, backticks, globs) would be interpreted instead of passed on. Only

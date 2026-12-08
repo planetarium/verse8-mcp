@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { resolveAgent8Pin } from "../../dist/util/gameserverPin.js";
+import { parseEnvPins, resolveAgent8Pin } from "../../dist/util/gameserverPin.js";
 import { DEPLOY_CLI_VERSION, locateDeployCli } from "../../dist/util/deployCli.js";
 import { buildPreflightSteps } from "../../dist/tools/preview.js";
 import { REPO_ROOT } from "./_repoPaths.mjs";
@@ -38,25 +38,20 @@ test("resolveAgent8Pin: VERSE8_GAMESERVER_BUILD_PIN env overrides package.json",
   );
   assert.equal(gs.source, "env");
   assert.equal(gs.nameArg, "@agent8/gameserver-node@1.2.3");
-  const dep = withEnv(
-    "VERSE8_GAMESERVER_BUILD_PIN",
-    "gameserver-node=1.2.3,deploy=4.5.6",
-    () => resolveAgent8Pin("deploy"),
-  );
-  assert.equal(dep.nameArg, "@agent8/deploy@4.5.6");
+});
+
+test("parseEnvPins: `pkg=ver,pkg=ver`, blanks trimmed, entries without a name or a version dropped", () => {
+  assert.deepEqual(parseEnvPins(" gameserver-node = 1.2.3 ,deploy=4.5.6,novalue=,=1.0.0,bare"), { "gameserver-node": "1.2.3", deploy: "4.5.6" });
+  assert.deepEqual(parseEnvPins(undefined), {});
 });
 
 test("resolveAgent8Pin: missing env entry falls through to package.json pin", () => {
-  // Env pin only mentions `deploy`; gameserver-node falls through.
-  const gs = withEnv("VERSE8_GAMESERVER_BUILD_PIN", "deploy=9.9.9", () =>
+  // The env pin names another package only; gameserver-node falls through.
+  const gs = withEnv("VERSE8_GAMESERVER_BUILD_PIN", "other=9.9.9", () =>
     resolveAgent8Pin("gameserver-node"),
   );
   assert.equal(gs.source, "package.json");
-  const dep = withEnv("VERSE8_GAMESERVER_BUILD_PIN", "deploy=9.9.9", () =>
-    resolveAgent8Pin("deploy"),
-  );
-  assert.equal(dep.source, "env");
-  assert.equal(dep.nameArg, "@agent8/deploy@9.9.9");
+  assert.equal(gs.nameArg, "@agent8/gameserver-node@latest");
 });
 
 test("buildPreflightSteps: gameserver=true threads pinned argv into the build's npx invocation (package.json pin)", () => {
@@ -75,11 +70,22 @@ test("buildPreflightSteps: gameserver=true threads pinned argv into the build's 
 
 test("buildPreflightSteps: VERSE8_GAMESERVER_BUILD_PIN env wins over package.json for the build, and does not move the deploy CLI", () => {
   const pinned = withEnv("VERSE8_GAMESERVER_BUILD_PIN", undefined, () => buildPreflightSteps("bun update", true)[2]);
+  const said = [];
+  const realError = console.error;
+  console.error = (...args) => said.push(args.join(" "));
   withEnv(
     "VERSE8_GAMESERVER_BUILD_PIN",
     "gameserver-node=7.7.7,deploy=8.8.8",
     () => {
-      const steps = buildPreflightSteps("bun update", true);
+      let steps;
+      try {
+        steps = buildPreflightSteps("bun update", true);
+        buildPreflightSteps("bun update", true);
+      } finally {
+        console.error = realError;
+      }
+      // Said once, not on every call.
+      assert.equal(said.filter((line) => line.includes("ignoring deploy=8.8.8 in VERSE8_GAMESERVER_BUILD_PIN")).length, 1, said.join("\n"));
       const build = steps[1];
       assert.ok(build.args.includes("@agent8/gameserver-node@7.7.7"));
       // The step that gets the login token runs one exact version, whatever

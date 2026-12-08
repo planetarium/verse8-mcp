@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 
 export type GameserverPinMap = Record<string, string>;
 
-function parseEnvPins(raw: string | undefined): GameserverPinMap {
+/** `pkg=ver,pkg=ver` (the `VERSE8_GAMESERVER_BUILD_PIN` format) as a map. */
+export function parseEnvPins(raw: string | undefined): GameserverPinMap {
   const out: GameserverPinMap = {};
   if (!raw) return out;
   for (const entry of raw.split(",")) {
