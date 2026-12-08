@@ -22,6 +22,7 @@ import {
   type Plan,
 } from "./creatorOps.js";
 import { buildWebEditorLink } from "./preview.js";
+import { isNeverCommitFile } from "./checkpoint.js";
 
 /**
  * `verse8_upload_project` — upload a local game folder as a NEW Verse8
@@ -104,6 +105,8 @@ export const MAX_LISTED_EXCLUDED = 100;
 
 export type ExcludeReason =
   | "gitignore"
+  | "verse_identity"
+  | "never_commit"
   | "secret"
   | "dependencies"
   | "build_output"
@@ -115,6 +118,8 @@ export type ExcludeReason =
   | "unreadable";
 
 const REASON_TEXT: Record<ExcludeReason, string> = {
+  verse_identity: "the original game's Verse8 identity (its verse id, deploy scratch): the new project gets its own, as a fork on the web does",
+  never_commit: "local state a checkpoint never commits (secrets, the last deploy's record)",
   gitignore: "matched by a .gitignore inside the folder, read with git's pattern rules (also when git already tracks the file; .gitignore files above the folder are not read)",
   secret: "a file or folder with a known secret name, or install settings holding a login, client key or client certificate line (keys, tokens, passwords)",
   dependencies: "installed dependencies (reinstalled from the package files)",
@@ -168,6 +173,32 @@ export const UPLOAD_EXCLUDED_DIRS: Readonly<Record<string, ExcludeReason>> = {
   // A folder named `.env` (a virtualenv, or a folder of env files).
   ".env": "secret",
 };
+
+/**
+ * Root files that carry the original game's verse identity or deploy
+ * scratch, by agent8's fork rules (agent8 develop 34bb5d62,
+ * apps/backend/src/lib/gitlab/fork-files.ts: FORK_RESET_ENV_FILES `.env`,
+ * `.verse8`, `.agent8.lock` are emptied and FORK_EXCLUDE_FILES `.crossramp`
+ * is dropped, matched at the project root only). A fork keeps the reset
+ * files empty; a new project from an upload leaves them out, and the
+ * container writes fresh ones on first mount (apps/container-agent
+ * src/utils/env.ts ensureAgent8Env). `.env` is already a secret name, and a
+ * `.verse8` folder a secret folder; this covers a `.verse8` file too.
+ */
+const ROOT_VERSE_IDENTITY_FILES = new Set([".agent8.lock", ".crossramp", ".verse8"]);
+
+/** A bare git repository (`game.git`): HEAD, objects/ and refs/ at its top. History, whatever its name. */
+export function isBareRepository(dir: string): boolean {
+  try {
+    return (
+      fs.lstatSync(path.join(dir, "HEAD")).isFile() &&
+      fs.lstatSync(path.join(dir, "objects")).isDirectory() &&
+      fs.lstatSync(path.join(dir, "refs")).isDirectory()
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** Inside a `.yarn` folder: what Yarn makes on install. releases / plugins / sdks are the project's own and go up. */
 const YARN_GENERATED_DIRS = new Set(["cache", "unplugged"]);
@@ -367,6 +398,19 @@ export function refusedSource(sourceDir: string, home: string = os.homedir()): s
     }
   }
   if (isInside(real, realOr(verse8ConfigDir()))) return "it is, or sits inside, the Verse8 config folder (the login token and the upload record)";
+  // The config roots themselves: they hold many tools' logins side by side.
+  const tail = real.split(/[\\/]+/).filter((x) => x.length > 0).map(winName);
+  const last = tail[tail.length - 1] ?? "";
+  const above = tail[tail.length - 2] ?? "";
+  if (last === ".config" || samePath(real, realOr(path.dirname(verse8ConfigDir())))) return "it is a config folder that holds many tools' logins";
+  if (last === "appdata" || (above === "appdata" && ["roaming", "local", "locallow"].includes(last))) return "it is the AppData folder (or one of its roots), which holds many tools' logins";
+  // A bare repository (`game.git`) is history, at the source or above it.
+  for (let dir = real; ; ) {
+    if (isBareRepository(dir)) return `it is, or sits inside, a bare git repository (${dir}), which is repository history`;
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
   if (path.parse(real).root.length > 0 && samePath(path.parse(real).root.replace(/[\\/]+$/, ""), real.replace(/[\\/]+$/, ""))) return "it is the root of a drive or filesystem";
   if (isInside(realOr(home), real)) return "it is the home folder, or a folder above it";
   return null;
@@ -550,8 +594,12 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitigno
       excluded.push({ path: `${posixRel(relDir)}/`, reason: "unreadable" });
       continue;
     }
-    const parentName = winName(path.basename(relDir));
-    const besidePackage = relDir === "" || isRegularFile(path.join(root, relDir, "package.json"));
+    // The folder's real name at the top too (`~/.config` given as the source
+    // is still a `.config` folder), and build output only next to a
+    // package.json, at the top as anywhere else (a Unity WebGL export's
+    // `Build/` is the game).
+    const parentName = winName(path.basename(path.join(root, relDir)));
+    const besidePackage = isRegularFile(path.join(root, relDir, "package.json"));
     const own = readGitignore(root, relDir, gitignoreSeen);
     const levels = own ? [...(levelsOf.get(relDir) ?? []), own] : (levelsOf.get(relDir) ?? []);
     levelsOf.delete(relDir);
@@ -580,6 +628,7 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitigno
         if (!why && (parentName === ".config" || parentName === "roaming") && CONFIG_SECRET_DIRS.has(n)) why = "secret";
         if (!why && parentName === ".cargo" && n === "registry") why = "dependencies";
         if (!why && config && st.dev === config.dev && st.ino === config.ino) why = "secret";
+        if (!why && isBareRepository(abs)) why = "repository_history";
         if (!why && gitignored(levels, posixRel(rel), true, budget)) why = "gitignore";
         if (why) excluded.push({ path: `${posixRel(rel)}/`, reason: why });
         else {
@@ -590,6 +639,10 @@ function walk(root: string): { files: Candidate[]; excluded: Excluded[]; gitigno
       }
       // `.git` as a file (a worktree or submodule pointer) is history too.
       let why: ExcludeReason | null = n === ".git" ? "repository_history" : excludedFile(name);
+      // Local state a checkpoint never commits (`.secret`, `.deployed`), by the checkpoint's own list.
+      if (!why && isNeverCommitFile(posixRel(rel))) why = "never_commit";
+      // The original game's verse identity, at the top only, as agent8's fork does.
+      if (!why && relDir === "" && ROOT_VERSE_IDENTITY_FILES.has(n)) why = "verse_identity";
       if (!why && parentName === ".yarn" && YARN_GENERATED_FILES.has(n)) why = "cache";
       if (!why && gitignored(levels, posixRel(rel), false, budget)) why = "gitignore";
       if (why) {
@@ -619,7 +672,19 @@ function readExamined(c: Candidate): Buffer | null {
     fd = fs.openSync(c.abs, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     const st = fs.fstatSync(fd, { bigint: true });
     if (!st.isFile() || st.dev !== c.dev || st.ino !== c.ino) return null;
-    return fs.readFileSync(fd);
+    // At most the size that was examined: a file that reports a size it
+    // does not have (a /proc file says 0 and streams without end) or that
+    // grew since is not read on, and counts as unreadable.
+    const want = c.size;
+    const buf = Buffer.alloc(want + 1);
+    let got = 0;
+    for (;;) {
+      const n = fs.readSync(fd, buf, got, buf.length - got, null);
+      if (n === 0) break;
+      got += n;
+      if (got > want) return null;
+    }
+    return got === want ? buf.subarray(0, got) : null;
   } catch {
     return null;
   } finally {
@@ -631,6 +696,12 @@ function readExamined(c: Candidate): Buffer | null {
       }
     }
   }
+}
+
+/** Test-only: the bounded, same-file read, for a path and the size and identity it was examined with. */
+export function _readExaminedForTests(abs: string, size: number): Buffer | null {
+  const st = fs.lstatSync(abs, { bigint: true });
+  return readExamined({ rel: path.basename(abs), abs, size, dev: st.dev, ino: st.ino, installSettings: false });
 }
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

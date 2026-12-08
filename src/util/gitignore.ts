@@ -162,26 +162,30 @@ function tokenize(glob: string, ignorecase: boolean): Token[] | null {
   const out: Token[] = [];
   for (let i = 0; i < glob.length; ) {
     if (glob.startsWith("**", i)) {
+      // A run of two or more stars is one `**`, as in git's wildmatch
+      // (`***/foo` is `**/foo`).
+      let k = i;
+      while (glob[k] === "*") k++;
       const atStart = i === 0;
       const before = atStart || glob[i - 1] === "/";
-      const after = i + 2 === glob.length ? "end" : glob[i + 2] === "/" ? "slash" : "other";
+      const after = k === glob.length ? "end" : glob[k] === "/" ? "slash" : "other";
       if (before && after === "slash") {
         out.push({ t: "dirs" });
-        i += 3;
+        i = k + 1;
         continue;
       }
       if (before && after === "end" && !atStart) {
         out.push({ t: "any" }, { t: "anystar" });
-        i += 2;
+        i = k;
         continue;
       }
       if (atStart && after === "end") {
         out.push({ t: "anystar" });
-        i += 2;
+        i = k;
         continue;
       }
-      out.push({ t: "star" });
-      i += 2;
+      if (out.length === 0 || out[out.length - 1].t !== "star") out.push({ t: "star" });
+      i = k;
       continue;
     }
     const c = glob[i];
@@ -230,7 +234,9 @@ function trimTrailingSpaces(line: string): string {
 export function parseGitignore(text: string, ignorecase: boolean): GitignoreRule[] & { skipped: number } {
   const rules = [] as unknown as GitignoreRule[] & { skipped: number };
   rules.skipped = 0;
-  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  // Unicode names compare in one form (NFC): macOS hands out decomposed
+  // (NFD) names, and a pattern typed elsewhere is usually composed.
+  const body = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).normalize("NFC");
   for (const raw of body.split("\n")) {
     if (rules.length >= MAX_GITIGNORE_RULES) {
       rules.skipped++;
@@ -365,6 +371,7 @@ export function matchGitignore(
   isDir: boolean,
   budget?: GitignoreBudget,
 ): { ignored: boolean; unignored: boolean } {
+  relPosix = relPosix.normalize("NFC");
   const name = relPosix.slice(relPosix.lastIndexOf("/") + 1);
   for (let i = rules.length - 1; i >= 0; i--) {
     const r = rules[i];

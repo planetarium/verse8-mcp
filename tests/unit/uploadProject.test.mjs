@@ -41,6 +41,7 @@ import {
   uploadRecordPath,
   _setRecordReaderForTests,
   _setGitignoreBudgetForTests,
+  _readExaminedForTests,
 } from "../../dist/tools/uploadProject.js";
 import { createServer } from "../../dist/server.js";
 import { clearLog, peekAll } from "../../dist/util/v8CallLog.js";
@@ -237,9 +238,10 @@ test("source folder: one that is, or is inside, a secret or history folder is re
     }
     assert.equal(calls.length, 0);
     assert.equal(refusedSource(root), null);
-    // Walking a parent folder never enters the Verse8 config folder either.
+    // The config folder above the Verse8 one (XDG_CONFIG_HOME) is a config root: refused too.
     const r = await run(process.env.XDG_CONFIG_HOME, {}, undefined);
-    assert.equal(r.error, "nothing_to_upload", JSON.stringify(r));
+    assert.equal(r.error, "invalid_input", JSON.stringify(r));
+    assert.match(r.hint, /config folder that holds many tools/);
   });
 });
 
@@ -366,7 +368,8 @@ test("run: after Run, one POST that is the web import's request and holds none o
     assert.equal(Buffer.byteLength(sent[0].body), pre.files.requestBytes);
     assert.equal(r.projectPath, "someone/my-game-1");
     assert.equal(r.next.tool, "verse8_open_project");
-    assert.deepEqual(r.next.args, { project: "someone/my-game-1", targetDir: parent });
+    // The real path: on macOS the temporary folder is /var, really /private/var.
+    assert.deepEqual(r.next.args, { project: "someone/my-game-1", targetDir: fs.realpathSync.native(parent) });
     assert.ok(fs.existsSync(path.join(root, ".env")), "the local folder must not change");
   });
 });
@@ -844,8 +847,9 @@ test("real paths: a junction into .git, a Windows trailing dot, the home folder 
   assert.equal(refusedSource(root, path.join(parent, "elsewhere")), null);
 });
 
-test("build output is left out only at the top or next to a package.json; a game's own src/build is uploaded", async () => {
+test("build output is left out only next to a package.json (the top included); a game's own src/build is uploaded", async () => {
   const root = plainFolder(1, "built");
+  write(root, "package.json", "{}");
   write(root, "build/out.js", "x");
   write(root, "src/build/level.ts", "export const level = 1;\n");
   write(root, "packages/a/package.json", "{}");
@@ -1388,5 +1392,121 @@ test(".gitignore matcher: a line over the length limit is skipped and the previe
     assert.ok(!r.files.list.includes("a.log"), "the other lines still apply");
     assert.match(r.warnings.join("\n"), /\.gitignore was applied only in part: 1 line\(s\) over 4096 characters/);
     assert.equal(r.gitignore.partial.length, 1);
+  });
+});
+
+// ── review on PR #96 (kimwz): what a copy of a Verse8 project must not carry ──
+
+test("the original game's verse identity stays out at the top (.agent8.lock, .crossramp, a .verse8 file), as agent8's fork does; deeper copies are the user's", async () => {
+  const root = plainFolder(1, "identity-game");
+  write(root, ".agent8.lock", "VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=original-verse\n");
+  write(root, ".crossramp", "scratch");
+  write(root, "packages/tool/.agent8.lock", "user content");
+  await withBackend(async () => {
+    const r = await run(root);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    assert.equal(ex[".agent8.lock"], "verse_identity");
+    assert.equal(ex[".crossramp"], "verse_identity");
+    assert.match(r.excluded.reasons.verse_identity, /the original game's Verse8 identity/);
+    assert.ok(r.files.list.includes("packages/tool/.agent8.lock"));
+    assert.ok(!JSON.stringify(r.files).includes("original-verse"));
+  });
+  const withFile = plainFolder(1, "verse8-file-game");
+  write(withFile, ".verse8", "ghost");
+  await withBackend(async () => {
+    const r = await run(withFile);
+    assert.equal(r.excluded.list.find((e) => e.path === ".verse8")?.reason, "verse_identity");
+  });
+});
+
+test("files a checkpoint never commits (.secret, .deployed) stay out, by the checkpoint's own list", async () => {
+  const root = plainFolder(1, "never-commit-game");
+  write(root, ".secret", SECRET);
+  write(root, ".deployed", '{"hash":"x"}');
+  await withBackend(async () => {
+    const r = await run(root);
+    const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
+    assert.equal(ex[".secret"], "never_commit");
+    assert.equal(ex[".deployed"], "never_commit");
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+});
+
+test("a config root is refused as the source, and its tool logins stay out when the walk starts at one", async () => {
+  const base = tmp("verse8-upload-cfgroot-");
+  const home = path.join(base, "not-home");
+  for (const rel of [".config", "AppData", "AppData/Roaming", "AppData/Local"]) assert.match(refusedSource(path.join(base, rel), home) ?? "", /holds many tools' logins/, rel);
+  // A folder named Roaming outside AppData is allowed, but its tool logins are left out at its top.
+  const roaming = path.join(base, "Roaming");
+  write(roaming, "gh/hosts.yml", `oauth_token: ${SECRET}\n`);
+  write(roaming, "game/index.html", "<html></html>");
+  await withBackend(async () => {
+    const r = await run(roaming);
+    assert.equal(r.excluded.list.find((e) => e.path === "gh/")?.reason, "secret", JSON.stringify(r.excluded));
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+  });
+});
+
+test("a bare git repository is history: left out inside the folder, refused as the source or above it", async () => {
+  const root = plainFolder(1, "bare-game");
+  write(root, "game.git/HEAD", "ref: refs/heads/main\n");
+  write(root, "game.git/config", `[remote "origin"]\n\turl = https://oauth2:${SECRET}@gitlab.verse8.io/a/b.git\n`);
+  fs.mkdirSync(path.join(root, "game.git/objects"), { recursive: true });
+  fs.mkdirSync(path.join(root, "game.git/refs"), { recursive: true });
+  write(root, "game.git/objects/info/x", "x");
+  await withBackend(async (calls) => {
+    const r = await run(root);
+    assert.equal(r.excluded.list.find((e) => e.path === "game.git/")?.reason, "repository_history");
+    assert.ok(!JSON.stringify(r).includes(SECRET));
+    for (const dir of [path.join(root, "game.git"), path.join(root, "game.git", "objects", "info")]) {
+      const refused = await run(dir);
+      assert.equal(refused.error, "invalid_input", JSON.stringify(refused));
+      assert.match(refused.hint, /bare git repository/);
+    }
+    assert.equal(calls.length, 0);
+  });
+});
+
+test("a Unity WebGL export's top-level Build/ goes up when there is no package.json", async () => {
+  const root = plainFolder(0, "unity-export");
+  write(root, "index.html", "<html></html>");
+  write(root, "Build/game.wasm", "wasm");
+  write(root, "TemplateData/style.css", "x");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.ok(r.files.list.includes("Build/game.wasm"), JSON.stringify(r.excluded));
+  });
+});
+
+test("a file read is bounded by the size examined: one that reports less than it holds (a /proc file says 0) is not read on", () => {
+  const dir = tmp("verse8-upload-read-");
+  const file = path.join(dir, "x.txt");
+  fs.writeFileSync(file, "abcdef");
+  assert.equal(_readExaminedForTests(file, 6)?.toString(), "abcdef");
+  assert.equal(_readExaminedForTests(file, 0), null, "reported 0, holds more");
+  assert.equal(_readExaminedForTests(file, 3), null, "grew since it was examined");
+});
+
+test(".gitignore: a pattern typed composed (NFC) matches a decomposed (NFD) file name, as macOS hands them out", async () => {
+  const root = plainFolder(1, "nfc-game");
+  write(root, ".gitignore", "게임.txt\n");
+  const nfd = "게임.txt".normalize("NFD");
+  write(root, nfd, "x");
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.ok(!r.files.list.some((p) => p.normalize("NFC") === "게임.txt"), JSON.stringify(r.files.list));
+  });
+});
+
+test(".gitignore matcher: a run of three or more stars is one `**`, as in git", async () => {
+  const root = plainFolder(0, "stars-game");
+  write(root, ".gitignore", ["***/deep.cfg", "m/***/n.cfg", "w***x", ""].join("\n"));
+  const paths = ["deep.cfg", "a/b/deep.cfg", "m/n.cfg", "m/p/q/n.cfg", "wx", "wyyx", "keep.txt"];
+  for (const p of paths) write(root, p, `${p}\n`);
+  assert.equal(fixtureGit(root, ["init", "-q"]).status, 0, "git init");
+  await withBackend(async () => {
+    const r = await run(root);
+    const listed = new Set(r.files.list);
+    for (const p of paths) assert.equal(!listed.has(p), gitIgnores(root, p), `${p}: upload ${listed.has(p)}, git ignores ${gitIgnores(root, p)}`);
   });
 });
