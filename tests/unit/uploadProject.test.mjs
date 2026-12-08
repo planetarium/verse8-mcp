@@ -3,16 +3,19 @@
 // verse8_upload_project — a local game folder becomes a new Verse8 project
 // through the agent8 backend's streaming import. fetch is mocked.
 //  - the preview sends nothing and lists what goes out and what is left out
-//  - secret files, dependencies, build output, history and links are left
-//    out whatever the arguments; none of their bytes reach the request
+//  - a source folder that is (or is inside) a secret or history folder is
+//    refused; inside it, secret files, dependencies, build output, history
+//    and links are left out whatever the arguments, in any letter case, and
+//    none of their bytes reach the request
 //  - the request is the web import's: NDJSON, header {title, projectRepo},
 //    one {path, content, encoding} line per file
 //  - nothing is sent without the planId and the user's Run
 //  - one plan creates at most one project: a repeat returns the recorded
-//    project, an unknown outcome refuses the same planId, two calls at once
-//    send once
+//    project, calls waiting at the prompt together send once, an unknown
+//    outcome refuses the same planId, a refusal before the project exists
+//    lets it run again, and an unreadable or unwritable record stops it
 
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -20,25 +23,40 @@ import * as path from "node:path";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 import {
+  MAX_LISTED,
   MAX_UPLOAD_REQUEST_BYTES,
+  UPLOAD_EXCLUDED_DIRS,
   _resetUploadProjectStateForTests,
+  excludedDir,
   excludedFile,
   projectRepoFor,
+  refusedSource,
+  resolveSourceDir,
   runUploadProject,
   uploadProjectInputSchema,
   uploadRecordPath,
 } from "../../dist/tools/uploadProject.js";
 import { createServer } from "../../dist/server.js";
+import { clearLog, peekAll } from "../../dist/util/v8CallLog.js";
 
 const SECRET = "SECRET-VALUE-must-not-leave-0123456789";
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0xff, 0xfe]);
 const RUN = { action: "accept", content: { choice: "Run" } };
 const ROUTE = "/api/upload-project-stream";
+const ok = (n = 1, p = `someone/my-game-${n}`) => new Response(JSON.stringify({ project: { id: 4100 + n, name: p.split("/")[1], path: p }, commit: { id: `c0ffee${n}` } }), { status: 200 });
+
+const made = [];
+after(() => {
+  for (const p of made) fs.rmSync(p, { recursive: true, force: true });
+});
 
 function tmp(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const p = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  made.push(p);
+  return p;
 }
 
 function write(root, rel, content) {
@@ -46,6 +64,8 @@ function write(root, rel, content) {
   fs.mkdirSync(path.dirname(p), { recursive: true });
   fs.writeFileSync(p, content);
 }
+
+const dirLink = (target, at) => fs.symlinkSync(target, at, process.platform === "win32" ? "junction" : "dir");
 
 /** A game folder with everything that must stay behind next to what must go. */
 function gameFolder() {
@@ -57,22 +77,24 @@ function gameFolder() {
   write(root, "public/hero.png", PNG);
   write(root, ".env", `API_KEY=${SECRET}\n`);
   write(root, ".env.local", `TOKEN=${SECRET}\n`);
+  write(root, ".envrc", `export TOKEN=${SECRET}\n`);
   write(root, "config/.ENV.production", `X=${SECRET}\n`);
   write(root, ".npmrc", `//registry.npmjs.org/:_authToken=${SECRET}\n`);
   write(root, "certs/server.pem", SECRET);
   write(root, "id_ed25519", SECRET);
   write(root, ".verse8/token", SECRET);
   write(root, ".git/HEAD", `ref: refs/heads/main ${SECRET}\n`);
-  write(root, "node_modules/lib/index.js", SECRET);
+  write(root, "lib/sub/.git", `gitdir: /home/someone/${SECRET}\n`);
+  write(root, "Node_Modules/lib/index.js", SECRET);
   write(root, "packages/a/node_modules/x.js", SECRET);
-  write(root, "dist/bundle.js", SECRET);
+  write(root, "DIST/bundle.js", SECRET);
   write(root, ".DS_Store", SECRET);
   // Links are never followed: one to a folder outside (a junction on
   // Windows needs no privilege), one to a file outside when the platform
   // lets this user make it.
   const outside = path.join(parent, "outside");
   write(outside, "leak.txt", SECRET);
-  fs.symlinkSync(outside, path.join(root, "linked-dir"), process.platform === "win32" ? "junction" : "dir");
+  dirLink(outside, path.join(root, "linked-dir"));
   let fileLink = false;
   try {
     fs.symlinkSync(path.join(outside, "leak.txt"), path.join(root, "linked-file.txt"));
@@ -83,9 +105,16 @@ function gameFolder() {
   return { parent, root, fileLink };
 }
 
+/** A small folder of `n` plain files. */
+function plainFolder(n = 2, name = "small-game") {
+  const root = path.join(tmp("verse8-upload-plain-"), name);
+  for (let i = 0; i < n; i++) write(root, `f${String(i).padStart(4, "0")}.txt`, `file ${i}\n`);
+  return root;
+}
+
 /**
  * Runs f with a mocked backend, a login and its own config folder (the
- * upload record). `answer(call)` decides each POST: a Response, or throws.
+ * upload record). `answer(call, n)` decides each POST: a Response, or throws.
  */
 async function withBackend(f, answer) {
   const saved = { fetch: globalThis.fetch, tok: process.env.VERSE8_ACCESS_TOKEN, xdg: process.env.XDG_CONFIG_HOME, be: process.env.VERSE8_AGENT8_BACKEND_URL };
@@ -94,12 +123,12 @@ async function withBackend(f, answer) {
   globalThis.fetch = async (u, init = {}) => {
     const url = new URL(u);
     const body = init.body ? Buffer.from(init.body).toString("utf8") : "";
-    const call = { method: init.method ?? "GET", path: url.pathname, headers: init.headers ?? {}, body };
+    const call = { method: init.method ?? "GET", origin: url.origin, path: url.pathname, headers: init.headers ?? {}, body, redirect: init.redirect };
     calls.push(call);
     if (url.pathname !== ROUTE) return new Response("unrouted", { status: 599 });
     n += 1;
     if (answer) return answer(call, n);
-    return new Response(JSON.stringify({ project: { id: 4100 + n, name: `my-game${n}`, path: `someone/my-game-${n}` }, commit: { id: `c0ffee${n}` } }), { status: 200 });
+    return ok(n);
   };
   process.env.VERSE8_ACCESS_TOKEN = "tok-upload";
   process.env.XDG_CONFIG_HOME = tmp("verse8-upload-cfg-");
@@ -121,9 +150,17 @@ function hostThat(answer) {
   return { asked, canAsk: true, ask: async (message) => (asked.push(message), typeof answer === "function" ? answer() : answer) };
 }
 
-const run = (root, extra = {}, host) => runUploadProject(uploadProjectInputSchema.parse({ sourceDir: root, title: "My Game!", ...extra }), os.tmpdir(), host);
+const run = (root, extra = {}, host, cwd = os.tmpdir()) => runUploadProject(uploadProjectInputSchema.parse({ sourceDir: root, title: "My Game!", ...extra }), cwd, host);
 const posts = (calls) => calls.filter((c) => c.path === ROUTE);
 const lines = (body) => body.trimEnd().split("\n").map((l) => JSON.parse(l));
+/** Waits for `cond`, failing instead of hanging after `ms`. */
+async function until(cond, ms = 5000) {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > ms) throw new Error("condition not met in time");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
 
 // ── preview ──
 
@@ -140,21 +177,24 @@ test("preview: sends nothing, lists the files that go out and everything left ou
     assert.deepEqual(r.files.list, ["index.html", "package.json", "public/hero.png", "src/main.ts"]);
     assert.equal(r.files.count, 4);
     assert.equal(r.files.limitBytes, MAX_UPLOAD_REQUEST_BYTES);
+    assert.equal(r.changes.length, 2);
     const ex = Object.fromEntries(r.excluded.list.map((e) => [e.path, e.reason]));
     assert.deepEqual(ex, {
       ".DS_Store": "system_file",
       ".env": "secret",
       ".env.local": "secret",
+      ".envrc": "secret",
       ".git/": "repository_history",
       ".npmrc": "secret",
       ".verse8/": "secret",
+      "DIST/": "build_output",
+      "Node_Modules/": "dependencies",
       "certs/server.pem": "secret",
       "config/.ENV.production": "secret",
-      "dist/": "build_output",
       id_ed25519: "secret",
+      "lib/sub/.git": "repository_history",
       "linked-dir": "link",
       ...(fileLink ? { "linked-file.txt": "link" } : {}),
-      "node_modules/": "dependencies",
       "packages/a/node_modules/": "dependencies",
     });
     assert.match(r.confirmation, /^Upload this local folder to Verse8 as a NEW project\? Folder: ".*my-game" \/ Sends 4 files \(0\.0 MB\) to a new project titled "My Game!"; secret files, dependencies, build output, history and links are left out/);
@@ -162,48 +202,132 @@ test("preview: sends nothing, lists the files that go out and everything left ou
   });
 });
 
-test("excludedFile / projectRepoFor: the fixed rules", () => {
-  for (const n of [".env", ".env.example", ".Env.local", ".npmrc", "id_rsa", "id_rsa.pub", "a.key", "B.PEM", "store.p12", "credentials.json"]) assert.equal(excludedFile(n), "secret", n);
-  for (const n of ["main.ts", "env.ts", "environment.json", "keys.ts", "README.md"]) assert.equal(excludedFile(n), null, n);
+test("excludedFile / excludedDir / projectRepoFor: every listed name, in any letter case", () => {
+  const secrets = [".env", ".env.example", ".Env.local", ".ENVRC", ".env_local", "prod.env", ".npmrc", ".yarnrc", ".YARNRC.YML", ".netrc", "_netrc", ".git-credentials", ".pypirc", ".pgpass", ".htpasswd", ".dev.vars", "credentials.json", "Secrets.json", "id_rsa", "id_dsa", "ID_ECDSA", "id_ed25519.pub", "a.key", "B.PEM", "store.p12", "c.pfx", "d.JKS", "e.keystore"];
+  for (const n of secrets) assert.equal(excludedFile(n), "secret", n);
+  for (const n of [".DS_Store", "Thumbs.db", "desktop.ini"]) assert.equal(excludedFile(n), "system_file", n);
+  for (const n of ["main.ts", "env.ts", "environment.json", "keys.ts", "README.md", "secret-level.json"]) assert.equal(excludedFile(n), null, n);
+  for (const [name, why] of Object.entries(UPLOAD_EXCLUDED_DIRS)) {
+    assert.equal(excludedDir(name), why, name);
+    assert.equal(excludedDir(name.toUpperCase()), why, name.toUpperCase());
+  }
+  assert.deepEqual(Object.keys(UPLOAD_EXCLUDED_DIRS).sort(), [".aws", ".cache", ".docker", ".env", ".git", ".gnupg", ".hg", ".kube", ".netlify", ".next", ".nuxt", ".output", ".parcel-cache", ".pnpm-store", ".ssh", ".svelte-kit", ".svn", ".turbo", ".venv", ".vercel", ".verse8", ".vite", ".yarn", "__pycache__", "bower_components", "build", "coverage", "dist", "jspm_packages", "node_modules", "venv"]);
   assert.equal(projectRepoFor("My Game!"), "my-game");
   assert.equal(projectRepoFor("게임"), "project");
   assert.equal(projectRepoFor("a".repeat(80)).length, 60);
 });
 
-test("preview: a source folder that is itself a link is refused, nothing read", async () => {
+test("source folder: one that is, or is inside, a secret or history folder is refused, nothing read or sent", async () => {
+  const { root } = gameFolder();
+  write(root, ".git/config", `[remote "origin"]\n url = https://oauth2:${SECRET}@gitlab.verse8.io/a/b.git\n`);
+  write(root, ".git/hooks/pre-commit", SECRET);
+  const home = tmp("verse8-upload-home-");
+  write(home, ".ssh/id_rsa", SECRET);
+  write(home, ".AWS/credentials", SECRET);
+  await withBackend(async (calls) => {
+    write(process.env.XDG_CONFIG_HOME, "verse8/token", SECRET);
+    for (const dir of [path.join(root, ".git"), path.join(root, ".GIT", "hooks"), path.join(root, ".verse8"), path.join(home, ".ssh"), path.join(home, ".AWS"), path.join(process.env.XDG_CONFIG_HOME, "verse8")]) {
+      const r = await run(dir);
+      assert.equal(r.error, "invalid_input", `${dir}: ${JSON.stringify(r)}`);
+      assert.match(r.hint, /is never uploaded/);
+      assert.ok(!JSON.stringify(r).includes(SECRET));
+    }
+    assert.equal(calls.length, 0);
+    assert.equal(refusedSource(root), null);
+    // Walking a parent folder never enters the Verse8 config folder either.
+    const r = await run(process.env.XDG_CONFIG_HOME, {}, undefined);
+    assert.equal(r.error, "nothing_to_upload", JSON.stringify(r));
+  });
+});
+
+test("source folder: a link is refused; `~/…` is the home folder, a relative path the same folder and plan, `~name` is not the home folder", async () => {
   const { parent, root } = gameFolder();
   const link = path.join(parent, "via-link");
-  fs.symlinkSync(root, link, process.platform === "win32" ? "junction" : "dir");
+  dirLink(root, link);
+  // The home folder is passed in: tests never point at the real one.
+  assert.equal(resolveSourceDir("~/my-game", "/elsewhere", parent), path.join(parent, "my-game"));
+  assert.equal(resolveSourceDir("~", "/elsewhere", parent), path.join(parent));
+  assert.equal(resolveSourceDir("~my-game", parent, "/not-home"), path.join(parent, "~my-game"));
   await withBackend(async (calls) => {
     const r = await run(link);
     assert.equal(r.error, "invalid_input");
     assert.match(r.hint, /is a link/);
+    const abs = await run(root);
+    const rel = await run("my-game", {}, undefined, parent);
+    assert.equal(rel.planId, abs.planId, JSON.stringify(rel));
+    const named = await run("~my-game", {}, undefined, parent);
+    assert.equal(named.error, "invalid_input", "`~my-game` is a relative name, not the home folder");
     assert.equal(calls.length, 0);
   });
 });
 
-test("preview: a folder with nothing to upload is nothing_to_upload", async () => {
+test("preview: a folder with nothing to upload is nothing_to_upload, with the left-out list", async () => {
   const root = tmp("verse8-upload-empty-");
   write(root, ".env", SECRET);
   await withBackend(async (calls) => {
     const r = await run(root);
     assert.equal(r.error, "nothing_to_upload");
+    assert.equal(r.excluded.count, 1);
     assert.equal(calls.length, 0);
   });
 });
 
-test("preview: files over the 95 MB limit are refused from their sizes, before any is read", async () => {
+test("preview: past MAX_LISTED files the list is cut and the rest counted", async () => {
+  const root = plainFolder(MAX_LISTED + 1);
+  await withBackend(async () => {
+    const r = await run(root);
+    assert.equal(r.files.count, MAX_LISTED + 1);
+    assert.equal(r.files.list.length, MAX_LISTED);
+    assert.equal(r.files.notListed, 1);
+  });
+});
+
+test("size: files over the limit are refused from their sizes, before any is read", async () => {
   const root = tmp("verse8-upload-big-");
   write(root, "index.html", "x");
   const big = path.join(root, "assets", "huge.bin");
   fs.mkdirSync(path.dirname(big), { recursive: true });
   fs.writeFileSync(big, "");
   fs.truncateSync(big, MAX_UPLOAD_REQUEST_BYTES);
-  await withBackend(async (calls) => {
+  try {
+    await withBackend(async (calls) => {
+      const r = await run(root);
+      assert.equal(r.error, "upload_too_large", JSON.stringify(r));
+      assert.match(r.hint, /the files from/);
+      assert.equal(r.bytes, MAX_UPLOAD_REQUEST_BYTES + 1);
+      assert.equal(r.largest[0].path, "assets/huge.bin");
+      assert.equal(calls.length, 0);
+    });
+  } finally {
+    fs.rmSync(big, { force: true });
+  }
+});
+
+test("size: files under the limit whose request (base64) is over it are refused, nothing sent", async () => {
+  const root = tmp("verse8-upload-b64-");
+  const bin = path.join(root, "assets", "blob.bin");
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  fs.writeFileSync(bin, Buffer.alloc(Math.ceil(MAX_UPLOAD_REQUEST_BYTES * 0.76), 0xff));
+  try {
+    await withBackend(async (calls) => {
+      const r = await run(root);
+      assert.equal(r.error, "upload_too_large", JSON.stringify({ ...r, largest: undefined }));
+      assert.match(r.hint, /the request/);
+      assert.ok(r.bytes >= MAX_UPLOAD_REQUEST_BYTES);
+      assert.equal(calls.length, 0);
+    });
+  } finally {
+    fs.rmSync(bin, { force: true });
+  }
+});
+
+test("preview: a folder that is already a Verse8 project gets a warning, and the prompt says so", async () => {
+  const root = plainFolder(1);
+  write(root, ".verse8/project.json", "{}");
+  await withBackend(async () => {
     const r = await run(root);
-    assert.equal(r.error, "upload_too_large", JSON.stringify(r));
-    assert.equal(r.largest[0].path, "assets/huge.bin");
-    assert.equal(calls.length, 0);
+    assert.match(r.warnings.join("\n"), /already a Verse8 project/);
+    assert.match(r.confirmation, /this folder is already a Verse8 project/);
   });
 });
 
@@ -221,6 +345,8 @@ test("run: after Run, one POST that is the web import's request and holds none o
     const sent = posts(calls);
     assert.equal(sent.length, 1);
     assert.equal(sent[0].method, "POST");
+    assert.equal(sent[0].origin, "https://agent8-backend.verse8.io");
+    assert.equal(sent[0].redirect, "manual");
     assert.equal(sent[0].headers["Content-Type"], "application/x-ndjson");
     assert.equal(sent[0].headers.Authorization, "Bearer tok-upload");
     assert.ok(!sent[0].body.includes(SECRET), "a left-out file's bytes were sent");
@@ -234,11 +360,39 @@ test("run: after Run, one POST that is the web import's request and holds none o
     ]);
     assert.ok(Buffer.from(files[2].content, "base64").equals(PNG));
     assert.equal(files[3].content, 'console.log("héllo\\n");\r\n');
+    assert.equal(Buffer.byteLength(sent[0].body), pre.files.requestBytes);
     assert.equal(r.projectPath, "someone/my-game-1");
     assert.equal(r.next.tool, "verse8_open_project");
     assert.deepEqual(r.next.args, { project: "someone/my-game-1", targetDir: parent });
     assert.ok(fs.existsSync(path.join(root, ".env")), "the local folder must not change");
   });
+});
+
+test("run: UTF-8 with NUL goes as base64, a BOM stays in the text", async () => {
+  const root = tmp("verse8-upload-enc-");
+  write(root, "nul.txt", Buffer.from("a\u0000b", "utf8"));
+  write(root, "bom.txt", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("hi")]));
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    assert.equal((await run(root, { planId: pre.planId }, hostThat(RUN))).ok, true);
+    const [, bom, nul] = lines(posts(calls)[0].body);
+    assert.deepEqual([bom.path, bom.encoding, bom.content], ["bom.txt", "text", "﻿hi"]);
+    assert.deepEqual([nul.path, nul.encoding], ["nul.txt", "base64"]);
+    assert.equal(Buffer.from(nul.content, "base64").toString("utf8"), "a\u0000b");
+  });
+});
+
+test("run: when <parent>/<slug> is taken, next gives the project only and says the folder is taken", async () => {
+  const { root } = gameFolder();
+  await withBackend(
+    async () => {
+      const pre = await run(root);
+      const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+      assert.deepEqual(r.next.args, { project: "someone/my-game" });
+      assert.match(r.next.hint, /is already taken/);
+    },
+    () => ok(1, "someone/my-game"),
+  );
 });
 
 test("run: nothing is sent without the user's Run, or without the preview's planId", async () => {
@@ -257,13 +411,26 @@ test("run: nothing is sent without the user's Run, or without the preview's plan
   });
 });
 
-test("run: a file changed after the preview (or while the prompt was open) stops it before anything is sent", async () => {
+test("run: the prompt carries no control or format characters from the title or folder name; one file is '1 file'", async () => {
+  const root = plainFolder(1, "evil‮game");
+  await withBackend(async (calls) => {
+    const title = "Hi‮\nthere\u0007";
+    const pre = await run(root, { title });
+    const host = hostThat({ action: "decline" });
+    await run(root, { title, planId: pre.planId }, host);
+    assert.doesNotMatch(host.asked[0], /[\p{Cc}\p{Cf}]/u);
+    assert.match(host.asked[0], /Sends 1 file \(/);
+    assert.equal(posts(calls).length, 0);
+  });
+});
+
+test("run: a file changed after the preview (same length too) or while the prompt was open stops it before anything is sent", async () => {
   const { root } = gameFolder();
   await withBackend(async (calls) => {
     const pre = await run(root);
-    write(root, "src/main.ts", "changed");
+    write(root, "src/main.ts", 'console.log("hállo\\n");\r\n');
     const r = await run(root, { planId: pre.planId }, hostThat(RUN));
-    assert.equal(r.error, "plan_mismatch");
+    assert.equal(r.error, "plan_mismatch", "same length, other content");
     const pre2 = await run(root);
     const during = await run(root, { planId: pre2.planId }, hostThat(() => (write(root, "src/new.ts", "x"), RUN)));
     assert.equal(during.error, "plan_mismatch");
@@ -271,35 +438,111 @@ test("run: a file changed after the preview (or while the prompt was open) stops
     // A new secret file changes nothing that is sent: the plan still holds.
     const pre3 = await run(root);
     write(root, ".env.staging", SECRET);
-    const ok = await run(root, { planId: pre3.planId }, hostThat(RUN));
-    assert.equal(ok.ok, true, JSON.stringify(ok));
+    const done = await run(root, { planId: pre3.planId }, hostThat(RUN));
+    assert.equal(done.ok, true, JSON.stringify(done));
     assert.equal(posts(calls).length, 1);
+  });
+});
+
+test("run: a planId is tied to the login and the backend", async () => {
+  const root = plainFolder(1);
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    process.env.VERSE8_ACCESS_TOKEN = "tok-other";
+    assert.equal((await run(root, { planId: pre.planId }, hostThat(RUN))).error, "plan_mismatch");
+    process.env.VERSE8_ACCESS_TOKEN = "tok-upload";
+    process.env.VERSE8_AGENT8_BACKEND_URL = "https://agent8-backend.staging.verse8.io";
+    assert.equal((await run(root, { planId: pre.planId }, hostThat(RUN))).error, "plan_mismatch");
+    assert.equal(posts(calls).length, 0);
   });
 });
 
 // ── one plan, one project ──
 
-test("repeat: the same planId again returns the recorded project and sends nothing; a new preview warns and differs", async () => {
+test("repeat: the same planId again returns the recorded project and sends nothing; a new preview warns even after the files changed", async () => {
   const { root } = gameFolder();
   await withBackend(async (calls) => {
     const pre = await run(root);
     const first = await run(root, { planId: pre.planId }, hostThat(RUN));
     assert.equal(first.ok, true);
+    write(root, "src/main.ts", "edited after the upload");
     const host = hostThat(RUN);
     const again = await run(root, { planId: pre.planId }, host);
-    assert.equal(again.ok, true);
+    assert.equal(again.ok, true, JSON.stringify(again));
     assert.equal(again.alreadyUploaded, true);
     assert.equal(again.projectPath, first.projectPath);
     assert.equal(host.asked.length, 0);
     assert.equal(posts(calls).length, 1);
-    const record = JSON.parse(fs.readFileSync(uploadRecordPath(), "utf8"));
-    assert.ok(!JSON.stringify(record).includes("tok-upload"), "the record must not hold the token");
+    const record = fs.readFileSync(uploadRecordPath(), "utf8");
+    assert.ok(!record.includes("tok-upload"), "the record must not hold the token");
     const next = await run(root);
     assert.notEqual(next.planId, pre.planId);
     assert.equal(next.alreadyUploaded.projectPath, first.projectPath);
     assert.match(next.warnings[0], /creates ANOTHER project/);
-    assert.match(next.confirmation, /an earlier upload of this folder with this title exists or may exist/);
   });
+});
+
+test("two calls waiting at the prompt with the same planId, both answered Run: one POST, one project in the record", async () => {
+  const { root } = gameFolder();
+  let release;
+  const answered = new Promise((r) => (release = r));
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    const h1 = hostThat(() => answered.then(() => RUN));
+    const h2 = hostThat(() => answered.then(() => RUN));
+    const a = run(root, { planId: pre.planId }, h1);
+    const b = run(root, { planId: pre.planId }, h2);
+    try {
+      await until(() => h1.asked.length === 1 && h2.asked.length === 1);
+    } finally {
+      release();
+    }
+    const results = await Promise.all([a, b]);
+    assert.equal(posts(calls).length, 1, JSON.stringify(results));
+    assert.equal(results.filter((r) => r.ok === true && !r.alreadyUploaded).length, 1, JSON.stringify(results));
+    const other = results.find((r) => r.alreadyUploaded || r.error);
+    assert.ok(other.alreadyUploaded === true || other.error === "upload_in_flight", JSON.stringify(other));
+    const record = JSON.parse(fs.readFileSync(uploadRecordPath(), "utf8"));
+    const attempts = Object.values(record).flatMap((e) => e.attempts);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].status, "created");
+  });
+});
+
+test("while a send is waiting: the same planId is upload_in_flight, a new preview warns and its planId does not send; after a restart it is unknown", async () => {
+  const { root } = gameFolder();
+  let release;
+  const held = new Promise((r) => (release = r));
+  await withBackend(
+    async (calls) => {
+      const pre = await run(root);
+      const a = run(root, { planId: pre.planId }, hostThat(RUN));
+      try {
+        await until(() => posts(calls).length === 1);
+        const same = await run(root, { planId: pre.planId }, hostThat(RUN));
+        assert.equal(same.error, "upload_in_flight", JSON.stringify(same));
+        const fresh = await run(root);
+        assert.match(fresh.warnings.join("\n"), /being sent now/);
+        assert.equal(fresh.earlierAttempts[0].status, "sending");
+        const second = await run(root, { planId: fresh.planId }, hostThat(RUN));
+        assert.equal(second.error, "upload_in_flight", JSON.stringify(second));
+        // As if the server restarted mid-request: nobody sends it any more.
+        _resetUploadProjectStateForTests();
+        const lost = await run(root, { planId: pre.planId }, hostThat(RUN));
+        assert.equal(lost.error, "upload_outcome_unknown", JSON.stringify(lost));
+        assert.match(lost.hint, /the server stopped while sending/);
+        assert.equal((await run(root)).earlierAttempts[0].status, "unknown");
+        assert.equal(posts(calls).length, 1);
+      } finally {
+        release();
+      }
+      await a;
+    },
+    async () => {
+      await held;
+      return ok(1);
+    },
+  );
 });
 
 test("unknown outcome: the same planId is refused without sending; a new preview gives a new planId that runs", async () => {
@@ -314,59 +557,108 @@ test("unknown outcome: the same planId is refused without sending; a new preview
       assert.equal(posts(calls).length, 1);
       const next = await run(root);
       assert.notEqual(next.planId, pre.planId);
-      assert.match(next.warnings[0], /unknown outcome/);
+      assert.match(next.warnings.join("\n"), /unknown outcome/);
       assert.equal(next.earlierAttempts[0].status, "unknown");
-      const ok = await run(root, { planId: next.planId }, hostThat(RUN));
-      assert.equal(ok.ok, true, JSON.stringify(ok));
+      assert.match(next.confirmation, /an earlier upload of these files with this title exists or may exist/);
+      const done = await run(root, { planId: next.planId }, hostThat(RUN));
+      assert.equal(done.ok, true, JSON.stringify(done));
       assert.equal(posts(calls).length, 2);
     },
     (_call, n) => {
-      if (n === 1) throw new TypeError("fetch failed: socket hang up");
-      return new Response(JSON.stringify({ project: { id: 9, path: "someone/my-game" }, commit: { id: "c1" } }), { status: 200 });
+      if (n === 1) throw new TypeError("fetch failed", { cause: Object.assign(new Error("socket hang up"), { code: "UND_ERR_SOCKET" }) });
+      return ok(n);
     },
   );
 });
 
-test("a refusal while writing the commit leaves the outcome unknown; a refusal before creating lets the same planId run again", async () => {
-  const { root } = gameFolder();
-  const answers = [
-    new Response("Unauthorized", { status: 401 }),
-    new Response(JSON.stringify({ error: "Upload is too large", details: "over 50MB" }), { status: 413 }),
-  ];
-  await withBackend(
-    async (calls) => {
-      const pre = await run(root);
-      const r401 = await run(root, { planId: pre.planId }, hostThat(RUN));
-      assert.equal(r401.error, "unauthorized");
-      assert.match(r401.hint, /VERSE8_ACCESS_TOKEN/);
-      const r413 = await run(root, { planId: pre.planId }, hostThat(RUN));
-      assert.equal(r413.error, "upload_outcome_unknown", JSON.stringify(r413));
-      assert.equal(posts(calls).length, 2);
-    },
-    (_call, n) => answers[n - 1],
+const jsonRes = (status, body) => () => new Response(JSON.stringify(body), { status });
+const refused = (code) => () => {
+  throw new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) });
+};
+const brokenBody = (status) => () =>
+  new Response(
+    new ReadableStream({
+      start(c) {
+        c.error(new TypeError("terminated"));
+      },
+    }),
+    { status },
   );
-});
+// [name, first answer, error, whether the same planId may send again]
+const ANSWERS = [
+  ["401", () => new Response("Unauthorized", { status: 401 }), "unauthorized", true],
+  ["402", () => new Response("Payment required", { status: 402 }), "insufficient_credits", true],
+  ["403 insufficient credit", () => new Response("Insufficient credit", { status: 403 }), "insufficient_credits", true],
+  ["403", jsonRes(403, { error: "Forbidden" }), "forbidden", true],
+  ["401, body unreadable", brokenBody(401), "unauthorized", true],
+  ["edge 413 (no JSON)", () => new Response("<html>413 Request Entity Too Large</html>", { status: 413 }), "upload_too_large", true],
+  ["header 400", jsonRes(400, { error: "projectRepo is required" }), "bad_request", true],
+  ["307 redirect", () => new Response(null, { status: 307, headers: { Location: "https://elsewhere.example/x" } }), "upload_failed", true],
+  ["connection refused", refused("ECONNREFUSED"), "upstream_unreachable", true],
+  ["DNS failure", refused("ENOTFOUND"), "upstream_unreachable", true],
+  ["backend 413 while writing", jsonRes(413, { error: "Upload is too large", details: "limit set by the environment" }), "upload_outcome_unknown", false],
+  ["backend 413, reworded", jsonRes(413, { error: "Upload is too large: over the limit." }), "upload_outcome_unknown", false],
+  ["400 malformed", jsonRes(400, { error: "Upload is malformed", details: "line 3" }), "upload_outcome_unknown", false],
+  ["400 unknown wording", jsonRes(400, { error: "Something else" }), "upload_outcome_unknown", false],
+  ["400, body unreadable", brokenBody(400), "upload_outcome_unknown", false],
+  ["413, body unreadable", brokenBody(413), "upload_outcome_unknown", false],
+  ["500", jsonRes(500, { error: "Failed to upload project" }), "upload_outcome_unknown", false],
+  ["200 without a project", jsonRes(200, { ok: true }), "upload_outcome_unknown", false],
+  ["socket broke", refused("UND_ERR_SOCKET"), "upload_outcome_unknown", false],
+];
 
-test("two calls at once with the same planId send once", async () => {
-  const { root } = gameFolder();
-  let release;
-  const gate = new Promise((r) => (release = r));
+for (const [name, answer, error, again] of ANSWERS) {
+  test(`backend answer ${name}: ${error}; the same planId ${again ? "may send again" : "is refused without sending"}`, async () => {
+    const root = plainFolder(2);
+    await withBackend(
+      async (calls) => {
+        const pre = await run(root);
+        const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+        assert.equal(r.error, error, JSON.stringify(r));
+        const second = await run(root, { planId: pre.planId }, hostThat(RUN));
+        if (again) {
+          assert.equal(second.ok, true, JSON.stringify(second));
+          assert.equal(posts(calls).length, 2);
+        } else {
+          assert.equal(second.error, "upload_outcome_unknown", JSON.stringify(second));
+          assert.equal(posts(calls).length, 1);
+        }
+      },
+      (call, n) => (n === 1 ? answer(call) : ok(n)),
+    );
+  });
+}
+
+test("401: the hint says to log in again and preview again", async () => {
+  const root = plainFolder(1);
   await withBackend(
-    async (calls) => {
-      const pre = await run(root);
-      const a = run(root, { planId: pre.planId }, hostThat(RUN));
-      while (posts(calls).length === 0) await new Promise((r) => setTimeout(r, 5));
-      const b = await run(root, { planId: pre.planId }, hostThat(RUN));
-      assert.equal(b.error, "upload_in_flight", JSON.stringify(b));
-      release();
-      assert.equal((await a).ok, true);
-      assert.equal(posts(calls).length, 1);
-    },
     async () => {
-      await gate;
-      return new Response(JSON.stringify({ project: { id: 1, path: "someone/my-game" } }), { status: 200 });
+      const pre = await run(root);
+      const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+      assert.match(r.hint, /VERSE8_ACCESS_TOKEN/);
+      assert.match(r.hint, /preview again/);
     },
+    () => new Response("Unauthorized", { status: 401 }),
   );
+});
+
+test("record: an unreadable record stops a run with nothing sent and is not overwritten; one that cannot be locked stops it too", async () => {
+  const root = plainFolder(1);
+  await withBackend(async (calls) => {
+    const pre = await run(root);
+    fs.mkdirSync(path.dirname(uploadRecordPath()), { recursive: true });
+    fs.writeFileSync(uploadRecordPath(), "{ damaged");
+    const r = await run(root, { planId: pre.planId }, hostThat(RUN));
+    assert.equal(r.error, "upload_failed", JSON.stringify(r));
+    assert.equal(fs.readFileSync(uploadRecordPath(), "utf8"), "{ damaged");
+    fs.rmSync(uploadRecordPath());
+    // Another process holds the lock (a fresh lock that is not a file it can take).
+    fs.mkdirSync(`${uploadRecordPath()}.lock`);
+    const locked = await run(root, { planId: pre.planId }, hostThat(RUN));
+    assert.equal(locked.error, "upload_failed", JSON.stringify(locked));
+    assert.match(locked.hint, /locked/);
+    assert.equal(posts(calls).length, 0);
+  });
 });
 
 test("not logged in: not_logged_in, nothing read or sent", async () => {
@@ -403,4 +695,45 @@ test("tools/list: verse8_upload_project is listed without a login, its descripti
     if (saved.xdg === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = saved.xdg;
   }
+});
+
+test("tools/call: preview → planId → the host's own prompt → Run sends once; a cancel is isError with nothing sent", async () => {
+  const root = plainFolder(2);
+  clearLog();
+  await withBackend(async (calls) => {
+    let answer = { action: "cancel" };
+    const seen = [];
+    const server = createServer();
+    const client = new Client({ name: "test-host", version: "0" }, { capabilities: { elicitation: { form: {} } } });
+    client.setRequestHandler(ElicitRequestSchema, async (req) => (seen.push(req.params), answer));
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const call = async (args) => {
+        const res = await client.callTool({ name: "verse8_upload_project", arguments: args });
+        return { isError: res.isError, body: JSON.parse(res.content[0].text) };
+      };
+      const args = { sourceDir: root, title: "Wired" };
+      const pre = await call(args);
+      assert.equal(pre.isError, false);
+      const cancelled = await call({ ...args, planId: pre.body.planId });
+      assert.equal(cancelled.isError, true);
+      assert.equal(cancelled.body.error, "user_cancelled");
+      assert.equal(posts(calls).length, 0);
+      answer = RUN;
+      const done = await call({ ...args, planId: pre.body.planId });
+      assert.equal(done.isError, false, JSON.stringify(done.body));
+      assert.equal(done.body.projectPath, "someone/my-game-1");
+      assert.equal(seen.length, 2);
+      assert.equal(seen[0].message, pre.body.confirmation);
+      assert.equal(posts(calls).length, 1);
+      // Another folder's path and file names stay out of the call log that
+      // checkpoint commits carry: name and status only.
+      const logged = peekAll(process.cwd()).filter((e) => e.name === "verse8_upload_project");
+      assert.equal(logged.length, 3);
+      for (const e of logged) assert.deepEqual(Object.keys(e).sort(), ["name", "status", "timestampMs"]);
+    } finally {
+      await client.close();
+    }
+  });
 });

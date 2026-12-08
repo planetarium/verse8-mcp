@@ -774,7 +774,9 @@ function uploadProjectConfirm(p: Plan): ConfirmText {
   const st = rec(p.state);
   const n = Number(st.fileCount ?? 0);
   const size = `${(Number(st.rawBytes ?? 0) / 1024 / 1024).toFixed(1)} MB`;
-  const again = Number(rec(p.target).attempt ?? 0) > 0 ? "; an earlier upload of this folder with this title exists or may exist — see the preview" : "";
+  const again =
+    (Number(rec(p.target).attempt ?? 0) > 0 ? "; an earlier upload of these files with this title exists or may exist — see the preview" : "") +
+    (typeof st.verse8Project === "string" ? `; this folder is already a Verse8 project (${full(st.verse8Project)}) — this makes a separate copy` : "");
   return {
     question: "Upload this local folder to Verse8 as a NEW project?",
     target: `Folder: ${full(p.target.sourceDir)}`,
