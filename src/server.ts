@@ -61,6 +61,7 @@ import {
   runNewProjectStart,
 } from "./tools/newProject.js";
 import { openProjectInputSchema, runOpenProject } from "./tools/openProject.js";
+import { runUploadProject, uploadLogSummary, uploadProjectInputSchema } from "./tools/uploadProject.js";
 import { runStatus, statusInputSchema } from "./tools/status.js";
 import {
   creditShortfallNote,
@@ -182,6 +183,12 @@ const BASE_TOOLS: Tool[] = [
     inputSchema: zodToJsonSchema(openProjectInputSchema),
   },
   {
+    name: "verse8_upload_project",
+    description:
+      "Upload a LOCAL game folder (made here or brought from elsewhere, not a Verse8 project yet) as a NEW Verse8 project, like the web editor's project import. `sourceDir` = the game's own folder, `title` = the project title. A folder that is or is inside .git, .verse8, .ssh or the like, the home folder or a root is refused. Without `planId` it PREVIEWS and sends nothing: `changes`, file count, size against the 95 MB request limit, the largest files, and what is left out and why — what the folder's .gitignore files leave out (git's pattern rules, git not run; tracked files too; no .gitignore above the folder is read), and always: files with known secret names (.env*, keys, .verse8/; .npmrc only with a login (even in a URL) or client key/cert line), dependencies (node_modules), build output (dist, .next … at the top or next to package.json; build only next to package.json), history (.git), caches and links (never followed), whatever the arguments. Show `changes`, the left-out list and any `warnings` to the user. After they approve, call again with the same arguments plus that `planId`: the host asks the user in its own prompt and it uploads only if they choose Run and the files are still as previewed. Returns {projectPath, webEditor, next} — then call `next.tool` (verse8_open_project) with `next.args` to clone it and keep working in that clone; the uploaded folder is not changed. One planId creates at most one project: calling it again returns the same project (`alreadyUploaded`). A large upload can outlast the host's tool timeout; then call again with the same planId (`upload_in_flight` while it is sending). `upload_outcome_unknown`: a project may exist — have the user check the web before previewing again. `upload_too_large`: show `largest` when present, else pass the game's own folder or make it smaller. `plan_mismatch`: the files, the login or the upload record changed since the preview — preview again. `user_cancelled` / `confirm_unavailable`: nothing was sent — relay the hint, do not retry.",
+    inputSchema: zodToJsonSchema(uploadProjectInputSchema),
+  },
+  {
     name: "verse8_attach",
     description:
       "Call this when `workflow.nextTool` from verse8_bootstrap / verse8_status is 'verse8_attach' (typically: user cd'd into a freshly cloned gitlab.verse8.io repo that lacks hooks). Idempotent — safe to re-run. Installs pre-commit + commit-msg hooks, writes AGENTS.md / CLAUDE.md with the dynamic skills catalog (an existing doc keeps its own text: the marked verse8-mcp section, refreshed on every attach, is appended after a blank line or refreshed in place, an older verse8-mcp's unmarked skills list is replaced by it (text it cannot recognise is kept or left alone), and a missing one is created as a copy of the other when that one could be updated — except that a CLAUDE.md that only imports @AGENTS.md is left as is and a missing AGENTS.md then gets the template; relay `installed.agentsDocWarning`), copies each bundled skill to `<projectDir>/.claude/skills/<name>/SKILL.md` (hash-fingerprinted so user edits survive re-attach), and ensures .verse8/project.json exists. Optional flags: `overwriteAgentsDoc`, `overwriteAllSkills`, `pruneOrphanedSkills` (deletes only our unedited SKILL.md of skills no longer bundled; other files in the folder stay), `overwriteEnv`. After attach, re-call verse8_bootstrap to confirm `nextAction === 'ready'` before implementing anything.",
@@ -274,10 +281,24 @@ export const CREDITS_TOOL: Tool = {
 };
 
 /**
- * Tools whose result is about the account rather than the project (balance,
- * charges across every project): the call log keeps only name and status.
+ * Tools whose call is not about the project the call log belongs to: the
+ * account (balance, charges across every project), or another local folder
+ * (verse8_upload_project: its path, file and left-out names). The call log,
+ * which ends up in pushed checkpoint commit messages, keeps no input or
+ * output of them: only name and status, and for verse8_upload_project its
+ * stage and error code (uploadLogSummary).
  */
-const ACCOUNT_PRIVATE_TOOLS = new Set(["verse8_credits"]);
+const ACCOUNT_PRIVATE_TOOLS = new Set(["verse8_credits", "verse8_upload_project"]);
+
+/** The JSON of a tool result's first text part, or null. */
+function parsedText(content: unknown): unknown {
+  const first = Array.isArray(content) ? content.find((c) => c && typeof (c as { text?: unknown }).text === "string") : undefined;
+  try {
+    return first ? JSON.parse((first as { text: string }).text) : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Lines appended to proxied results that quote the account balance; never logged. */
 const ACCOUNT_NOTES = new WeakSet<object>();
@@ -486,6 +507,14 @@ export function createServer(): Server {
         );
         // Cloned + attached, same as new_project_confirm.
         if (result.ok) notifyToolListChanged();
+        return { content: jsonContent(result), isError: !result.ok };
+      }
+
+      if (name === "verse8_upload_project") {
+        const parsed = uploadProjectInputSchema.parse(args ?? {});
+        const result = await dispatchTool(name, () =>
+          runUploadProject(parsed, cwd, confirmHostFor(extra.signal)),
+        );
         return { content: jsonContent(result), isError: !result.ok };
       }
 
@@ -847,7 +876,11 @@ export function createServer(): Server {
           projectDir: proxiedLogProjectDir ?? argProjectDir ?? cwd,
           name,
           status: (result as any)?.isError ? "error" : "completed",
-          ...(ACCOUNT_PRIVATE_TOOLS.has(name) ? {} : { input: args, output: compactOutput }),
+          ...(name === "verse8_upload_project"
+            ? { output: uploadLogSummary(parsedText((result as any)?.content)) }
+            : ACCOUNT_PRIVATE_TOOLS.has(name)
+              ? {}
+              : { input: args, output: compactOutput }),
           timestampMs: Date.now(),
         });
       } catch {

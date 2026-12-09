@@ -719,7 +719,7 @@ function gitEntries(out: string, from: "index" | "tree"): Map<string, { mode: st
  * This is a forecast for the early stop and for `dryRun`. The upload step
  * checks the checkout itself before the CLI runs.
  */
-// INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 export function filesAsCommitted(cwd: string, files?: string[]): Record<string, CommittedFile> {
   const names = [ENV_FILE, LOCK_FILE, DEPLOYED_FILE];
   const committed: Record<string, CommittedFile> = {};
@@ -878,7 +878,7 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
   // The checkout's `.deployed` is never read through a link (git may track
   // one, or install / build may make one): unread here, and the upload step
   // is then refused before it runs.
-  // INV-18: .deployed is a regular file before a deploy rewrites it
+  // INV-19: .deployed is a regular file before a deploy rewrites it
   let deployedBefore: string | null = null;
   try {
     deployedBefore = readDeployedFile(buildDir);
@@ -894,7 +894,7 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
       // read or copied then. This runs after the upload step, so the error
       // says what was skipped and carries no "re-run" advice (the refusal
       // texts of `deployedFileProblem` are for a deploy that has not run).
-      // INV-18: .deployed is a regular file before a deploy rewrites it
+      // INV-19: .deployed is a regular file before a deploy rewrites it
       const inCheckout = deployedKind(buildDir);
       if (inCheckout) throw new Error(`.deployed in the clean checkout ${inCheckout}, so it was not read`);
       const inProject = deployedKind(projectDir);
@@ -1013,7 +1013,7 @@ export function buildDeploySteps(args: {
     command: deployCliCommand(uploadArgs),
     // verse8-mcp's own copy of the CLI, run by this node — not `npx` in the
     // project folder, which would prefer a package the project ships.
-    // INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+    // INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
     cmd: process.execPath,
     args: [deployCliScript(), ...uploadArgs],
     direct: true,

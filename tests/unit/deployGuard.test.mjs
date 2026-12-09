@@ -281,7 +281,7 @@ test("deployEndpointProblem: on an allowed host with a path, the hint says the a
   assert.match(problem, /with no path, query, fragment or user name/);
 });
 
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 test("deployedFileProblem: only an absent .deployed or a regular file with one name passes", () => {
   const dir = project();
   assert.equal(guard.deployedFileProblem(dir), null, "absent");
@@ -299,7 +299,7 @@ test("deployedFileProblem: only an absent .deployed or a regular file with one n
   assert.match(guard.deployedFileProblem(dir), /not a regular file/);
 });
 
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 linkTest('deployedFileProblem (clean checkout): the hint says to delete the tracked file itself and commit, and to list it in .gitignore', () => {
   const project_ = project();
   const checkout = tmp("verse8-deploy-guard-checkout-");
@@ -431,7 +431,7 @@ test("runPreview (with a checkpoint): the refusal comes before the checkpoint co
 // ── verse8_preview: .deployed ────────────────────────────────────────────
 
 for (const [name, run] of PREVIEWS) {
-  // INV-18: .deployed is a regular file before a deploy rewrites it
+  // INV-19: .deployed is a regular file before a deploy rewrites it
   linkTest(`runPreview (${name}): a .deployed link stops with invalid_input, and the file it points to is not rewritten`, async () => {
     const dir = project();
     const outside = outsideFile();
@@ -444,7 +444,7 @@ for (const [name, run] of PREVIEWS) {
     assert.equal(fs.readFileSync(outside, "utf8"), OUTSIDE_BODY);
   });
 
-  // INV-18: .deployed is a regular file before a deploy rewrites it
+  // INV-19: .deployed is a regular file before a deploy rewrites it
   linkTest(`runPreview (${name}): a .deployed link made during the build stops before the deploy step`, async () => {
     const dir = project();
     const outside = outsideFile();
@@ -460,7 +460,7 @@ for (const [name, run] of PREVIEWS) {
   });
 }
 
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 linkTest("forgetDeployedServerHash: a link is refused, also one that stays inside the project", () => {
   const dir = project();
   const inside = path.join(dir, "notes.json");
@@ -555,7 +555,7 @@ for (const dryRun of [true, false]) {
     }
   });
 
-  // INV-18: .deployed is a regular file before a deploy rewrites it
+  // INV-19: .deployed is a regular file before a deploy rewrites it
   linkTest(`runDeploy (dryRun: ${dryRun}): a .deployed link stops with invalid_input before the checkpoint`, async () => {
     const dir = deployableProject();
     const outside = outsideFile();
@@ -587,7 +587,7 @@ for (const buildFrom of ["workingTree", "head"]) {
     assert.equal(deployRan, false, lines.join("\n"));
   });
 
-  // INV-18: .deployed is a regular file before a deploy rewrites it
+  // INV-19: .deployed is a regular file before a deploy rewrites it
   linkTest(`runDeploy buildFrom:${buildFrom}: a .deployed link made during the build stops before the upload step, and nothing is read or written through it`, async () => {
     const dir = deployableProject();
     const outside = outsideFile();
@@ -627,7 +627,7 @@ test("runDeploy: an allowed endpoint deploys as before", async () => {
   assert.equal(deployRan, true);
 });
 
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 linkTest("createCleanCheckout syncBack: a .deployed that became a link in the project is not written through", () => {
   const dir = deployableProject();
   fs.writeFileSync(path.join(dir, ".deployed"), JSON.stringify({ "index.html": "old" }));
@@ -646,7 +646,7 @@ linkTest("createCleanCheckout syncBack: a .deployed that became a link in the pr
   }
 });
 
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 test('runDeploy buildFrom:head: a .deployed link in the commit stops before the checkpoint though the folder holds a regular file, and following the hint lets the next deploy through', async () => {
   const dir = deployableProject();
   // The commit tracks .deployed as a link; the folder holds a regular file
@@ -683,7 +683,7 @@ test('runDeploy buildFrom:head: a .deployed link in the commit stops before the 
   assert.equal(git(dir, "ls-files", ".deployed"), "", "no longer tracked");
 });
 
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 linkTest("runDeploy buildFrom:head: when the copy back is skipped after a finished upload, the warning does not ask for another deploy", async () => {
   const dir = deployableProject();
   const outside = outsideFile();
@@ -711,7 +711,7 @@ for (const [what, kind, leave] of [
   ["a link", "is a link", (outside) => `fs.rmSync(".deployed", { force: true }); fs.symlinkSync(${JSON.stringify(outside)}, ".deployed");`],
   ["a folder", "is not a regular file", () => 'fs.rmSync(".deployed", { force: true }); fs.mkdirSync(".deployed");'],
 ]) {
-  // INV-18: .deployed is a regular file before a deploy rewrites it
+  // INV-19: .deployed is a regular file before a deploy rewrites it
   linkTest(`runDeploy buildFrom:head: the upload step leaves ${what} as the checkout's .deployed → not read, and the warning does not ask for another deploy`, async () => {
     const dir = deployableProject();
     const outside = outsideFile();
@@ -741,7 +741,7 @@ function stageLink(dir, name, target) {
   git(dir, "update-index", "--add", "--cacheinfo", `120000,${sha},${name}`);
 }
 
-// INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 linkTest("deployEndpointProblem: an .env that is a link is refused whatever it leads to — an allowed file inside the project, a file outside, a missing file", () => {
   for (const target of ["inside", "outside", "missing"]) {
     const dir = project();
@@ -769,7 +769,7 @@ linkTest("deployEndpointProblem: an .env that is a link is refused whatever it l
 // process, in the parent folder) and the CLI (in the project folder) are led
 // to two different files, both inside the project.
 for (const [name, run] of PREVIEWS) {
-  // INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+  // INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
   test(
     `runPreview (${name}): an .env link through /proc/self/cwd, which shows the server an allowed file and the CLI another endpoint, stops before any step`,
     { skip: process.platform !== "linux" && "needs /proc/self/cwd" },
@@ -802,7 +802,7 @@ for (const [name, run] of PREVIEWS) {
   );
 }
 
-// INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 test("lockFileProblem: only an absent .agent8.lock or a regular file passes; a folder is refused", () => {
   const dir = project();
   assert.equal(guard.lockFileProblem(dir), null, "absent");
@@ -815,7 +815,7 @@ test("lockFileProblem: only an absent .agent8.lock or a regular file passes; a f
   assert.match(guard.deployInputProblem(dir), /\.agent8\.lock is not a regular file/);
 });
 
-// INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 linkTest("lockFileProblem: an .agent8.lock that is a link is refused whatever it leads to", () => {
   const dir = project();
   fs.writeFileSync(path.join(dir, ".agent8.lock.real"), BASE_ENV);
@@ -827,7 +827,7 @@ linkTest("lockFileProblem: an .agent8.lock that is a link is refused whatever it
 for (const [name, run] of PREVIEWS) {
   // A folder stands in for a link here, so the test also runs where links
   // cannot be made: both are "not a regular file" to the same check.
-  // INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+  // INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
   test(`runPreview (${name}): an .agent8.lock or .env that is not a regular file stops with invalid_input before any step runs`, async () => {
     for (const file of [".agent8.lock", ".env"]) {
       const dir = project();
@@ -842,7 +842,7 @@ for (const [name, run] of PREVIEWS) {
     }
   });
 
-  // INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+  // INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
   linkTest(`runPreview (${name}): an .agent8.lock link made during the build stops before the deploy step`, async () => {
     const dir = project();
     const { result, lines, deployRan } = await withFakeTools(() => run(dir), {
@@ -857,7 +857,7 @@ for (const [name, run] of PREVIEWS) {
 }
 
 for (const dryRun of [true, false]) {
-  // INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+  // INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
   test(`runDeploy (dryRun: ${dryRun}): an .agent8.lock that is not a regular file stops with invalid_input before the checkpoint`, async () => {
     const dir = deployableProject();
     const head = git(dir, "rev-parse", "HEAD");
@@ -874,7 +874,7 @@ for (const dryRun of [true, false]) {
 
 // ── buildFrom: "head" — judged by what the commit will hold ──────────────
 
-// INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 test("filesAsCommitted: a tracked file the checkpoint leaves alone is given as git has it; one it stages, or one git does not track, is left to the folder", () => {
   const dir = deployableProject(); // .env is committed; .deployed is ignored
   assert.deepEqual(Object.keys(filesAsCommitted(dir)), [".env"], "unchanged in the folder: the commit keeps git's copy");
@@ -963,7 +963,7 @@ for (const dryRun of [true, false]) {
   });
 }
 
-// INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 test("runDeploy buildFrom:head: a commit that tracks .env as a link is refused before the checkpoint, whatever the folder holds", async () => {
   const dir = deployableProject();
   git(dir, "rm", "-q", "--cached", ".env");
@@ -983,7 +983,7 @@ test("runDeploy buildFrom:head: a commit that tracks .env as a link is refused b
   assert.equal(git(dir, "rev-parse", "HEAD"), head, "nothing was committed");
 });
 
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 linkTest("createCleanCheckout: a commit that tracks .deployed as a link still gets its checkout, and the upload step's check refuses it there", () => {
   const dir = deployableProject();
   stageLink(dir, ".deployed", outsideFile());
@@ -1001,7 +1001,7 @@ linkTest("createCleanCheckout: a commit that tracks .deployed as a link still ge
 
 // ── dotenv: the parser the CLI uses ──────────────────────────────────────
 
-// INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 test("the check parses .env with the dotenv copy the deploy CLI loads, at an exact version", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   assert.match(pkg.dependencies.dotenv, /^\d+\.\d+\.\d+$/, "exact: no range");
@@ -1049,7 +1049,7 @@ function plantProjectDeployPackage(dir) {
 
 const OWN_CLI = path.join(REPO_ROOT, "node_modules", "@agent8", "deploy", "bin", "agent8.js");
 
-// INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+// INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
 test("locateDeployCli: verse8-mcp's own copy, whatever package the project folder (or the working directory) holds", () => {
   const dir = project();
   plantProjectDeployPackage(dir);
@@ -1080,7 +1080,7 @@ for (const [name, run] of PREVIEWS) {
   // no built server.js and no `.crossramp` finds nothing to upload and exits
   // before any request (bin/agent8.js of the pinned version), so this stays
   // offline; re-read that path when the pin moves.
-  // INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+  // INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
   test(`runPreview (${name}): a package named @agent8/deploy in the project's node_modules is not what runs — verse8-mcp's own copy is`, async () => {
     const dir = project();
     const marker = plantProjectDeployPackage(dir);
@@ -1109,7 +1109,7 @@ for (const [name, run] of PREVIEWS) {
 }
 
 for (const buildFrom of ["workingTree", "head"]) {
-  // INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+  // INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
   test(`runDeploy buildFrom:${buildFrom}: a package named @agent8/deploy in the project's node_modules (made by the install step too) is not what runs`, async () => {
     const dir = deployableProject();
     const marker = plantProjectDeployPackage(dir);
@@ -1130,7 +1130,7 @@ for (const buildFrom of ["workingTree", "head"]) {
   });
 }
 
-// INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+// INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
 test("deployCliProblem: a CLI that lies inside the project folder (verse8-mcp installed in the project) is refused; preview and deploy stop before any step", async () => {
   const dir = deployableProject();
   fs.mkdirSync(path.join(dir, "server"));

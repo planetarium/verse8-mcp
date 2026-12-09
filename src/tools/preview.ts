@@ -523,7 +523,7 @@ export function buildPreflightSteps(
       command: previewDeployCommand(opts.target),
       // verse8-mcp's own copy of the CLI, run by this node — not `npx` in the
       // project folder, which would prefer a package the project ships.
-      // INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+      // INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
       cmd: process.execPath,
       args: [deployCliScript(), "--preview", ...previewTargetArgs(opts.target)],
       direct: true,
@@ -545,7 +545,7 @@ export function buildPreflightSteps(
  * Throws `DeployInputError` when `.deployed` is not a regular file (a link,
  * for one), before reading it.
  */
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 export function forgetDeployedServerHash(cwd: string): boolean {
   const file = path.join(cwd, ".deployed");
   const link = deployedFileProblem(cwd);

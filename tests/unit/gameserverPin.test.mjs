@@ -98,7 +98,7 @@ test("buildPreflightSteps: VERSE8_GAMESERVER_BUILD_PIN env wins over package.jso
   );
 });
 
-// INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+// INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
 test("the deploy CLI is a dependency at one exact version, installed at that version, and not an npx pin", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   assert.match(DEPLOY_CLI_VERSION, /^\d+\.\d+\.\d+$/);

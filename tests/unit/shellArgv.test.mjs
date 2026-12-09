@@ -22,7 +22,7 @@ test("a direct step never goes through the shell, on Windows either; the other s
   assert.equal(stepUsesShell({}, "darwin"), false);
 });
 
-// INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+// INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
 test("on Windows the step that gets the login token (node + the deploy CLI's path) runs without a shell; install and build run through it", () => {
   const publish = buildDeploySteps({ installCommand: "bun update", gameserver: true, verseId: "0xabc-1", account: "0xabc", baseEnv: {}, token: "tok" });
   const previewSteps = buildPreflightSteps("bun update", true, { baseEnv: {}, token: "tok" });

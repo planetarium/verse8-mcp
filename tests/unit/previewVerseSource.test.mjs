@@ -260,7 +260,7 @@ test("AGENTS.md template: the preview notes sit after the skills catalog; the pr
   const before = AGENTS_MD_TEMPLATE.slice(0, catalog);
   assert.equal(before.includes("verseMismatch"), false);
   assert.equal(before.includes("serverOnly"), false);
-  // The deploy CLI is verse8-mcp's own copy, not an `npx` fetch (INV-19).
+  // The deploy CLI is verse8-mcp's own copy, not an `npx` fetch (INV-20).
   assert.ok(before.includes("`@agent8/deploy --preview` (the deploy CLI installed with verse8-mcp,\n   not one fetched by `npx`) so the local client has a freshly\n"));
   assert.equal(before.includes("npx -y @agent8/deploy"), false);
   // Under their own heading after the catalog: when server.js is uploaded,

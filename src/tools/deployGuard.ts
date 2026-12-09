@@ -175,7 +175,7 @@ type FileRead = { ok: true; raw: Buffer | null } | { ok: false; why: string; not
  * A regular file that cannot be read is a refusal, not "no file": the CLI
  * reads it a moment later and may well succeed.
  */
-// INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 function readEnvFile(dir: string, shown: CheckedFolder = {}): FileRead {
   const entry = entryOf(dir, ENV_FILE, shown);
   if (entry.refused) return { ok: false, why: entry.refused, notRegular: true };
@@ -266,7 +266,7 @@ export function deployEndpointProblem(dir: string, shown: CheckedFolder = {}): s
  * reads the same file to say where the upload goes: through a link the two
  * could read different files.
  */
-// INV-20: the project files the deploy CLI reads are regular files, read as the CLI reads them
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 export function lockFileProblem(dir: string, shown: CheckedFolder = {}): string | null {
   const refused = entryOf(dir, LOCK_FILE, shown).refused;
   if (refused === null) return null;
@@ -292,7 +292,7 @@ export function deployedKind(dir: string, shown: CheckedFolder = {}): string | n
  * that stays inside the project too: the CLI replaces the content with its
  * upload hashes, whatever file the name leads to.
  */
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 export function deployedFileProblem(dir: string, shown: CheckedFolder = {}): string | null {
   const kind = deployedKind(dir, shown);
   if (kind === null) return null;
@@ -330,7 +330,7 @@ export function deployedFileProblem(dir: string, shown: CheckedFolder = {}): str
  * checkout, when `dir` is one): a file under the project is the project's
  * to replace.
  */
-// INV-19: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+// INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
 export function deployCliProblem(dir: string, shown: CheckedFolder = {}): string | null {
   const cli = locateDeployCli();
   if (!cli.ok) {
@@ -384,7 +384,7 @@ export function assertDeployInputsTrusted(dir: string): void {
  * `DeployInputError` rather than read through a link (or another
  * non-regular file).
  */
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 export function readDeployedFile(dir: string, shown: CheckedFolder = {}): string | null {
   const problem = deployedFileProblem(dir, shown);
   if (problem) throw new DeployInputError(problem);
@@ -400,7 +400,7 @@ export function readDeployedFile(dir: string, shown: CheckedFolder = {}): string
  * regular file; the write itself goes through `util/projectWrite.ts`, as
  * attach writes do.
  */
-// INV-18: .deployed is a regular file before a deploy rewrites it
+// INV-19: .deployed is a regular file before a deploy rewrites it
 export function writeDeployedFile(dir: string, body: string, tool: string): void {
   const problem = deployedFileProblem(dir);
   if (problem) throw new DeployInputError(problem);
