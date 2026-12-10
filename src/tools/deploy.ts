@@ -17,9 +17,10 @@ import { rejectedTokenHint, resolveToken, type TokenWhere } from "../context/tok
 import { detectVerseProject } from "../context/verseProject.js";
 import { parseV8CommitMessage } from "../format/v8CommitMessage.js";
 import { sanitizeChildEnv } from "../util/childEnv.js";
+import { deployCliCommand } from "../util/deployCli.js";
 import { resolveAgent8Pin } from "../util/gameserverPin.js";
 import { safeErrorHint, safeHint } from "../util/redact.js";
-import { stepsUseShell, unsafeShellTokens } from "../util/shellArgv.js";
+import { stepUsesShell, unsafeShellTokens } from "../util/shellArgv.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import {
   checkpointInputSchema,
@@ -34,6 +35,18 @@ import {
 } from "./preview.js";
 import { confirmGate, isCancelledNow, isConfirmed, planId, rereadWith, runConditionOf, type ConfirmHost, type Plan, type PlanProbe } from "./creatorOps.js";
 import { uploadLocalMedia, validateLocalMedia } from "./uploadThumbnail.js";
+import {
+  DEPLOYED_FILE,
+  ENV_FILE,
+  LOCK_FILE,
+  deployCliScript,
+  deployInputProblem,
+  deployedKind,
+  readDeployedFile,
+  writeDeployedFile,
+  type CheckedFolder,
+  type CommittedFile,
+} from "./deployGuard.js";
 import type { ThemeColors } from "../api/verse8Web.js";
 import {
   readOfficialTags,
@@ -670,6 +683,75 @@ function gitOut(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
+/**
+ * Mode and object id by path, from `git ls-files -s -z` (`index`: records are
+ * `<mode> <sha> <stage>\t<path>`, unmerged entries left out) or
+ * `git ls-tree -z` (`tree`: `<mode> <type> <sha>\t<path>`).
+ */
+function gitEntries(out: string, from: "index" | "tree"): Map<string, { mode: string; sha: string }> {
+  const entries = new Map<string, { mode: string; sha: string }>();
+  for (const record of out.split("\0")) {
+    const tab = record.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, second, third] = record.slice(0, tab).split(" ");
+    if (from === "index" && third !== "0") continue;
+    entries.set(record.slice(tab + 1), { mode, sha: from === "index" ? second : third });
+  }
+  return entries;
+}
+
+/**
+ * For `buildFrom: "head"`, before the checkpoint runs: the project files the
+ * deploy CLI reads, as the commit this deploy will make (and its clean
+ * checkout) will hold them — for each one that the checkpoint leaves as git
+ * has it. A name is missing from the result when the checkout will get the
+ * folder's file instead, and the folder is then what has to be judged:
+ *
+ *   - git does not track it: the checkpoint adds the folder's file, or it is
+ *     copied into the checkout (`isLocalOnlyBuildFile`);
+ *   - git tracks it, it differs in the folder, and the checkpoint stages it
+ *     (`git add -A`, or `files` that cover it).
+ *
+ * Otherwise the commit keeps the index entry — or, for `.deployed`, HEAD's:
+ * a checkpoint never commits an added or changed `.deployed`
+ * (`unstageNeverCommitFiles`), only its deletion.
+ *
+ * This is a forecast for the early stop and for `dryRun`. The upload step
+ * checks the checkout itself before the CLI runs.
+ */
+// INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
+export function filesAsCommitted(cwd: string, files?: string[]): Record<string, CommittedFile> {
+  const names = [ENV_FILE, LOCK_FILE, DEPLOYED_FILE];
+  const committed: Record<string, CommittedFile> = {};
+  try {
+    const index = gitEntries(gitOut(cwd, ["ls-files", "-s", "-z", "--", ...names]), "index");
+    if (index.size === 0) return committed;
+    const pathspec = files && files.length > 0 ? files : ["."];
+    const restaged = new Set(gitOut(cwd, ["diff-files", "--name-only", "--relative", "-z", "--", ...pathspec]).split("\0"));
+    for (const name of names) {
+      let entry = index.get(name);
+      if (!entry) continue;
+      if (name === DEPLOYED_FILE) {
+        entry = gitEntries(gitOut(cwd, ["ls-tree", "-z", "HEAD", "--", name]), "tree").get(name);
+        if (!entry) continue;
+      } else if (restaged.has(name)) {
+        continue;
+      }
+      // A submodule entry has no blob to read; its mode alone gets it refused.
+      const body =
+        entry.mode === "160000"
+          ? Buffer.alloc(0)
+          : execFileSync("git", ["cat-file", "blob", entry.sha], { cwd, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 });
+      committed[name] = { mode: entry.mode, body };
+    }
+  } catch {
+    // Not readable from git: every file is judged as the folder has it, and
+    // again in the checkout before the upload step.
+    return {};
+  }
+  return committed;
+}
+
 /** Temp dir name prefix of a clean checkout: `<tmpdir>/verse8-deploy-head-XXXXXX/checkout`. */
 const CHECKOUT_TMP_PREFIX = "verse8-deploy-head-";
 /** Written next to the checkout: `{ pid, createdAt }` of the deploy that owns it. */
@@ -793,15 +875,33 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
     fs.copyFileSync(path.join(projectDir, entry.name), path.join(buildDir, entry.name));
     copiedIn.push(entry.name);
   }
-  const deployedBefore = readIfExists(path.join(buildDir, ".deployed"));
+  // The checkout's `.deployed` is never read through a link (git may track
+  // one, or install / build may make one): unread here, and the upload step
+  // is then refused before it runs.
+  // INV-19: .deployed is a regular file before a deploy rewrites it
+  let deployedBefore: string | null = null;
+  try {
+    deployedBefore = readDeployedFile(buildDir);
+  } catch {
+    /* refused at the upload step, with the hint for the user */
+  }
   return {
     sha,
     projectDir: buildDir,
     copiedIn,
     syncBack() {
-      const now = readIfExists(path.join(buildDir, ".deployed"));
+      // Throws when either `.deployed` is not a regular file; nothing is
+      // read or copied then. This runs after the upload step, so the error
+      // says what was skipped and carries no "re-run" advice (the refusal
+      // texts of `deployedFileProblem` are for a deploy that has not run).
+      // INV-19: .deployed is a regular file before a deploy rewrites it
+      const inCheckout = deployedKind(buildDir);
+      if (inCheckout) throw new Error(`.deployed in the clean checkout ${inCheckout}, so it was not read`);
+      const inProject = deployedKind(projectDir);
+      if (inProject) throw new Error(`${path.join(projectDir, ".deployed")} ${inProject}, so it was not written`);
+      const now = readDeployedFile(buildDir);
       if (now !== null && now !== deployedBefore) {
-        fs.writeFileSync(path.join(projectDir, ".deployed"), now);
+        writeDeployedFile(projectDir, now, "verse8_deploy");
       }
     },
     cleanup() {
@@ -824,14 +924,6 @@ export function createCleanCheckout(projectDir: string, rev = "HEAD"): CleanChec
       }
     },
   };
-}
-
-function readIfExists(p: string): string | null {
-  try {
-    return fs.readFileSync(p, "utf8");
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -884,6 +976,8 @@ interface StepSpec {
   cmd: string;
   args: string[];
   env: NodeJS.ProcessEnv;
+  /** `cmd` is an executable path, started without a shell on every platform. */
+  direct?: true;
 }
 
 export function buildDeploySteps(args: {
@@ -914,11 +1008,15 @@ export function buildDeploySteps(args: {
       env: args.baseEnv,
     });
   }
-  const deployPin = resolveAgent8Pin("deploy");
+  const uploadArgs = ["--prod", "--verse", args.verseId, "--account", args.account];
   steps.push({
-    command: `npx -y ${deployPin.nameArg} --prod --verse ${args.verseId} --account ${args.account}`,
-    cmd: "npx",
-    args: ["-y", deployPin.nameArg, "--prod", "--verse", args.verseId, "--account", args.account],
+    command: deployCliCommand(uploadArgs),
+    // verse8-mcp's own copy of the CLI, run by this node — not `npx` in the
+    // project folder, which would prefer a package the project ships.
+    // INV-20: the deploy CLI that gets the login token is verse8-mcp's own pinned copy
+    cmd: process.execPath,
+    args: [deployCliScript(), ...uploadArgs],
+    direct: true,
     // The deploy CLI authenticates uploads with V8_ACCESS_TOKEN; only this
     // step sees it (install/build run third-party code).
     env: { ...args.baseEnv, V8_ACCESS_TOKEN: args.token },
@@ -943,7 +1041,8 @@ function runStep(cwd: string, step: StepSpec, timeoutMs: number): DeployStepResu
       stdio: ["ignore", "pipe", "pipe"],
       // npx is a .cmd shim on Windows; installCommand was checked with
       // unsafeInstallCommandTokens and verseId / account with isSafeCliValue.
-      shell: stepsUseShell(),
+      // The upload step is node itself with a script path: no shell.
+      shell: stepUsesShell(step),
     });
     return { command: step.command, durationMs: Date.now() - start, exitCode: 0, stdoutTail: safeHint(tail(String(out))) };
   } catch (e) {
@@ -971,6 +1070,8 @@ function runBuildAndUpload(
   buildCwd: string,
   steps: StepSpec[],
   timeoutMs: number,
+  /** How a refusal names `buildCwd`: as the project, or as a clean checkout of it. */
+  shown: CheckedFolder = {},
 ): { ok: true; completed: DeployStepResult[] } | { ok: false; result: DeployResult } {
   const distDir = path.join(buildCwd, "dist");
   try {
@@ -982,6 +1083,23 @@ function runBuildAndUpload(
   const uploadStep = steps[steps.length - 1];
   for (const step of steps) {
     if (step === uploadStep) {
+      // The upload step gets the login token and trusts `.env`'s upload
+      // endpoint and `.deployed` in the folder it runs in (a clean checkout
+      // has the committed `.env` when it is tracked). Checked again here:
+      // install and build ran project code since the preflight check.
+      // INV-3: URL overrides are host-validated
+      const untrusted = deployInputProblem(buildCwd, shown);
+      if (untrusted) {
+        return {
+          ok: false,
+          result: fail(
+            "upload",
+            "invalid_input",
+            `${untrusted} The game files were not uploaded (the checkpoint and any cover/video upload already happened).`,
+            { stepsCompleted: completed },
+          ),
+        };
+      }
       if (!fs.existsSync(path.join(distDir, "index.html"))) {
         return {
           ok: false,
@@ -1128,6 +1246,16 @@ export async function runDeploy(
       'VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters (only letters, digits, "_", "." and "-", not leading "-").',
     );
   }
+  // The upload step hands the login token to `@agent8/deploy`, which sends
+  // it to `.env`'s VITE_AGENT8_REMOTE_URL and rewrites `.deployed`: refuse
+  // an endpoint off the allow-list and a `.deployed` link before anything
+  // is committed, uploaded or built (a dryRun reports it too). With
+  // buildFrom "head" the CLI runs in a checkout of the commit, so a file
+  // the checkpoint leaves as git has it is judged as git has it — not as
+  // the folder has it, which the CLI will never see.
+  // INV-3: URL overrides are host-validated
+  const untrustedInput = deployInputProblem(cwd, input.buildFrom === "head" ? { committed: filesAsCommitted(cwd, input.files) } : {});
+  if (untrustedInput) return fail("preflight", "invalid_input", untrustedInput);
   // `@agent8/deploy` reads `.agent8.lock` before `.env`; the upload step
   // passes the `.env` values as flags, which win over both, so the lock
   // cannot redirect a publish. Report it when the two files disagree. If the
@@ -1501,13 +1629,19 @@ export async function runDeploy(
   }
   let built: { ok: true; completed: DeployStepResult[] } | { ok: false; result: DeployResult };
   try {
-    built = runBuildAndUpload(checkout?.projectDir ?? cwd, steps, input.stepTimeoutMs);
+    built = runBuildAndUpload(checkout?.projectDir ?? cwd, steps, input.stepTimeoutMs, checkout ? { cleanCheckoutOf: cwd } : {});
   } finally {
     if (checkout) {
       try {
         checkout.syncBack();
       } catch (e) {
-        warnings.push(`could not copy .deployed back from the clean checkout: ${safeErrorHint(e)}`);
+        // Read after a deploy that went through: nothing here may tell the
+        // agent to deploy again.
+        warnings.push(
+          `could not copy .deployed back from the clean checkout: ${safeErrorHint(e)}. ` +
+            "The upload itself is not affected: only the project's record of uploaded file hashes was left as it was. " +
+            "Tell the user to delete that file before the next deploy; do not deploy again because of this warning.",
+        );
       }
       checkout.cleanup();
     }
