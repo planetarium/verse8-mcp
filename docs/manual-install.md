@@ -59,8 +59,10 @@ args = ["-y", "@verse8/mcp"]
 tool_timeout_sec = 300
 ```
 
-> `tool_timeout_sec` defaults to 60 seconds. Set it to 300, the plugin's value; a shorter one
-> can cut off asset generation (up to 180 s) and `verse8_upload_project` sending a large folder.
+> `tool_timeout_sec` defaults to 300 seconds from Codex 0.160.0 on and is shorter in older
+> versions (120 seconds in 0.140.0). Set it to 300 anyway, the plugin's value, so the limit
+> does not depend on the Codex version; a shorter one can cut off asset generation (up to 180 s)
+> and `verse8_upload_project` sending a large folder.
 
 The tool timeout also bounds how long you have to answer a confirmation prompt (deploys, visibility changes, uploads; the server waits up to 10 minutes). With the plugin that is 300 seconds: if you don't answer within 300 seconds, Codex cancels the call, the prompt is withdrawn and nothing runs. If you need longer, remove the plugin (`codex plugin remove verse8@verse8-plugins`) and add the server to `config.toml` as above with a larger `tool_timeout_sec` — 600 covers the full 10 minutes.
 
