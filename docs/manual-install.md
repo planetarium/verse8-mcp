@@ -49,7 +49,9 @@ Claude Code reads the per-tool-call timeout from `MCP_TOOL_TIMEOUT`, in millisec
 
 ### Codex
 
-`~/.codex/config.toml`:
+The Codex plugin (`codex plugin marketplace add planetarium/verse8-mcp`, then `codex plugin add verse8@verse8-plugins`) declares `tool_timeout_sec = 300` for its `verse8` server, so nothing needs editing: `codex mcp get verse8 --json` shows `"tool_timeout_sec": 300.0` once it is installed (checked with Codex 0.175.0). Per-plugin settings in `config.toml` (`[plugins."verse8@verse8-plugins".mcp_servers.verse8]`) can turn the server or its tools on and off but have no timeout key. For a different timeout, remove the plugin and add the server yourself as below — a `[mcp_servers.verse8]` section in `config.toml` takes the place of the plugin's server, version pin included.
+
+Without the plugin, `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.verse8]
@@ -101,7 +103,7 @@ tool_timeout_sec = 120
 |--------|---------|----------|
 | Claude Code | `claude mcp add verse8 -- npx -y @verse8/mcp` | `~/.claude.json` (사용자) 또는 `.mcp.json` (프로젝트) |
 | Claude Desktop | — | `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) · `%APPDATA%\Claude\claude_desktop_config.json` (Windows); 편집 후 앱 재시작 |
-| Codex | `codex mcp add verse8 -- npx -y @verse8/mcp` | `~/.config/codex/config.toml` (`[mcp_servers.verse8]` 섹션) |
+| Codex | `codex mcp add verse8 -- npx -y @verse8/mcp` (or the plugin: `codex plugin add verse8@verse8-plugins` after `codex plugin marketplace add planetarium/verse8-mcp`) | `~/.config/codex/config.toml` (`[mcp_servers.verse8]` 섹션) |
 | Cursor | — | `<프로젝트>/.cursor/mcp.json` 또는 `~/.cursor/mcp.json` |
 | opencode | — | `~/.config/opencode/mcp.json` |
 | Continue (VS Code) | — | `~/.continue/config.json` → `mcpServers`; 편집 후 윈도우 새로고침 |
@@ -125,4 +127,5 @@ claude mcp add verse8 --scope project -- npx -y @verse8/mcp
 ```bash
 claude mcp remove verse8
 codex  mcp remove verse8
+codex  plugin remove verse8@verse8-plugins   # if installed as a Codex plugin
 ```

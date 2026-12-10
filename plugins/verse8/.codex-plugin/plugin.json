@@ -1,0 +1,42 @@
+{
+  "name": "verse8",
+  "version": "0.11.0",
+  "description": "Vibe-code a web game with Codex and publish it on Verse8, simply and quickly: project bootstrap, V8-format commits, local preview, asset generation, CDN uploads and one-step deploy to verse8.io.",
+  "author": {
+    "name": "Verse8",
+    "url": "https://verse8.io"
+  },
+  "homepage": "https://github.com/planetarium/verse8-mcp#readme",
+  "repository": "https://github.com/planetarium/verse8-mcp",
+  "license": "MIT",
+  "keywords": [
+    "verse8",
+    "agent8",
+    "game-dev",
+    "web-games",
+    "mcp"
+  ],
+  "mcpServers": {
+    "verse8": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@verse8/mcp@0.11.0"],
+      "tool_timeout_sec": 300
+    }
+  },
+  "hooks": {
+    "hooks": {}
+  },
+  "interface": {
+    "displayName": "Verse8",
+    "shortDescription": "Vibe-code a web game and publish it on Verse8",
+    "longDescription": "Create a web game from one chat: start a project from a template, preview it locally, generate images, sprites, audio and 3D assets, upload them to the CDN, and deploy the game to verse8.io.",
+    "developerName": "Verse8",
+    "category": "Coding",
+    "websiteURL": "https://verse8.io",
+    "defaultPrompt": [
+      "Make a small platformer game and preview it",
+      "Deploy this game to Verse8"
+    ]
+  }
+}

@@ -74,6 +74,7 @@ On every release:
    - `package.json` — `version` (`npm version x.y.z --no-git-tag-version` also updates `package-lock.json`)
    - `plugins/verse8/.claude-plugin/plugin.json` — `version` (what makes installed plugin users pick up the update)
    - `plugins/verse8/.mcp.json` — the pinned `@verse8/mcp@x.y.z` in `mcpServers.verse8.args`
+   - `plugins/verse8/.codex-plugin/plugin.json` — `version` and the pinned `@verse8/mcp@x.y.z` in `mcpServers.verse8.args` (the Codex plugin; Codex finds it through `.agents/plugins/marketplace.json`)
    - `server.json` — `version` and `packages[0].version`
 
    Not checked, but part of every release: `SERVER_INFO.version` in `src/server.ts` and a `CHANGELOG.md` entry. Confirm with `node --test tests/unit/pluginManifest.test.mjs tests/unit/serverJson.test.mjs` before publishing.
