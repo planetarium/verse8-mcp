@@ -872,6 +872,11 @@ test("deploy: the host cancelled the call during the build → no publish; the r
   assert.equal(res.error, "confirm_unavailable");
   assert.equal(res.filesLive, true);
   assert.match(res.hint, /host cancelled this tool call.*game files are already uploaded at https:\/\/agent8-games\.verse8\.io\//);
+  // The per-call timeout is MCP_TOOL_TIMEOUT (MCP_TIMEOUT is the server
+  // startup one), and Codex plugin users cannot raise the plugin's 300 s.
+  assert.match(res.hint, /Claude Code: MCP_TOOL_TIMEOUT/);
+  assert.doesNotMatch(res.hint, /MCP_TIMEOUT/);
+  assert.match(res.hint, /Codex: tool_timeout_sec.*plugin.*300.*\[mcp_servers\.verse8\]/);
   assert.deepEqual(posts, [], "no POST /v1/verse/update");
 });
 
