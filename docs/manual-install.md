@@ -35,8 +35,7 @@ CLI 헬퍼가 없거나 직접 설정 파일을 편집하고 싶을 때. 모든 
 필요 시 `VERSE8_PROXY_REQUEST_TIMEOUT_MS` 환경변수로 덮어쓸 수 있습니다.
 대부분의 경우 추가 구성 없이 그대로 사용하면 됩니다.
 
-다만 MCP 클라이언트 자체의 per-tool 호출 타임아웃이 60초로 짧은 경우가
-있으니, 이를 120초 이상으로 조정해야 합니다:
+Some services wait longer than that: asset generation (spritesheets, cinematics, audio, 3D conversion) waits up to 180 seconds, and `verse8_upload_project` sending a large folder can take minutes. The host's own per-tool-call timeout is often 60 seconds, so set it to **300 seconds**, the value the Codex plugin uses. A shorter one (120 seconds, say) can cut off asset generation and large uploads:
 
 ### Claude Code
 
@@ -45,7 +44,7 @@ claude mcp add verse8 -- npx -y @verse8/mcp
 MCP_TOOL_TIMEOUT=300000 claude
 ```
 
-Claude Code reads the per-tool-call timeout from `MCP_TOOL_TIMEOUT`, in milliseconds, when `claude` starts (`MCP_TIMEOUT` is the server *startup* timeout, not the tool-call one). Set it to 120000 (120 s) or more; 300000 (300 s) covers `verse8_upload_project` sending a large folder.
+Claude Code reads the per-tool-call timeout from `MCP_TOOL_TIMEOUT`, in milliseconds, when `claude` starts (`MCP_TIMEOUT` is the server *startup* timeout, not the tool-call one). Set it to 300000 (300 s), the same as the Codex plugin; a shorter one can cut off asset generation (up to 180 s) and `verse8_upload_project` sending a large folder.
 
 ### Codex
 
@@ -60,12 +59,14 @@ args = ["-y", "@verse8/mcp"]
 tool_timeout_sec = 300
 ```
 
-> `tool_timeout_sec` defaults to 60 seconds. Set it to 300, the plugin's value, which covers
-> `verse8_upload_project` sending a large folder; never go below 120.
+> `tool_timeout_sec` defaults to 60 seconds. Set it to 300, the plugin's value; a shorter one
+> can cut off asset generation (up to 180 s) and `verse8_upload_project` sending a large folder.
+
+The tool timeout also bounds how long you have to answer a confirmation prompt (deploys, visibility changes, uploads; the server waits up to 10 minutes). With the plugin that is 300 seconds: if you don't answer within 300 seconds, Codex cancels the call, the prompt is withdrawn and nothing runs. If you need longer, remove the plugin (`codex plugin remove verse8@verse8-plugins`) and add the server to `config.toml` as above with a larger `tool_timeout_sec` — 600 covers the full 10 minutes.
 
 ### OpenCode
 
-`opencode.json`:
+`opencode.json` in the project root, or `~/.config/opencode/opencode.json` for every project:
 
 ```json
 {
@@ -80,8 +81,9 @@ tool_timeout_sec = 300
 }
 ```
 
-> `timeout` defaults to 5000 ms. Set it to 300000 (300 s), which covers `verse8_upload_project`
-> sending a large folder; never go below 120000.
+> `timeout` defaults to 5000 ms. Set it to 300000 (300 s), the same as the Codex plugin; a
+> shorter one can cut off asset generation (up to 180 s) and `verse8_upload_project` sending a
+> large folder.
 
 ### Cursor
 
@@ -106,7 +108,7 @@ tool_timeout_sec = 300
 | Claude Desktop | — | `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) · `%APPDATA%\Claude\claude_desktop_config.json` (Windows); 편집 후 앱 재시작 |
 | Codex | `codex mcp add verse8 -- npx -y @verse8/mcp` (or the plugin: `codex plugin add verse8@verse8-plugins` after `codex plugin marketplace add planetarium/verse8-mcp`) | `~/.codex/config.toml` (`[mcp_servers.verse8]` 섹션) |
 | Cursor | — | `<프로젝트>/.cursor/mcp.json` 또는 `~/.cursor/mcp.json` |
-| opencode | — | `~/.config/opencode/mcp.json` |
+| opencode | — | `opencode.json` (project root) or `~/.config/opencode/opencode.json` (global) |
 | Continue (VS Code) | — | `~/.continue/config.json` → `mcpServers`; 편집 후 윈도우 새로고침 |
 
 stdio로 MCP를 말하는 모든 호스트가 동작합니다 — `command` / `args` MCP 서버 설정을 받는 어떤 호스트든 위 스니펫이 그대로 통합니다.

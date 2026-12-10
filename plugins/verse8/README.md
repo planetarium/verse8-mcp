@@ -11,7 +11,7 @@ Build, preview and publish [Verse8](https://verse8.io) web games from Claude. Th
 
 Then ask Claude to make a game, for example "Make a 3D platformer on Verse8". Claude signs you in with a browser code the first time (`verse8_login_start`).
 
-The same folder is also a Codex plugin. It runs the same pinned server with a 300-second tool timeout, and none of the Claude Code mod below:
+The same folder is also a Codex plugin. It runs the same pinned server with a 300-second tool timeout (so answer a confirmation prompt within 300 seconds, or nothing runs), and none of the Claude Code mod below:
 
 ```bash
 codex plugin marketplace add planetarium/verse8-mcp
