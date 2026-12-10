@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "verse8": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@verse8/mcp@0.11.0"],
+      "tool_timeout_sec": 300
+    }
+  }
+}

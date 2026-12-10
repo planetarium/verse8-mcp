@@ -1621,7 +1621,7 @@ export async function runDeploy(
     return fail(
       "publish",
       "confirm_unavailable",
-      `The host cancelled this tool call while the deploy was still running (its tool timeout is shorter than the build), so the verse record was not written. The game files are already uploaded at ${playUrl}; only the verse record was not updated. Raise the host's tool timeout for this server (Claude Code: MCP_TIMEOUT; Codex: tool_timeout_sec) and run verse8_deploy again.`,
+      `The host cancelled this tool call while the deploy was still running (its tool timeout is shorter than the build), so the verse record was not written. The game files are already uploaded at ${playUrl}; only the verse record was not updated. Raise the host's tool timeout for this server (Claude Code: MCP_TOOL_TIMEOUT, in ms, read when claude starts; Codex: tool_timeout_sec — the Codex plugin fixes it at 300 s, so for longer replace the plugin with your own [mcp_servers.verse8] in config.toml) and run verse8_deploy again.`,
       { steps: completed, playUrl, filesLive: true },
     );
   }

@@ -15,6 +15,13 @@ Claude Code, as a plugin (pins the server version and updates with the plugin):
 /plugin install verse8@verse8-plugins
 ```
 
+Codex 0.141.0 or later, as a plugin (pins the same server version and sets the tool timeout to 300 seconds):
+
+```bash
+codex plugin marketplace add planetarium/verse8-mcp
+codex plugin add verse8@verse8-plugins
+```
+
 Or add the MCP server directly:
 
 ```bash
@@ -22,12 +29,16 @@ claude mcp add verse8 -- npx -y @verse8/mcp   # Claude Code
 codex  mcp add verse8 -- npx -y @verse8/mcp   # Codex
 ```
 
-Use one of the two in Claude Code, not both — each registers a server named `verse8`. What the plugin runs, sends and stores is listed in [plugins/verse8/README.md](./plugins/verse8/README.md).
+Use one of the two on each host, not both — each registers a server named `verse8`. In Codex a `verse8` server added with `codex mcp add` takes the place of the plugin's, so run `codex mcp remove verse8` before installing the plugin. That also deletes the entry's own settings (`env`, `disabled_tools`, tool approvals), and the plugin cannot carry `env` (such as `VERSE8_ACCESS_TOKEN`) — if you need those, keep the hand-added server instead. What the plugin runs, sends and stores is listed in [plugins/verse8/README.md](./plugins/verse8/README.md).
 
-> **Timeout**: 서버 측은 기본 120초가 적용되지만, 클라이언트 측 타임아웃이
-> 짧으면(기본 60초) 응답을 못 받습니다. Codex/OpenCode 사용자는 반드시
-> [수동 설치 가이드](./docs/manual-install.md#기본-타임아웃-120초)를 따라
-> 클라이언트 타임아웃을 120초 이상으로 조정하세요.
+> **Timeout**: the server waits up to 180 seconds for some upstream services (asset
+> generation), but a host that gives up on a tool call sooner never gets the answer.
+> Codex (300 seconds by default from 0.141.0 on; the plugin sets the same) and Claude Code
+> (about 28 hours by default) need no change unless you lowered their timeout — if you did,
+> raise it back to at least 300 seconds. OpenCode 1.x needs `"timeout": 300000`; OpenCode
+> 2.x (12 hours by default) needs no `timeout`, since a number there also caps the run — see the
+> [manual install guide](./docs/manual-install.md#기본-타임아웃-120초). A shorter timeout can cut
+> off asset generation and large uploads.
 
 **2. Use it:**
 
@@ -129,7 +140,7 @@ Today the user-confirmation actions are:
 - `verse8_verse` — `comment_delete`: a deleted comment cannot be restored and counts against the commenter. The prompt shows the commenter and the comment's text.
 - `verse8_deploy` — a deploy that widens who can see the game, by the same rule as the update above: a first deploy unless you pass `visibility: "Private"` (a first deploy is Public by default), and an update whose `visibility` moves towards Public. It has no `planId`: the `dryRun` says `runCondition: user_confirm` and shows the text, and the real run asks you before it commits, builds or uploads anything. An update that keeps the visibility is not asked.
 - `verse8_git_tokens` — `revoke_all`: revokes every Git access token of the project at once, so every folder cloned with them, on any machine, stops being able to push or pull, and a revoked token cannot be restored. Any CI job or automation that uses one of these tokens stops too — and since the backend revokes every active token with repository read and write, that includes a token you made by hand. The prompt names the project and each token (name, created, expires). To keep working afterwards, clone the project again with `verse8_open_project` into another folder and carry over anything not pushed (`verse8_attach` on the old folder does not replace the revoked token in its origin URL).
-- `verse8_upload_project` — uploading a local folder as a new project: the agent picks the folder, its files leave this machine, and the project cannot be removed from here. The prompt names the folder, the title, the number of files and their size, earlier uploads of the same folder and title, and whether the folder already is (or is inside) a Verse8 project. Right before the request goes out the run is claimed in `${XDG_CONFIG_HOME:-~/.config}/verse8/uploads.json`, so the same `planId` never creates a second project: a repeat returns the project it made, a call made while it is still sending gets `upload_in_flight`, and when the outcome is unknown (the connection dropped, the server failed after creating the project) it is refused, and a fresh preview says so and needs your confirmation again. After logging in again, preview again: a `planId` belongs to one login (earlier uploads of the folder are still shown). Sending a large folder can take minutes, longer than the hosts' default tool timeout of 60 seconds; raise it to 300 seconds or more (Claude Code: start it with `MCP_TOOL_TIMEOUT=300000`, in milliseconds; Codex: `tool_timeout_sec = 300` in the server's section), or call again with the same `planId` when the call times out. Without elicitation, use the web editor's project import (ZIP).
+- `verse8_upload_project` — uploading a local folder as a new project: the agent picks the folder, its files leave this machine, and the project cannot be removed from here. The prompt names the folder, the title, the number of files and their size, earlier uploads of the same folder and title, and whether the folder already is (or is inside) a Verse8 project. Right before the request goes out the run is claimed in `${XDG_CONFIG_HOME:-~/.config}/verse8/uploads.json`, so the same `planId` never creates a second project: a repeat returns the project it made, a call made while it is still sending gets `upload_in_flight`, and when the outcome is unknown (the connection dropped, the server failed after creating the project) it is refused, and a fresh preview says so and needs your confirmation again. After logging in again, preview again: a `planId` belongs to one login (earlier uploads of the folder are still shown). Sending a large folder can take minutes, longer than a short host tool timeout; keep it at 300 seconds or more (Claude Code's default is about 28 hours — only if you lowered `MCP_TOOL_TIMEOUT`, raise it to 300000 or more; Codex: 300 seconds by default from 0.141.0 on, or `tool_timeout_sec = 300` in the server's section; OpenCode 1.x: `timeout` 300000; OpenCode 2.x: leave `timeout` out), or call again with the same `planId` when the call times out. Without elicitation, use the web editor's project import (ZIP).
 
 Left at preview on purpose: answering a buyer's dispute (`verse8_vxshop` `dispute`) sends the buyer a message — it moves no money and changes nothing public — pinning a comment (`comment_pin`) is undone by unpinning, and revoking one Git access token (`verse8_git_tokens` `revoke`) cuts off only the folders cloned with the token you picked from the list — and any CI job or automation that uses that token.
 
@@ -141,7 +152,7 @@ The same holds across the waits inside a run. A deploy builds and uploads for mi
 
 - **Hosts without elicitation.** A host that does not declare form elicitation when it connects cannot show the prompt: the action returns `confirm_unavailable`, changes nothing, and says where to do the same on the web: the game's own creator page, `https://create.verse8.io/creations/<verseId>` — the "VX Shop" tab for shop items, the "Visibility" select on the "General" tab for visibility (for a deploy: deploy without widening it, then widen it there). On the "VX Shop" tab a new item is made with "Add New Item", and an existing one is changed in its edit dialog — not with the on/off switch: the switch sends no purchase limits, and the server then removes the item's limits. An archived item has only Restore there (switch on "Include Archived"); Restore removes the limits the same way, so the restored item sells **without limits** until you set them again in its edit dialog. The edit dialog also saves the stock it read when it was opened, so units sold while it is open come back. If the limits or the stock must hold exactly, do it from a host that can show the confirmation prompt instead of on the web. A comment is deleted on the game's own page (`https://verse8.io/<verseId>`): open the comments and press the trash button next to the comment. Non-interactive runs (`claude -p`, the Agent SDK) cancel the prompt by themselves and get `user_cancelled`.
 - **Hooks that answer for you.** If you configure your host to answer elicitations automatically — for example a Claude Code `Elicitation` hook that returns `accept` — the server receives the same answer as if you had chosen `Run` and cannot tell the two apart. Do not auto-accept prompts from this server unless you mean every such action to run unasked.
-- **Timeouts.** The tool call waits for your answer for up to 10 minutes. If the host cancels the tool call first (a tool timeout shorter than the time you take to answer — Codex `tool_timeout_sec` defaults to 60 seconds), the prompt is withdrawn and an answer given afterwards is not used: nothing runs. Raise the host's tool timeout for this server if you need longer. A host that gives up on a call without sending the MCP cancellation cannot be detected.
+- **Timeouts.** The tool call waits for your answer for up to 10 minutes. If the host cancels the tool call first (a host whose tool timer keeps running while the prompt is open, with a timeout shorter than the time you take to answer), the prompt is withdrawn and an answer given afterwards is not used: nothing runs. Raise the host's tool timeout for this server if you need longer. Codex pauses its tool timer while the prompt is open (seen on 0.175.0), so with Codex — plugin or not — you have the server's full 10 minutes. A host that gives up on a call without sending the MCP cancellation cannot be detected.
 
 ---
 

@@ -74,11 +74,13 @@ On every release:
    - `package.json` — `version` (`npm version x.y.z --no-git-tag-version` also updates `package-lock.json`)
    - `plugins/verse8/.claude-plugin/plugin.json` — `version` (what makes installed plugin users pick up the update)
    - `plugins/verse8/.mcp.json` — the pinned `@verse8/mcp@x.y.z` in `mcpServers.verse8.args`
+   - `plugins/verse8/.codex-plugin/plugin.json` — `version` (the Codex plugin; Codex finds it through `.agents/plugins/marketplace.json`)
+   - `plugins/verse8/.codex-plugin/mcp.json` — the pinned `@verse8/mcp@x.y.z` in `mcpServers.verse8.args`
    - `server.json` — `version` and `packages[0].version`
 
    Not checked, but part of every release: `SERVER_INFO.version` in `src/server.ts` and a `CHANGELOG.md` entry. Confirm with `node --test tests/unit/pluginManifest.test.mjs tests/unit/serverJson.test.mjs` before publishing.
-2. `npm publish` — runs `prepublishOnly` (build, `scripts/prepublish-guard.sh`, the two tests above). The registry checks that the published package carries `mcpName`.
-3. Once `npm view @verse8/mcp@x.y.z mcpName` prints `io.github.planetarium/verse8-mcp`, run the **MCP Registry** workflow from the Actions tab (workflow_dispatch, on `main`). It runs only on dispatch: pushing a `v*` tag does not publish to the registry. It signs in with GitHub OIDC, which grants the `io.github.planetarium/*` namespace, and publishes `server.json`.
+2. `npm publish` from the release branch, **before** merging it — runs `prepublishOnly` (build, `scripts/prepublish-guard.sh`, the two tests above). The registry checks that the published package carries `mcpName`. Merge the release PR only once `npm view @verse8/mcp@x.y.z version` answers. Both plugins launch the pin on `main`, and Codex refreshes git marketplaces on its own: a pin merged before its package is on npm leaves every plugin user without a server until it is published.
+3. After the release PR is merged — the workflow publishes the `server.json` on `main` — and once `npm view @verse8/mcp@x.y.z mcpName` prints `io.github.planetarium/verse8-mcp`, run the **MCP Registry** workflow from the Actions tab (workflow_dispatch, on `main`). It runs only on dispatch: pushing a `v*` tag does not publish to the registry. It signs in with GitHub OIDC, which grants the `io.github.planetarium/*` namespace, and publishes `server.json`.
 
 The workflow downloads a pinned `mcp-publisher` and checks its SHA-256 before running it. To upgrade, change `MCP_PUBLISHER_VERSION` and `MCP_PUBLISHER_SHA256` together, taking the hash of `mcp-publisher_linux_amd64.tar.gz` from that release's `registry_<version>_checksums.txt`.
 
