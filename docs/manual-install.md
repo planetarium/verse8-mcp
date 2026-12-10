@@ -57,11 +57,11 @@ Without the plugin, `~/.codex/config.toml`:
 [mcp_servers.verse8]
 command = "npx"
 args = ["-y", "@verse8/mcp"]
-tool_timeout_sec = 120
+tool_timeout_sec = 300
 ```
 
-> `tool_timeout_sec` 기본값이 60초이므로, 클라이언트가 60초에 끊지 않도록
-> 반드시 120으로 설정하세요.
+> `tool_timeout_sec` defaults to 60 seconds. Set it to 300, the plugin's value, which covers
+> `verse8_upload_project` sending a large folder; never go below 120.
 
 ### OpenCode
 
@@ -74,13 +74,14 @@ tool_timeout_sec = 120
     "verse8": {
       "type": "local",
       "command": ["npx", "-y", "@verse8/mcp"],
-      "timeout": 120000
+      "timeout": 300000
     }
   }
 }
 ```
 
-> `timeout` 기본값이 5000ms이므로, 반드시 120000으로 설정하세요.
+> `timeout` defaults to 5000 ms. Set it to 300000 (300 s), which covers `verse8_upload_project`
+> sending a large folder; never go below 120000.
 
 ### Cursor
 
@@ -103,7 +104,7 @@ tool_timeout_sec = 120
 |--------|---------|----------|
 | Claude Code | `claude mcp add verse8 -- npx -y @verse8/mcp` | `~/.claude.json` (사용자) 또는 `.mcp.json` (프로젝트) |
 | Claude Desktop | — | `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) · `%APPDATA%\Claude\claude_desktop_config.json` (Windows); 편집 후 앱 재시작 |
-| Codex | `codex mcp add verse8 -- npx -y @verse8/mcp` (or the plugin: `codex plugin add verse8@verse8-plugins` after `codex plugin marketplace add planetarium/verse8-mcp`) | `~/.config/codex/config.toml` (`[mcp_servers.verse8]` 섹션) |
+| Codex | `codex mcp add verse8 -- npx -y @verse8/mcp` (or the plugin: `codex plugin add verse8@verse8-plugins` after `codex plugin marketplace add planetarium/verse8-mcp`) | `~/.codex/config.toml` (`[mcp_servers.verse8]` 섹션) |
 | Cursor | — | `<프로젝트>/.cursor/mcp.json` 또는 `~/.cursor/mcp.json` |
 | opencode | — | `~/.config/opencode/mcp.json` |
 | Continue (VS Code) | — | `~/.continue/config.json` → `mcpServers`; 편집 후 윈도우 새로고침 |

@@ -31,11 +31,12 @@ codex  mcp add verse8 -- npx -y @verse8/mcp   # Codex
 
 Use one of the two on each host, not both — each registers a server named `verse8`. In Codex a `verse8` server added with `codex mcp add` takes the place of the plugin's, so run `codex mcp remove verse8` before installing the plugin. What the plugin runs, sends and stores is listed in [plugins/verse8/README.md](./plugins/verse8/README.md).
 
-> **Timeout**: 서버 측은 기본 120초가 적용되지만, 클라이언트 측 타임아웃이
-> 짧으면(기본 60초) 응답을 못 받습니다. Codex/OpenCode 사용자는 반드시
-> [수동 설치 가이드](./docs/manual-install.md#기본-타임아웃-120초)를 따라
-> 클라이언트 타임아웃을 120초 이상으로 조정하세요.
-> The Codex plugin already sets `tool_timeout_sec = 300`; only `codex mcp add` needs it set by hand.
+> **Timeout**: the server waits up to 120 seconds for its upstream services, but a host
+> that gives up on a tool call sooner (Codex defaults to 60 seconds) never gets the answer.
+> If you installed the Codex plugin, there is nothing to change: it already sets
+> `tool_timeout_sec = 300`. If you added the server yourself (`codex mcp add`, OpenCode),
+> raise the host's tool timeout to 300 seconds (at least 120) as the
+> [manual install guide](./docs/manual-install.md#기본-타임아웃-120초) shows.
 
 **2. Use it:**
 
