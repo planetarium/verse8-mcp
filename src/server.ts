@@ -402,9 +402,9 @@ export function createServer(): Server {
       tools.push({
         name: "verse8_ip_assets",
         description: (v1
-          ? "Use the Verse8 A2A 1.0 asset library. Set pool to the library IP ID. Use message/send with text or tasks/get and tasks/cancel with taskId."
+          ? "Use the Verse8 A2A 1.0 asset library. Set pool to the library IP ID. Use message/send with text or tasks/get and tasks/cancel with taskId. For a follow-up after completion, reuse contextId and omit taskId."
           : "Invoke an authorized native A2A IP asset pool using your Verse8 login. Requires operator-configured VERSE8_TOKEN_EXCHANGE_URL and VERSE8_A2A_BASE_URL. Methods: message/send or message/stream with text; tasks/get, tasks/cancel or tasks/resubscribe with taskId.") +
-          " Preserve returned taskId/contextId for continuation and messageId for correlation. Inline files are saved under projectDir/.verse8/ip-assets; provider URLs are never fetched. message/send requests early acknowledgement. Use tasks/get for pending assets. On interruption without a taskId, keep the messageId for operator lookup. Never automatically resend a message.",
+          " Keep taskId for lookup, contextId for follow-ups and messageId for correlation. Inline files are saved under projectDir/.verse8/ip-assets; provider URLs are never fetched. message/send requests early acknowledgement. Use tasks/get for pending assets. On interruption without a taskId, keep the messageId for operator lookup. Never automatically resend a message.",
         inputSchema: zodToJsonSchema(v1 ? v1IpAssetsInputSchema : ipAssetsInputSchema),
       });
       tools.push(CHECKPOINT_TOOL);

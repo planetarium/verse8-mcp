@@ -53,6 +53,11 @@ export async function invokeA2A(pool: string, method: A2AMethod, params: Record<
     if (!isRecord(envelope) || envelope.jsonrpc !== "2.0" || envelope.id !== requestId) throw new IpAssetError("a2a_invalid_response", true);
     if (envelope.error !== undefined) {
       const error = envelope.error;
+      // The library rejects a send to an existing task with UnsupportedOperationError.
+      if (v1 && method === "message/send" && isRecord(params.message) && params.message.taskId &&
+          isRecord(error) && error.code === -32004) {
+        throw new IpAssetError("a2a_task_not_accepting_messages", true);
+      }
       if (!v1 && method.startsWith("message/") && isRecord(error) && error.code === -32050 && isRecord(error.data)) {
         const { outcome, taskId } = error.data;
         if (typeof outcome === "string" && dispatchOutcomes.has(outcome)) {

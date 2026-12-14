@@ -435,6 +435,7 @@ test('1.0 discovery lists only library operations and 0.3 keeps streaming', asyn
  const v1 = await tool();
  assert.deepEqual(v1.inputSchema.properties.method.enum,['message/send','tasks/get','tasks/cancel']);
  assert.doesNotMatch(v1.description,/stream|resubscribe/);
+ assert.match(v1.description,/reuse contextId and omit taskId/);
 });
 
 test('1.0 never retries a lost send or accepts a receipt for a different context', async () => {
@@ -453,4 +454,20 @@ test('1.0 never retries a lost send or accepts a receipt for a different context
  const result = await runIpAssets({...libraryInput, contextId:'unrelated'}, dir);
  assert.equal(result.error,'a2a_invalid_response');
  assert.equal(result.contextId,'unrelated');
+});
+
+test('1.0 explains how to follow up when a task cannot accept another message', async () => {
+ useLibrary();
+ let sends = 0;
+ globalThis.fetch = async (url, init) => {
+  if (url === exchangeUrl) return token('a2a:message.send');
+  sends++;
+  return Response.json({jsonrpc:'2.0', id:JSON.parse(init.body).id, error:{code:-32004, message:'private detail'}});
+ };
+ const result = await runIpAssets({...libraryInput, taskId:'finished', contextId:'ctx'}, dir);
+ assert.equal(result.error,'a2a_task_not_accepting_messages');
+ assert.equal(result.contextId,'ctx');
+ assert.match(result.hint,/reuse contextId and omit taskId/);
+ assert.doesNotMatch(JSON.stringify(result),/private detail/);
+ assert.equal(sends,1);
 });

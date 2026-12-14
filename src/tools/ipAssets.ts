@@ -192,6 +192,8 @@ export async function runIpAssets(input: Input, cwd = process.cwd()) {
       : "Keep the messageId and pool for operator dispatch lookup. The message may have executed. Do not automatically resend it.";
     if (error === "artifact_write_failed" || error === "artifact_invalid") {
       hint = "Check the artifact data and local output directory before retrieving the task again.";
+    } else if (error === "a2a_task_not_accepting_messages") {
+      hint = "The task cannot accept another message. For a follow-up, reuse contextId and omit taskId. Do not automatically resend.";
     } else if (error === "a2a_streaming_unsupported") {
       hint = "Use message/send and poll with tasks/get for the A2A 1.0 library.";
     } else if (error === "a2a_invalid_version") {

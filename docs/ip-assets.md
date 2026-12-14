@@ -84,10 +84,11 @@ After `verse8_login_start` and `verse8_login_complete`, a 0.3 router can also st
 `configuration.blocking` is `false`). A working task can return with an empty file
 list. Use `tasks/get` with the same login, pool and public task ID to retrieve
 the completed files. Preserve the returned `messageId`, `taskId`
-and `contextId`. To send a follow-up, supply the existing `taskId`/`contextId`
-with new text. A new message gets a new message ID unless one was explicitly
-supplied. For `tasks/get`, `tasks/cancel` or `tasks/resubscribe`, supply `pool`
-and `taskId`; omit message-specific fields.
+and `contextId`. A new message gets a new message ID unless one was explicitly
+supplied. On a 0.3 router, supply the existing `taskId` and `contextId` to
+continue a task. For the 1.0 library, reuse only `contextId` after completion.
+For `tasks/get`, `tasks/cancel` or 0.3 `tasks/resubscribe`, supply `pool`
+and `taskId` and omit message-specific fields.
 
 Streaming is consumed within the MCP call (up to 120 seconds), not relayed as
 MCP notifications. On interruption, the result preserves any observed task ID
