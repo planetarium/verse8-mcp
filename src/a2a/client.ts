@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { clearExchangeTokenCache, exchangeToken } from "../auth/tokenExchange.js";
 import { configuredEndpoint, IpAssetError, isRecord, readBody } from "../util/ipAssetHttp.js";
+import { IP_ID, v1Method, v1Result } from "./v1.js";
 
 export const A2A_SCOPES = {
   "message/send": "a2a:message.send",
@@ -10,6 +11,10 @@ export const A2A_SCOPES = {
   "tasks/resubscribe": "a2a:task.resubscribe",
 } as const;
 export type A2AMethod = keyof typeof A2A_SCOPES;
+export function a2aVersion(): string {
+  return process.env.VERSE8_A2A_VERSION ?? "0.3";
+}
+
 const dispatchOutcomes = new Set(["dispatching", "accepted", "responded", "rejected", "unknown"]);
 
 export class DuplicateMessageError extends IpAssetError {
@@ -27,6 +32,17 @@ export async function invokeA2A(pool: string, method: A2AMethod, params: Record<
   if (!/^[a-z0-9][a-z0-9_-]{0,127}$/.test(pool)) throw new IpAssetError("invalid_input");
   const base = configuredEndpoint("VERSE8_A2A_BASE_URL").replace(/\/$/, "");
   const resource = `${base}/${encodeURIComponent(pool)}`;
+  const version = a2aVersion();
+  if (version !== "0.3" && version !== "1.0") throw new IpAssetError("a2a_invalid_version");
+  const v1 = version === "1.0";
+  const rpcMethod = v1 ? v1Method(method) : method;
+  if (v1) {
+    if (!IP_ID.test(pool)) throw new IpAssetError("invalid_input");
+    // The library exchange can return the original Verse8 bearer.
+    if (new URL(configuredEndpoint("VERSE8_TOKEN_EXCHANGE_URL")).origin !== new URL(base).origin) {
+      throw new IpAssetError("a2a_origin_mismatch");
+    }
+  }
   const token = await exchangeToken(resource, A2A_SCOPES[method], source);
   const requestId = randomUUID();
   const results: Record<string, unknown>[] = [];
@@ -37,7 +53,7 @@ export async function invokeA2A(pool: string, method: A2AMethod, params: Record<
     if (!isRecord(envelope) || envelope.jsonrpc !== "2.0" || envelope.id !== requestId) throw new IpAssetError("a2a_invalid_response", true);
     if (envelope.error !== undefined) {
       const error = envelope.error;
-      if (method.startsWith("message/") && isRecord(error) && error.code === -32050 && isRecord(error.data)) {
+      if (!v1 && method.startsWith("message/") && isRecord(error) && error.code === -32050 && isRecord(error.data)) {
         const { outcome, taskId } = error.data;
         if (typeof outcome === "string" && dispatchOutcomes.has(outcome)) {
           // Limit IDs copied from error data to UUID-shaped strings.
@@ -48,15 +64,17 @@ export async function invokeA2A(pool: string, method: A2AMethod, params: Record<
       }
       throw new IpAssetError("a2a_request_failed", true);
     }
-    if (errorOnly || !isRecord(envelope.result) || !["task", "message", "status-update", "artifact-update"].includes(String(envelope.result.kind))) throw new IpAssetError("a2a_invalid_response", true);
-    results.push(envelope.result);
-    onResult?.(envelope.result);
+    if (errorOnly || !isRecord(envelope.result)) throw new IpAssetError("a2a_invalid_response", true);
+    const result = v1 ? v1Result(method, envelope.result, params) : envelope.result;
+    if (!["task", "message", "status-update", "artifact-update"].includes(String(result.kind))) throw new IpAssetError("a2a_invalid_response", true);
+    results.push(result);
+    onResult?.(result);
   };
   try {
-    const response = await fetch(resource, {
+    const response = await fetch(v1 ? `${resource}/v1` : resource, {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(120_000),
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "A2A-Version": "0.3" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }),
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "A2A-Version": version },
+      body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method: rpcMethod, params }),
     });
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) clearExchangeTokenCache();
