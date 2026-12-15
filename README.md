@@ -176,6 +176,40 @@ Then:
 
 ---
 
+## Working on this repo
+
+### Install from source
+
+Node 18.17 or later (CI uses Node 22):
+
+```bash
+git clone https://github.com/planetarium/verse8-mcp.git && cd verse8-mcp
+npm ci
+npm run build
+npm run test:unit                   # npm test also runs the smoke suite, which needs GNU timeout
+```
+
+Point a host at your build with `node /path/to/verse8-mcp/dist/index.js` in place of `npx -y @verse8/mcp`. The checks CI runs are listed in [AGENTS.md](./AGENTS.md#checks).
+
+### Environment variables
+
+Building, testing and releasing need none. The server reads its settings from the environment its host starts it with ([docs/environment.md](./docs/environment.md)); it does not load a `.env` file. `.env.example` lists the two optional IP-asset endpoints (see "IP asset pools" below).
+
+The maintainer secret `AGENT8_SKILLS_SYNC_TOKEN` (used by the "Sync agent8-skills" workflow) is kept in 1Password, Verse8 vault, item `verse8-mcp/.env`. Members of that vault fetch it with `op inject -i .env.1password -o .env`. `.env` is git-ignored; never commit or paste the value.
+
+### Releasing
+
+A release publishes a new `@verse8/mcp` version to npm. There is no staging. In short:
+
+1. Open a release PR from a `release/x.y.z` branch. It bumps the version everywhere it is pinned and adds a `CHANGELOG.md` entry.
+2. Run the **Release to npm** workflow on that branch. Run it once with `dry_run` as a rehearsal, then for real. It publishes through npm Trusted Publishing, without a personal npm login. Until an npm owner sets that up, an owner publishes by hand.
+3. Merge the release PR only once npm serves the new version, because the plugins on `main` pin it. Then run the **MCP Registry** workflow.
+4. Start the published version in an empty folder and check that it reports the new version.
+
+Publishing cannot be undone, and merging alone never publishes. The full procedure, which an agent follows when asked to "deploy" this repo, is in [AGENTS.md › Deploying](./AGENTS.md#deploying-배포-시키기). The details are in [docs/development.md › Releasing](./docs/development.md#releasing).
+
+---
+
 ## More
 
 - Environment variables → [docs/environment.md](./docs/environment.md)

@@ -64,9 +64,13 @@ bash scripts/prepublish-guard.sh
 
 `npm publish` 시 `prepublishOnly` 스크립트로 자동 실행됩니다. AC-SECURITY-2 강제 — 타볼이 secret-shape 문자열이나 sourcemap을 운반하지 않음.
 
-## MCP Registry
+It also refuses a tarball with CRLF line endings. A Windows clone with `core.autocrlf=true` used to check every file out CRLF, and the shipped `hooks/` scripts then failed on macOS/Linux (`/bin/sh^M: bad interpreter`). `.gitattributes` now checks text files out with LF everywhere. A clone made before it keeps its CRLF files until they are checked out again, so publish from a fresh clone.
 
-The server is listed on the official MCP Registry (registry.modelcontextprotocol.io) as `io.github.planetarium/verse8-mcp`, from `server.json`.
+## Releasing
+
+A release is a new `@verse8/mcp` version on npm. The step-by-step procedure an agent follows when asked to deploy, including when to ask the user, is in [AGENTS.md › Deploying](../AGENTS.md#deploying-배포-시키기). This section covers the parts it relies on.
+
+The server is also listed on the official MCP Registry (registry.modelcontextprotocol.io) as `io.github.planetarium/verse8-mcp`, from `server.json`.
 
 On every release:
 
@@ -79,10 +83,28 @@ On every release:
    - `server.json` — `version` and `packages[0].version`
 
    Not checked, but part of every release: `SERVER_INFO.version` in `src/server.ts` and a `CHANGELOG.md` entry. Confirm with `node --test tests/unit/pluginManifest.test.mjs tests/unit/serverJson.test.mjs` before publishing.
-2. `npm publish` from the release branch, **before** merging it — runs `prepublishOnly` (build, `scripts/prepublish-guard.sh`, the two tests above). The registry checks that the published package carries `mcpName`. Merge the release PR only once `npm view @verse8/mcp@x.y.z version` answers. Both plugins launch the pin on `main`, and Codex refreshes git marketplaces on its own: a pin merged before its package is on npm leaves every plugin user without a server until it is published.
+2. Publish from the release branch, **before** merging it: run the **Release to npm** workflow (`.github/workflows/release.yml`) on that branch — `gh workflow run release.yml --ref release/x.y.z -f version=x.y.z`, with `-f dry_run=true` for a rehearsal that publishes nothing. It runs the unit tests and both gates, then `npm publish`, whose `prepublishOnly` runs the build, `scripts/prepublish-guard.sh` and the two tests above. It signs in to npm with GitHub OIDC (npm Trusted Publishing). That works only once an npm owner has registered the workflow ([AGENTS.md › One-time setup](../AGENTS.md#one-time-setup-npm-owner)); until then an owner publishes by hand (below). The workflow has no push or tag trigger, so merging never publishes. The registry checks that the published package carries `mcpName`. Merge the release PR only once `npm view @verse8/mcp@x.y.z version` answers. Both plugins launch the pin on `main`, and Codex refreshes git marketplaces on its own: a pin merged before its package is on npm leaves every plugin user without a server until it is published.
 3. After the release PR is merged — the workflow publishes the `server.json` on `main` — and once `npm view @verse8/mcp@x.y.z mcpName` prints `io.github.planetarium/verse8-mcp`, run the **MCP Registry** workflow from the Actions tab (workflow_dispatch, on `main`). It runs only on dispatch: pushing a `v*` tag does not publish to the registry. It signs in with GitHub OIDC, which grants the `io.github.planetarium/*` namespace, and publishes `server.json`.
 
 The workflow downloads a pinned `mcp-publisher` and checks its SHA-256 before running it. To upgrade, change `MCP_PUBLISHER_VERSION` and `MCP_PUBLISHER_SHA256` together, taking the hash of `mcp-publisher_linux_amd64.tar.gz` from that release's `registry_<version>_checksums.txt`.
+
+### Publishing by hand
+
+Only an npm owner of `@verse8/mcp` (`npm owner ls @verse8/mcp`) can publish by hand. Do it from the release branch, in a fresh clone, with `npm whoami` already answering. `npm publish --auth-type=web` prints a URL to approve in the browser.
+
+On Windows, publish from PowerShell, with Git for Windows' `bash` first on `PATH` (0.10.0 was published this way with npm 11.19.1 and Node 24.22.1):
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$env:Path = "C:\Program Files\Git\usr\bin;" + $env:Path   # this window only
+(Get-Command bash).Source                                 # must be ...\Git\usr\bin\bash.exe
+npm whoami
+npm publish --auth-type=web
+npm view @verse8/mcp@x.y.z version                        # can take about 2 minutes
+```
+
+- If `bash` resolves to the WSL launcher (`AppData\Local\Microsoft\WindowsApps\bash.exe`), `npm pack` inside `prepublishOnly` fails with "WSL 1 is not supported". The guard discards that stderr, so all you see is "npm pack --dry-run --json produced no output".
+- Git Bash (mintty) does not look like a TTY to npm, so npm 11 ends with `EOTP` instead of asking for the OTP or waiting for the web approval. Use PowerShell, or `winpty npm.cmd publish --auth-type=web`.
 
 ## 클린
 
