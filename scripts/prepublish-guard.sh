@@ -81,11 +81,13 @@ while IFS= read -r rel; do
     continue
   fi
   # Line endings: a Windows clone with core.autocrlf=true (and no
-  # .gitattributes) turns every file CRLF, and the hook scripts then fail on
-  # macOS/Linux with "/bin/sh^M: bad interpreter". Compare byte counts
-  # rather than grep for \r — Git for Windows' grep is not reliable on it.
+  # .gitattributes) turns every git-tracked file CRLF, and the hooks/ scripts
+  # then fail on macOS/Linux with "/bin/sh^M: bad interpreter". Any CR byte
+  # is refused, CRLF or lone: none of the shipped text files needs one.
+  # Compare byte counts rather than grep for \r — Git for Windows' grep is
+  # not reliable on it.
   if [ "$(tr -d '\r' <"$rel" | wc -c)" -ne "$(wc -c <"$rel")" ]; then
-    echo "[prepublish-guard] FAIL: $rel has CRLF line endings — publish from a fresh clone, which .gitattributes checks out with LF" >&2
+    echo "[prepublish-guard] FAIL: $rel carries CR bytes (CRLF line endings?) — publish from a fresh clone, which .gitattributes checks out with LF" >&2
     exit_code=1
   fi
   for entry in "${shapes[@]}"; do

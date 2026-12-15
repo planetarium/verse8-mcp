@@ -30,6 +30,17 @@ test("server.json versions equal package.json version", () => {
   assert.equal(server.packages[0].version, pkg.version);
 });
 
+// The server reports SERVER_INFO.version to every host. A release that
+// forgets it ships a package that names the previous version, and npm never
+// takes the same version twice — so prepublishOnly (which runs this file)
+// checks it before publishing.
+test("src/server.ts SERVER_INFO.version equals package.json version", () => {
+  const src = fs.readFileSync(path.join(ROOT, "src", "server.ts"), "utf8");
+  const m = src.match(/const SERVER_INFO = \{[^}]*?\bversion:\s*"([^"]+)"/);
+  assert.ok(m, "SERVER_INFO with a string version not found in src/server.ts");
+  assert.equal(m[1], pkg.version);
+});
+
 test("server.json points at this npm package over stdio", () => {
   assert.deepEqual(
     { registryType: server.packages[0].registryType, identifier: server.packages[0].identifier },

@@ -2,25 +2,32 @@ name: Release to npm
 
 # Publishes @verse8/mcp to npm with npm Trusted Publishing (GitHub OIDC), so
 # no personal npm login or token is involved. Runs only from the Actions tab
-# or `gh workflow run release.yml --ref <release branch> -f version=x.y.z`;
+# or `gh workflow run release.yml --ref release/x.y.z -f version=x.y.z`;
 # there is no push, merge or tag trigger, so merging a release PR never
 # publishes anything.
 #
-# Order (docs/development.md "Releasing"): dispatch this on the release
-# branch BEFORE merging the release PR. The plugins on `main` pin
-# `@verse8/mcp@x.y.z`, so a pin merged before its package is on npm leaves
-# plugin users without a server.
+# Order (AGENTS.md "Deploying"): dispatch this on the release branch BEFORE
+# merging the release PR. The plugins on `main` pin `@verse8/mcp@x.y.z`, so a
+# pin merged before its package is on npm leaves plugin users without a
+# server.
 #
-# One-time setup by an npm owner of @verse8/mcp (until it is done, the
-# publish step fails with an auth error and nothing is published):
-#   npmjs.com → @verse8/mcp → Settings → Trusted publishing → GitHub Actions:
-#   organization `planetarium`, repository `verse8-mcp`, workflow filename
-#   `release.yml`, environment `npm`, allow `npm publish`.
-# A new trusted publisher that has not published within 2 days expires and
-# has to be recreated, so add it right before the release that will use it.
+# Two jobs. `check` installs, builds, tests and runs `npm publish --dry-run`
+# with read-only permissions and no OIDC token. `publish` runs only when
+# dry_run is false, only from `release/<version>`, and only after the `npm`
+# environment's reviewers approve it. It is the one job that can mint the
+# OIDC token npm accepts.
 #
-# `dry_run: true` runs every check and `npm publish --dry-run` without OIDC,
-# for rehearsing a release branch before asking anyone to publish.
+# One-time setup (AGENTS.md "One-time setup"; until it is done the publish
+# job fails and nothing is published):
+#   1. GitHub repo admin: Settings → Environments → `npm`. Add required
+#      reviewers (the npm owners or release approvers) and limit deployment
+#      branches to `release/*`. Without this, anyone with write access could
+#      publish from any branch by editing this file on it.
+#   2. npm owner: npmjs.com → @verse8/mcp → Settings → Trusted publishing →
+#      GitHub Actions: organization `planetarium`, repository `verse8-mcp`,
+#      workflow filename `release.yml`, environment `npm`, allow `npm publish`.
+# This file's name and the environment name are half of that npm setting:
+# rename either only together with the npm trusted publisher.
 
 on:
   workflow_dispatch:
@@ -35,22 +42,75 @@ on:
         type: boolean
         default: false
 
+run-name: ${{ inputs.dry_run && 'Rehearse' || 'Publish' }} @verse8/mcp@${{ inputs.version }}
+
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: npm-release
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish @verse8/mcp
+  check:
+    name: Build, test, dry run
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Must match the environment in the npm trusted publisher settings.
-    environment: npm
     steps:
+      - uses: actions/checkout@v4
+
+      # The same Node as ci.yml.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # The other version fields (plugins, server.json, SERVER_INFO) are
+      # checked by tests/unit/pluginManifest and serverJson below.
+      - name: Version matches package.json
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          pkg_version="$(node -p "require('./package.json').version")"
+          if [ "$INPUT_VERSION" != "$pkg_version" ]; then
+            echo "::error::input version ${INPUT_VERSION} != package.json ${pkg_version} on ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+
+      # The same order as ci.yml: the unit tests import dist/.
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:unit
+      - run: bash scripts/check-subtree-sha.sh
+      - run: bash scripts/verify-invariants.sh
+
+      # prepublishOnly runs the build, scripts/prepublish-guard.sh and the
+      # version-pin tests.
+      - name: npm publish --dry-run
+        run: npm publish --dry-run
+
+  publish:
+    name: Publish to npm
+    needs: check
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Must match the environment in the npm trusted publisher settings. Its
+    # required reviewers are the human confirmation before publishing.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Runs from release/<version>
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/release/${INPUT_VERSION}" ]; then
+            echo "::error::publishing ${INPUT_VERSION} runs only from refs/heads/release/${INPUT_VERSION}, not ${GITHUB_REF}"
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
 
       # Trusted publishing needs npm >= 11.5.1 and Node >= 22.14.0.
@@ -68,51 +128,53 @@ jobs:
           fi
           echo "npm ${npm_version}"
 
-      - name: Version matches and is not on npm yet
+      # A version already on npm, one at or below `latest` (publishing it
+      # would move `latest` back) and a prerelease (npm needs --tag) are refused.
+      - name: Version is new and above latest
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          pkg_version="$(node -p "require('./package.json').version")"
-          if [ "$INPUT_VERSION" != "$pkg_version" ]; then
-            echo "::error::input version ${INPUT_VERSION} != package.json ${pkg_version} on ${GITHUB_REF_NAME}"
+          case "$INPUT_VERSION" in
+            *[!0-9.]* | *..* | .* | *.)
+              echo "::error::${INPUT_VERSION} is not a plain x.y.z version; this workflow publishes only to latest"
+              exit 1 ;;
+          esac
+          if out="$(npm view "@verse8/mcp@${INPUT_VERSION}" version 2>&1)"; then
+            echo "::error::@verse8/mcp@${INPUT_VERSION} is already on npm"
             exit 1
           fi
-          if [ "$(npm view "@verse8/mcp@${pkg_version}" version 2>/dev/null || true)" = "$pkg_version" ]; then
-            echo "::error::@verse8/mcp@${pkg_version} is already on npm"
+          case "$out" in
+            *E404*) ;;
+            *) echo "::error::npm view failed: ${out}"; exit 1 ;;
+          esac
+          latest="$(npm view @verse8/mcp dist-tags.latest)"
+          if [ "$(printf '%s\n' "$latest" "$INPUT_VERSION" | sort -V | tail -n 1)" != "$INPUT_VERSION" ] || [ "$latest" = "$INPUT_VERSION" ]; then
+            echo "::error::${INPUT_VERSION} is not above latest ${latest}"
             exit 1
           fi
-          echo "publishing @verse8/mcp@${pkg_version} from ${GITHUB_REF_NAME} (${GITHUB_SHA})"
+          echo "publishing @verse8/mcp@${INPUT_VERSION} (latest is ${latest}) from ${GITHUB_SHA}"
 
-      - run: npm ci
-
-      # The same gates as ci.yml. prepublishOnly then runs build,
-      # scripts/prepublish-guard.sh and the version-pin tests.
-      - run: npm run test:unit
-      - run: bash scripts/check-subtree-sha.sh
-      - run: bash scripts/verify-invariants.sh
-
-      - name: npm publish --dry-run
-        if: ${{ inputs.dry_run }}
-        run: npm publish --dry-run
+      # No dependency install scripts run in the job that holds id-token.
+      - run: npm ci --ignore-scripts
 
       # No token: npm exchanges this job's OIDC token for a one-time publish
-      # credential and attaches a provenance statement.
+      # credential and attaches a provenance statement. prepublishOnly runs
+      # the build, the guard and the version-pin tests again.
       - name: npm publish
-        if: ${{ !inputs.dry_run }}
         run: npm publish
 
+      # From here on the version IS on npm, even if this step fails.
       - name: Wait for npm to serve it
-        if: ${{ !inputs.dry_run }}
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           for attempt in $(seq 1 20); do
-            if [ "$(npm view "@verse8/mcp@${INPUT_VERSION}" version 2>/dev/null || true)" = "$INPUT_VERSION" ]; then
+            if out="$(npm view "@verse8/mcp@${INPUT_VERSION}" version 2>&1)" && [ "$out" = "$INPUT_VERSION" ]; then
               echo "@verse8/mcp@${INPUT_VERSION} is on npm"
               exit 0
             fi
-            echo "waiting for @verse8/mcp@${INPUT_VERSION} (attempt ${attempt})"
+            echo "waiting for @verse8/mcp@${INPUT_VERSION} (attempt ${attempt}): $(printf '%s' "$out" | head -n 3)"
             sleep 15
           done
-          echo "::error::npm accepted the publish but does not serve @verse8/mcp@${INPUT_VERSION} yet — check with npm view before merging"
+          echo "::error::npm accepted the publish of @verse8/mcp@${INPUT_VERSION} but does not serve it yet. It IS published; do not dispatch again — check with npm view."
           exit 1

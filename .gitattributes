@@ -1,5 +1,12 @@
 # Check every text file out with LF, whatever core.autocrlf says. The npm
-# tarball ships hooks/ shell scripts and a bin with a shebang; packed from a
-# CRLF checkout they fail on macOS/Linux ("/bin/sh^M: bad interpreter").
-# scripts/prepublish-guard.sh refuses a CRLF tarball as a backstop.
+# tarball ships git-tracked hooks/ shell scripts (and skills/, README.md);
+# packed from a CRLF checkout the hooks fail on macOS/Linux
+# ("/bin/sh^M: bad interpreter"). scripts/prepublish-guard.sh refuses a
+# tarball with CR bytes as a backstop.
 * text=auto eol=lf
+
+# skills-vendor/ is pinned by a hash of its exact bytes
+# (scripts/sync-agent8-skills.mjs writes upstream bytes as-is and
+# package.json verse8.skillsVendor.sha hashes them). Store and check it out
+# byte for byte, so a converted line ending never breaks check-subtree-sha.
+skills-vendor/** -text
