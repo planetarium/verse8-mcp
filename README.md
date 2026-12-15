@@ -189,7 +189,7 @@ npm run build
 npm run test:unit                   # npm test also runs the smoke suite, which needs GNU timeout
 ```
 
-Point a host at your build with `node /path/to/verse8-mcp/dist/index.js` in place of `npx -y @verse8/mcp`. The checks CI runs are listed in [AGENTS.md](./AGENTS.md#checks).
+Point a host at your build with `node /path/to/verse8-mcp/dist/index.js` in place of `npx -y @verse8/mcp`. Local checks are listed in [AGENTS.md](./AGENTS.md#checks). CI ([ci.yml](./.github/workflows/ci.yml)) runs the build, `npm run test:unit` and the two gates. It does not run the smoke suite.
 
 ### Environment variables
 
@@ -202,7 +202,7 @@ The maintainer secret `AGENT8_SKILLS_SYNC_TOKEN` (used by the "Sync agent8-skill
 A release publishes a new `@verse8/mcp` version to npm. There is no staging. In short:
 
 1. Open a release PR from a `release/x.y.z` branch. It bumps the version everywhere it is pinned and adds a `CHANGELOG.md` entry.
-2. Run the **Release to npm** workflow on that branch. Run it once with `dry_run` as a rehearsal, then for real. It publishes through npm Trusted Publishing, without a personal npm login. Until an npm owner sets that up, an owner publishes by hand.
+2. Run the **Release to npm** workflow on that branch, first with `dry_run` as a rehearsal. When you run it for real, a reviewer of the GitHub `npm` environment approves the publish job. It publishes through npm Trusted Publishing, without a personal npm login, and only from `release/<version>`. Until the one-time setup is done, an npm owner publishes by hand.
 3. Merge the release PR only once npm serves the new version, because the plugins on `main` pin it. Then run the **MCP Registry** workflow.
 4. Start the published version in an empty folder and check that it reports the new version.
 
