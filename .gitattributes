@@ -1,0 +1,5 @@
+# Check every text file out with LF, whatever core.autocrlf says. The npm
+# tarball ships hooks/ shell scripts and a bin with a shebang; packed from a
+# CRLF checkout they fail on macOS/Linux ("/bin/sh^M: bad interpreter").
+# scripts/prepublish-guard.sh refuses a CRLF tarball as a backstop.
+* text=auto eol=lf

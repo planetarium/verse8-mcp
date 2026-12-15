@@ -159,6 +159,23 @@ test("prepublish-guard: wallet env binding with hex value fails; placeholder tex
   }
 });
 
+// A Windows clone with core.autocrlf=true checks the hook scripts out as
+// `#!/bin/sh\r\n`; shipped that way they fail on macOS and Linux with
+// "/bin/sh^M: bad interpreter". `.gitattributes` keeps clones LF; this is
+// the backstop at the tarball boundary.
+test("prepublish-guard: CRLF line endings in a shipped file fail", () => {
+  const pkg = scratchPkg({
+    "dist/index.js": "#!/usr/bin/env node\r\nexport const hello = 'world';\r\n",
+  });
+  try {
+    const res = runGuard(pkg.dir);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /dist\/index\.js has CRLF line endings/);
+  } finally {
+    pkg.cleanup();
+  }
+});
+
 test("prepublish-guard: real repo tarball passes the guard (integration)", () => {
   // Build a fresh copy of the real package in a temp dir and run the guard
   // there. Rebuilding the repo's own dist/ here would rewrite files that the

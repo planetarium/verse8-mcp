@@ -80,6 +80,14 @@ while IFS= read -r rel; do
   if file "$rel" | grep -q binary; then
     continue
   fi
+  # Line endings: a Windows clone with core.autocrlf=true (and no
+  # .gitattributes) turns every file CRLF, and the hook scripts then fail on
+  # macOS/Linux with "/bin/sh^M: bad interpreter". Compare byte counts
+  # rather than grep for \r — Git for Windows' grep is not reliable on it.
+  if [ "$(tr -d '\r' <"$rel" | wc -c)" -ne "$(wc -c <"$rel")" ]; then
+    echo "[prepublish-guard] FAIL: $rel has CRLF line endings — publish from a fresh clone, which .gitattributes checks out with LF" >&2
+    exit_code=1
+  fi
   for entry in "${shapes[@]}"; do
     name="${entry%%|*}"
     pattern="${entry#*|}"
