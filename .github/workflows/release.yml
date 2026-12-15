@@ -1,0 +1,118 @@
+name: Release to npm
+
+# Publishes @verse8/mcp to npm with npm Trusted Publishing (GitHub OIDC), so
+# no personal npm login or token is involved. Runs only from the Actions tab
+# or `gh workflow run release.yml --ref <release branch> -f version=x.y.z`;
+# there is no push, merge or tag trigger, so merging a release PR never
+# publishes anything.
+#
+# Order (docs/development.md "Releasing"): dispatch this on the release
+# branch BEFORE merging the release PR. The plugins on `main` pin
+# `@verse8/mcp@x.y.z`, so a pin merged before its package is on npm leaves
+# plugin users without a server.
+#
+# One-time setup by an npm owner of @verse8/mcp (until it is done, the
+# publish step fails with an auth error and nothing is published):
+#   npmjs.com → @verse8/mcp → Settings → Trusted publishing → GitHub Actions:
+#   organization `planetarium`, repository `verse8-mcp`, workflow filename
+#   `release.yml`, environment `npm`, allow `npm publish`.
+# A new trusted publisher that has not published within 2 days expires and
+# has to be recreated, so add it right before the release that will use it.
+#
+# `dry_run: true` runs every check and `npm publish --dry-run` without OIDC,
+# for rehearsing a release branch before asking anyone to publish.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish — must equal package.json on the chosen branch"
+        required: true
+        type: string
+      dry_run:
+        description: "Only run the checks and npm publish --dry-run"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish @verse8/mcp
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Must match the environment in the npm trusted publisher settings.
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+
+      # Trusted publishing needs npm >= 11.5.1 and Node >= 22.14.0.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: npm supports trusted publishing
+        run: |
+          npm_version="$(npm --version)"
+          if [ "$(printf '%s\n' 11.5.1 "$npm_version" | sort -V | head -n 1)" != 11.5.1 ]; then
+            echo "::error::npm ${npm_version} is older than 11.5.1, which trusted publishing needs"
+            exit 1
+          fi
+          echo "npm ${npm_version}"
+
+      - name: Version matches and is not on npm yet
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          pkg_version="$(node -p "require('./package.json').version")"
+          if [ "$INPUT_VERSION" != "$pkg_version" ]; then
+            echo "::error::input version ${INPUT_VERSION} != package.json ${pkg_version} on ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+          if [ "$(npm view "@verse8/mcp@${pkg_version}" version 2>/dev/null || true)" = "$pkg_version" ]; then
+            echo "::error::@verse8/mcp@${pkg_version} is already on npm"
+            exit 1
+          fi
+          echo "publishing @verse8/mcp@${pkg_version} from ${GITHUB_REF_NAME} (${GITHUB_SHA})"
+
+      - run: npm ci
+
+      # The same gates as ci.yml. prepublishOnly then runs build,
+      # scripts/prepublish-guard.sh and the version-pin tests.
+      - run: npm run test:unit
+      - run: bash scripts/check-subtree-sha.sh
+      - run: bash scripts/verify-invariants.sh
+
+      - name: npm publish --dry-run
+        if: ${{ inputs.dry_run }}
+        run: npm publish --dry-run
+
+      # No token: npm exchanges this job's OIDC token for a one-time publish
+      # credential and attaches a provenance statement.
+      - name: npm publish
+        if: ${{ !inputs.dry_run }}
+        run: npm publish
+
+      - name: Wait for npm to serve it
+        if: ${{ !inputs.dry_run }}
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          for attempt in $(seq 1 20); do
+            if [ "$(npm view "@verse8/mcp@${INPUT_VERSION}" version 2>/dev/null || true)" = "$INPUT_VERSION" ]; then
+              echo "@verse8/mcp@${INPUT_VERSION} is on npm"
+              exit 0
+            fi
+            echo "waiting for @verse8/mcp@${INPUT_VERSION} (attempt ${attempt})"
+            sleep 15
+          done
+          echo "::error::npm accepted the publish but does not serve @verse8/mcp@${INPUT_VERSION} yet — check with npm view before merging"
+          exit 1
