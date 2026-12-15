@@ -35,7 +35,7 @@ function scratchPkg(seedFiles) {
   const pkg = {
     name: "verse8-guard-test",
     version: "0.0.0",
-    files: ["dist/**/*.js", "dist/**/*.d.ts", "skills/**", "README.md"],
+    files: ["dist/**/*.js", "dist/**/*.d.ts", "hooks/", "skills/**", "README.md"],
   };
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(pkg, null, 2));
   fs.writeFileSync(path.join(dir, "README.md"), "# test fixture\n");
@@ -156,6 +156,41 @@ test("prepublish-guard: wallet env binding with hex value fails; placeholder tex
     assert.equal(coldRes.status, 0);
   } finally {
     coldPkg.cleanup();
+  }
+});
+
+// A Windows clone with core.autocrlf=true checks the hook scripts out as
+// `#!/bin/sh\r\n`; shipped that way they fail on macOS and Linux with
+// "/bin/sh^M: bad interpreter". `.gitattributes` keeps clones LF; this is
+// the backstop at the tarball boundary. (dist/ is built by tsc, which writes
+// LF, so the risk is in the git-tracked files: hooks/, skills/, README.md.)
+test("prepublish-guard: CRLF line endings in a shipped hook fail", () => {
+  const pkg = scratchPkg({
+    "hooks/pre-commit": "#!/bin/sh\r\nexit 0\r\n",
+  });
+  try {
+    const res = runGuard(pkg.dir);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /hooks\/pre-commit carries CR bytes/);
+  } finally {
+    pkg.cleanup();
+  }
+});
+
+// Only the last line is CRLF, and a lone CR sits mid-line elsewhere: any CR
+// byte is refused, not only a fully CRLF file.
+test("prepublish-guard: a single CR byte in a shipped file fails", () => {
+  const pkg = scratchPkg({
+    "skills/a/SKILL.md": "# a\nline one\nlast line\r\n",
+    "dist/index.js": "export const s = 'a\rb';\n",
+  });
+  try {
+    const res = runGuard(pkg.dir);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /skills\/a\/SKILL\.md carries CR bytes/);
+    assert.match(res.stderr, /dist\/index\.js carries CR bytes/);
+  } finally {
+    pkg.cleanup();
   }
 });
 
