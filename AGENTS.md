@@ -33,7 +33,10 @@ for the first time start at README "Releasing"; the commands are the same.
 
 Deploying this repo is releasing a new version of the `@verse8/mcp` npm
 package. It is not `verse8_deploy`, the tool that publishes a game from a game
-project. There is no staging: the only target is the npm registry.
+project. There is no staging: the only target is the npm registry. This repo
+is not a game project, so if a Verse8 MCP server is attached to your session,
+its game-project rules (`verse8_bootstrap`, `verse8_checkpoint` in place of
+`git commit`) do not apply here.
 
 | Who gets a release | How |
 | --- | --- |
@@ -64,37 +67,53 @@ else on the way unless a step fails.
 
 ### Release steps
 
-`R=planetarium/verse8-mcp`. Work in a clone of `main`. A fresh clone is
-fine, and it has LF line endings because of `.gitattributes`.
+`R=planetarium/verse8-mcp`. Work in a clone whose `origin` is
+`planetarium/verse8-mcp`, and run `git fetch origin` first. A clone made after
+`.gitattributes` landed has LF line endings on every OS; the pre-publish
+guard refuses a CRLF tarball either way.
 
 1. **Outgoing changes.** Compare what is on npm with `main`:
    ```bash
    P=$(npm view @verse8/mcp version)
-   REL=$(git log -1 --format=%H --grep="^chore(release): $P" origin/main)
+   REL=$(git log -1 --no-merges --format=%H --grep="^chore(release): $P" origin/main)
    git log --oneline --no-merges "$REL"..origin/main -- src hooks skills skills-vendor package.json
+   git log --oneline --merges "$REL"..origin/main          # the merged PRs ("Merge pull request #N")
    ```
-   Here `origin` is `planetarium/verse8-mcp`. If `REL` is empty because the
+   `REL` must be the release commit itself, the one that was published, and
+   not the merge of the release PR. `--no-merges` makes sure of that, because
+   the merge message also contains the PR title. If `REL` is empty because the
    release commit has a different subject, use
    `git log -1 --format=%H -S"\"version\": \"$P\"" origin/main -- package.json`.
    Only these paths change the npm package. Changes under `docs/`, `tests/`,
    `.github/` and `plugins/` reach users without a release. If the list is
    empty, or only has commits that touch `package.json` scripts, report "나갈
    변경 없음" (no outgoing changes) and stop.
-2. **Version.** Read the list (and `gh pr list -R $R --state merged --search "merged:>=<last release date>"`).
-   Use a patch bump for fixes only. Use a minor bump for new tools or
-   behavior and for breaking changes, which pre-1.0 allows in a minor (see the
-   `CHANGELOG.md` header). Say which version you chose and why in the report.
-3. **Release branch.** Run `git switch -c release/x.y.z origin/main`. Move
-   every version field together, as listed in
-   [docs/development.md › Releasing](docs/development.md#releasing):
-   `npm version x.y.z --no-git-tag-version` (`package.json`,
-   `package-lock.json`), both `plugin.json` files and both MCP pins under
-   `plugins/verse8/`, `server.json` (two places) and `SERVER_INFO.version` in
-   `src/server.ts`. No test checks `SERVER_INFO`; the check in step 10 does.
+2. **Version.** Read the commits and the PRs they belong to
+   (`gh pr view <N> -R $R`). Use a patch bump for fixes only. Use a minor
+   bump for new tools or behavior and for breaking changes, which pre-1.0
+   allows in a minor (see the `CHANGELOG.md` header). A change is breaking
+   if a call that worked before now fails or answers differently: a
+   refused input, a new or renamed error code, or a changed result field. A
+   version that an earlier entry's "Known issues" promised is not binding.
+   Pick by this rule and say so in the entry. Say which version you chose
+   and why in the report.
+3. **Release branch.** Run `git switch -c release/x.y.z origin/main`, then
+   `npm ci`. Move every version field together (the list with reasons is in
+   [docs/development.md › Releasing](docs/development.md#releasing)):
+   - `npm version x.y.z --no-git-tag-version`, which updates `package.json`
+     and `package-lock.json`
+   - `version` in `plugins/verse8/.claude-plugin/plugin.json` and
+     `plugins/verse8/.codex-plugin/plugin.json`
+   - the `@verse8/mcp@x.y.z` pin in `plugins/verse8/.mcp.json` and
+     `plugins/verse8/.codex-plugin/mcp.json`
+   - `version` and `packages[0].version` in `server.json`
+   - `SERVER_INFO.version` in `src/server.ts`. No test checks it; the check
+     in step 10 does.
+
    Add a `CHANGELOG.md` entry in the existing format (Breaking changes ·
-   Known issues · Added · Fixed, with PR numbers). Then check:
+   Known issues · Added · Fixed, with PR and issue numbers). Then check:
    ```bash
-   git grep -n -F "$P" -- . ':!CHANGELOG.md' ':!skills-vendor' ':!package-lock.json'   # expect no version fields left
+   git grep -n -F "$P" -- . ':!CHANGELOG.md' ':!skills-vendor' ':!package-lock.json'   # pass = no output (exit 1); read any line it prints
    node --test tests/unit/pluginManifest.test.mjs tests/unit/serverJson.test.mjs
    ```
 4. **Release PR.** Commit as `chore(release): x.y.z — <one-line summary>`,
@@ -105,7 +124,14 @@ fine, and it has LF line endings because of `.gitattributes`.
    then `gh run list -R $R --workflow release.yml --branch release/x.y.z -L 1 --json databaseId`
    and `gh run watch <id> -R $R --exit-status`. This runs the unit tests,
    both gates, the pre-publish guard and `npm publish --dry-run`, and it
-   publishes nothing. Locally, the same check is `npm ci && npm publish --dry-run`.
+   publishes nothing. Prefer it to a local run. Locally,
+   `npm publish --dry-run` covers only the build, the guard and the two
+   version tests. To match CI, add `npm run test:unit`,
+   `bash scripts/check-subtree-sha.sh` and `bash scripts/verify-invariants.sh`.
+   On Windows those three do not match CI: about 18 unit tests that rely on
+   file modes, symlinks and process spawning fail, and Git Bash's `sha256sum`
+   prints a different hash. Also, `bash` must be Git's, not WSL's (see
+   [Publishing by hand](docs/development.md#publishing-by-hand)).
 6. **Ask.** Ask: "Publish `@verse8/mcp@x.y.z` to npm now? A published
    version cannot be taken back." Include the outgoing list and the rehearsal
    result. Stop here if the user declines.
@@ -124,7 +150,8 @@ fine, and it has LF line endings because of `.gitattributes`.
    the plugins on `main` pin a version npm does not have yet, and plugin users
    get no server.
 9. **MCP Registry.** Run `gh workflow run mcp-registry.yml -R $R --ref main`,
-   then watch that run.
+   then watch that run. It waits on its own until npm serves `x.y.z` with
+   `mcpName`, so you can start it right after the merge.
 10. **Check in a fresh folder.** In a new empty directory, start the
     published package and ask it for its version and tools:
     ```bash
