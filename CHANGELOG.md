@@ -5,6 +5,65 @@ loosely based on [Keep a Changelog](https://keepachangelog.com/), versioning
 follows [SemVer](https://semver.org/) — pre-1.0 minor bumps may include
 breaking changes when clearly documented.
 
+## [0.12.0] — 2026-12-17
+
+A minor release, not the 0.11.1 patch that 0.11.0's "Known issues" named: it
+adds a tool (`verse8_upload_project`) and new refusals and error codes, which
+this project releases as a minor bump.
+
+### Breaking changes
+
+- **Deploy and preview refuse an untrusted upload target** (#87, #85). Before
+  the deploy CLI gets the login token, `verse8_preview` and `verse8_deploy`
+  now stop with `invalid_input` when the project's `.env` upload address
+  (`VITE_AGENT8_REMOTE_URL`) is not a bare `https://` address on `verse8.io`
+  or a subdomain (loopback is refused too), or when `.env`, `.agent8.lock` or
+  `.deployed` is a link, a folder or a special file. A refused preview reports
+  `stage: "preflight_failed"`.
+- **The deploy CLI is verse8-mcp's own pinned copy** (#87).
+  `@agent8/deploy` is a dependency at exactly `1.5.6` and runs from
+  verse8-mcp's install, not `npx -y @agent8/deploy@latest` in the project. A
+  `deploy=…` entry in `VERSE8_GAMESERVER_BUILD_PIN` is ignored. A step's
+  `command` in results reads `@agent8/deploy@1.5.6 --preview …` /
+  `--prod …`.
+- **Release note types and tags follow the web publish dialog** (#95, #92).
+  A release note type the server no longer offers is refused with the list.
+  A tag that is empty once trimmed, contains a comma, or starts with `__` is
+  refused; other tags are sent with the existing spelling when one matches
+  (`tagsMatched`).
+- **New proxy error codes** (#89, #82). A call that waited across a re-login
+  or cache reset and whose token changed is not sent and returns
+  `token_changed`. `upstream_http_401` and `call_cancelled` are new as well.
+
+### Added
+
+- `verse8_upload_project` (#96, #90): upload a local game folder as a new
+  Verse8 project, the way the web import does. It previews what goes out and
+  what is left out (the folder's `.gitignore` files apply, and secrets, keys,
+  dependencies, build output and history never go), uploads only after you
+  choose "Run" in the host's prompt, then hands off to `verse8_open_project`.
+  New error codes: `nothing_to_upload`, `upload_too_large`,
+  `upload_in_flight`, `upload_outcome_unknown`.
+- `verse8_deploy` and `verse8_verse` send theme colors when the image the
+  listing shows changes, and a dryRun returns `releaseNoteTypeOptions` and
+  `tagOptions` (#95, #92, #49).
+- Codex plugin (#97): `codex plugin marketplace add planetarium/verse8-mcp`
+  then `codex plugin add verse8@verse8-plugins` installs the pinned server
+  with a 300-second tool timeout.
+
+### Fixed
+
+- An asset tool listing that overlaps a re-login or cache reset no longer
+  overwrites the newer one, and a late 401 from before the reset no longer
+  marks the new token refused (#89, #82).
+- verse8-mcp's own writes of `.deployed` no longer follow a link out of the
+  project (#87, #85). This closes the 0.11.0 known issue.
+- A deploy the host cancelled names `MCP_TOOL_TIMEOUT` (not `MCP_TIMEOUT`) as
+  the setting to raise (#97).
+- The deploy publish and `verse8_verse` writes check right before writing
+  whether the host has cancelled the call (#95).
+- The prepublish guard refuses a tarball with CRLF line endings (#99).
+
 ## [0.11.0] — 2026-12-04
 
 ### Breaking changes
