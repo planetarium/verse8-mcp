@@ -131,14 +131,16 @@ guard refuses a CRLF tarball either way.
 5. **Rehearse.** Dispatch the workflow with `dry_run`, and watch the run the
    dispatch created. `gh workflow run` only queues the dispatch, and the run
    shows up a few seconds later, so `-L 1` right away can return an older run.
-   Pick the run by its time and commit instead:
+   Pick the run by its time, commit and title instead. Your clock can be a few
+   seconds ahead of GitHub's (`createdAt` came out before `since` once), so
+   `since` starts 2 minutes back and the title tells a rehearsal from a publish:
    ```bash
-   since=$(date -u +%Y-%m-%dT%H:%M:%SZ); sha=$(git rev-parse origin/release/x.y.z)
+   since=$(node -p "new Date(Date.now()-120000).toISOString().slice(0,19)+'Z'"); sha=$(git rev-parse origin/release/x.y.z)
    gh workflow run release.yml -R $R --ref release/x.y.z -f version=x.y.z -f dry_run=true
    # repeat every few seconds until it prints an id:
    gh run list -R $R --workflow release.yml --event workflow_dispatch --branch release/x.y.z -L 5 \
      --json databaseId,createdAt,headSha,displayTitle \
-     --jq ".[] | select(.createdAt >= \"$since\" and .headSha == \"$sha\") | .databaseId"
+     --jq ".[] | select(.createdAt >= \"$since\" and .headSha == \"$sha\" and (.displayTitle | startswith(\"Rehearse\"))) | .databaseId"
    gh run watch <id> -R $R --exit-status
    ```
    The run is titled `Rehearse @verse8/mcp@x.y.z`. Its `check` job runs the
@@ -158,7 +160,7 @@ guard refuses a CRLF tarball either way.
    rehearse again first.
 7. **Publish.** Dispatch the same way without `dry_run`
    (`gh workflow run release.yml -R $R --ref release/x.y.z -f version=x.y.z`).
-   Find the new run as in step 5. Its title must be
+   Find the new run as in step 5 (filter on `startswith(\"Publish\")`, with a new `since`). Its title must be
    `Publish @verse8/mcp@x.y.z` and its `headSha` must be `sha`. Then watch it.
    The publish job starts at once, with no approval click. It refuses any
    branch other than `release/x.y.z`, and any version that is already on npm
@@ -184,7 +186,7 @@ guard refuses a CRLF tarball either way.
    merge. If you merge before npm serves the version, the plugins on `main`
    pin a version npm does not have yet, and plugin users get no server.
 9. **MCP Registry.** Run `gh workflow run mcp-registry.yml -R $R --ref main`.
-   Find the new run as in step 5 (`--workflow mcp-registry.yml --branch main`,
+   Find the new run as in step 5, without the title filter (`--workflow mcp-registry.yml --branch main`,
    `headSha` = the merge commit), then watch it. It waits on its own until
    npm serves `x.y.z` with `mcpName`, so you can start it right after the
    merge.
