@@ -21,13 +21,14 @@ name: Release to npm
 # One-time setup (AGENTS.md "One-time setup"; until it is done the publish
 # job fails and nothing is published):
 #   1. GitHub repo admin: Settings → Environments → `npm`. No required
-#      reviewers; limit deployment branches to `release/*`. Without that
-#      limit, anyone with write access could publish from any branch by
-#      editing this file on it.
+#      reviewers; limit deployment branches to `release/*`. That only limits
+#      branch names: write access is publish access, since anyone who can push
+#      a `release/*` branch can publish from it with an edited workflow.
 #   2. npm owner: npmjs.com → @verse8/mcp → Settings → Trusted publishing →
 #      GitHub Actions: organization `planetarium`, repository `verse8-mcp`,
 #      workflow filename `release.yml`, environment `npm`, allow `npm publish`.
-#      Under Publishing access, disallow tokens (2FA required).
+#      Either way (UI or `npm trust`), also set Publishing access to
+#      disallow tokens (2FA required).
 # This file's name and the environment name are half of that npm setting:
 # rename either only together with the npm trusted publisher.
 
