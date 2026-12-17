@@ -13,19 +13,22 @@ name: Release to npm
 #
 # Two jobs. `check` installs, builds, tests and runs `npm publish --dry-run`
 # with read-only permissions and no OIDC token. `publish` runs only when
-# dry_run is false, only from `release/<version>`, and only after the `npm`
-# environment's reviewers approve it. It is the one job that can mint the
-# OIDC token npm accepts.
+# dry_run is false and only from `release/<version>`. It is the one job that
+# can mint the OIDC token npm accepts. Anyone with write access can start it;
+# the check before publishing is the agent asking the user once, as AGENTS.md
+# "Release steps" says. The `npm` environment has no required reviewers.
 #
 # One-time setup (AGENTS.md "One-time setup"; until it is done the publish
 # job fails and nothing is published):
-#   1. GitHub repo admin: Settings → Environments → `npm`. Add required
-#      reviewers (the npm owners or release approvers) and limit deployment
-#      branches to `release/*`. Without this, anyone with write access could
-#      publish from any branch by editing this file on it.
+#   1. GitHub repo admin: Settings → Environments → `npm`. No required
+#      reviewers; limit deployment branches to `release/*`. That only limits
+#      branch names: write access is publish access, since anyone who can push
+#      a `release/*` branch can publish from it with an edited workflow.
 #   2. npm owner: npmjs.com → @verse8/mcp → Settings → Trusted publishing →
 #      GitHub Actions: organization `planetarium`, repository `verse8-mcp`,
 #      workflow filename `release.yml`, environment `npm`, allow `npm publish`.
+#      Either way (UI or `npm trust`), also set Publishing access to
+#      disallow tokens (2FA required).
 # This file's name and the environment name are half of that npm setting:
 # rename either only together with the npm trusted publisher.
 
@@ -95,8 +98,8 @@ jobs:
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Must match the environment in the npm trusted publisher settings. Its
-    # required reviewers are the human confirmation before publishing.
+    # Must match the environment in the npm trusted publisher settings. It
+    # only limits deployment branches to release/*; it has no reviewers.
     environment: npm
     permissions:
       contents: read
@@ -168,12 +171,16 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          for attempt in $(seq 1 20); do
-            if out="$(npm view "@verse8/mcp@${INPUT_VERSION}" version 2>&1)" && [ "$out" = "$INPUT_VERSION" ]; then
+          # Read stdout only: npm prints config warnings on stderr, and mixing
+          # them in made the exact comparison fail in the 0.12.0 release even
+          # though npm served the version about 2 minutes after the publish.
+          # 40 x 15 s = 10 minutes leaves room for a slower registry.
+          for attempt in $(seq 1 40); do
+            if out="$(npm view "@verse8/mcp@${INPUT_VERSION}" version 2>/dev/null)" && [ "$out" = "$INPUT_VERSION" ]; then
               echo "@verse8/mcp@${INPUT_VERSION} is on npm"
               exit 0
             fi
-            echo "waiting for @verse8/mcp@${INPUT_VERSION} (attempt ${attempt}): $(printf '%s' "$out" | head -n 3)"
+            echo "waiting for @verse8/mcp@${INPUT_VERSION} (attempt ${attempt}): ${out:-not served yet}"
             sleep 15
           done
           echo "::error::npm accepted the publish of @verse8/mcp@${INPUT_VERSION} but does not serve it yet. It IS published; do not dispatch again — check with npm view."

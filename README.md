@@ -202,7 +202,7 @@ The maintainer secret `AGENT8_SKILLS_SYNC_TOKEN` (used by the "Sync agent8-skill
 A release publishes a new `@verse8/mcp` version to npm. There is no staging. In short:
 
 1. Open a release PR from a `release/x.y.z` branch. It bumps the version everywhere it is pinned and adds a `CHANGELOG.md` entry.
-2. Run the **Release to npm** workflow on that branch, first with `dry_run` as a rehearsal. When you run it for real, a reviewer of the GitHub `npm` environment approves the publish job. It publishes through npm Trusted Publishing, without a personal npm login, and only from `release/<version>`. Until the one-time setup is done, an npm owner publishes by hand.
+2. Run the **Release to npm** workflow on that branch, first with `dry_run` as a rehearsal. The real run needs no approval click: the GitHub `npm` environment only limits it to `release/*`, and the confirmation is the one question the agent asks first. It publishes through npm Trusted Publishing, without a personal npm login, and only from `release/<version>`. Until the one-time setup is done, an npm owner publishes by hand.
 3. Merge the release PR only once npm serves the new version, because the plugins on `main` pin it. Then run the **MCP Registry** workflow.
 4. Start the published version in an empty folder and check that it reports the new version.
 
