@@ -51,8 +51,9 @@ its game-project rules (`verse8_bootstrap`, `verse8_checkpoint` in place of
   before publishing**, and do nothing irreversible before that answer.
 - Never run `npm publish` with a personal login. Publishing goes through the
   "Release to npm" workflow (`.github/workflows/release.yml`, GitHub OIDC). Its
-  publish job runs only from `release/<version>` and waits for a reviewer of
-  the GitHub `npm` environment to approve it. Until the one-time setup below
+  publish job runs only from `release/<version>` (the GitHub `npm` environment
+  allows only `release/*` and has no required reviewers, so the user's answer
+  in step 6 is the only confirmation). Until the one-time setup below
   is done, an npm owner (`verse8dev`) publishes by hand.
 
 ### Phrases
@@ -159,11 +160,11 @@ guard refuses a CRLF tarball either way.
    (`gh workflow run release.yml -R $R --ref release/x.y.z -f version=x.y.z`).
    Find the new run as in step 5. Its title must be
    `Publish @verse8/mcp@x.y.z` and its `headSha` must be `sha`. Then watch it.
-   The publish job waits until a reviewer of the GitHub `npm` environment
-   approves it in the Actions tab. Tell the user it is waiting for their
-   approval. The job refuses any branch other than `release/x.y.z`, and any
-   version that is already on npm or not above `latest`. It then publishes
-   with provenance and waits until npm serves the version.
+   The publish job starts at once, with no approval click. It refuses any
+   branch other than `release/x.y.z`, and any version that is already on npm
+   or not above `latest`. It then publishes with provenance and waits up to
+   10 minutes until npm serves the version (about 2 minutes in the 0.12.0
+   release).
    - If the run fails **before or at** the `npm publish` step, nothing was
      published. Confirm that `npm view @verse8/mcp@x.y.z version` answers
      `E404` (npm 11 exits 1 with `E404` for a missing version of an existing
@@ -227,8 +228,8 @@ environment's rules are the only thing that keeps someone with write access
 from publishing from a branch of their own, with an edited workflow on it.
 
 1. **GitHub (a repo admin).** Go to Settings → Environments → create `npm`.
-   - Required reviewers: the npm owners or the release approvers. Their
-     approval of the publish job is the human confirmation of each release.
+   - Required reviewers: none. Anyone with write access may publish (the
+     team's decision); the confirmation is the agent's question in step 6.
    - Deployment branches and tags: Selected branches, rule `release/*`.
      Main is not allowed, because releases publish from the release branch
      before the merge.
@@ -236,7 +237,8 @@ from publishing from a branch of their own, with an edited workflow on it.
    - On npmjs.com, open `@verse8/mcp` → Settings → Trusted publishing →
      GitHub Actions. Set organization `planetarium`, repository
      `verse8-mcp`, workflow filename `release.yml`, environment `npm`, and
-     allow `npm publish`.
+     "Allow npm publish". Also set the package's Publishing access to
+     "Require two-factor authentication and disallow tokens".
    - Or, with npm ≥ 11.15 and 2FA on the account, run
      `npm trust github @verse8/mcp --file release.yml --repo planetarium/verse8-mcp --env npm --allow-publish`.
 
@@ -246,9 +248,7 @@ trusted publisher that has not published within 2 days expires and must be
 recreated. Set it up right before the release that will use it, and confirm
 the command against `npm help trust` when you run it. The workflow file name
 and the environment name are half of the npm setting, so rename them only
-together with it. After the first successful workflow release, the owner can
-turn on "Require two-factor authentication and disallow tokens" under
-Publishing access.
+together with it.
 
 ### 1Password
 
