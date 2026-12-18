@@ -100,7 +100,7 @@ import {
 
 const SERVER_INFO = {
   name: "@verse8/mcp",
-  version: "0.12.0",
+  version: "0.12.1",
 };
 
 /**
