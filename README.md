@@ -230,4 +230,5 @@ MIT
 The `verse8_ip_assets` tool uses your Verse8 login to request pool-scoped
 A2A access and saves inline files locally. Configure the token endpoint with
 `VERSE8_TOKEN_EXCHANGE_URL` and the pool base URL with `VERSE8_A2A_BASE_URL`.
+Set `VERSE8_A2A_VERSION=1.0` for the IP asset library. The default is `0.3` for existing routers.
 See [IP asset integration](docs/ip-assets.md) for configuration and task continuation.

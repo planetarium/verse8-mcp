@@ -2,7 +2,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { DuplicateMessageError, invokeA2A } from "../a2a/client.js";
+import { IP_ID, V1_METHODS } from "../a2a/v1.js";
+import { a2aVersion, DuplicateMessageError, invokeA2A } from "../a2a/client.js";
 import { IpAssetError } from "../util/ipAssetHttp.js";
 import { loadToken } from "../context/token.js";
 import { atomicWriteFileSync } from "../util/atomicWrite.js";
@@ -18,6 +19,10 @@ export const ipAssetsInputSchema = z.object({
   contextId: z.string().min(1).max(256).optional(),
   projectDir: z.string().refine(value => path.isAbsolute(value) && isSafeAbsPath(value)).optional(),
 }).strict();
+export const v1IpAssetsInputSchema = ipAssetsInputSchema.extend({
+  pool: z.string().regex(IP_ID),
+  method: z.enum(V1_METHODS),
+});
 type Input = z.infer<typeof ipAssetsInputSchema>;
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
@@ -160,11 +165,15 @@ export async function runIpAssets(input: Input, cwd = process.cwd()) {
     if (typeof result.contextId === "string") contextId = result.contextId;
     if (object(result.status) && typeof result.status.state === "string") state = result.status.state;
   };
-  const params: Record<string, unknown> = isMessage ? {
+  const v1 = a2aVersion() === "1.0";
+  const ids = { messageId, taskId, contextId };
+  const params: Record<string, unknown> = !isMessage ? { id: taskId } : v1 ? {
+    configuration: { returnImmediately: true },
+    message: { ...ids, role: "ROLE_USER", parts: [{ text: input.text }] },
+  } : {
     ...(input.method === "message/send" ? { configuration: { blocking: false } } : {}),
-    message: { kind: "message", role: "user", messageId, parts: [{ kind: "text", text: input.text }],
-      ...(taskId ? { taskId } : {}), ...(contextId ? { contextId } : {}) },
-  } : { id: taskId };
+    message: { ...ids, kind: "message", role: "user", parts: [{ kind: "text", text: input.text }] },
+  };
   try {
     const reply = await invokeA2A(input.pool, input.method, params, source, observe);
     const namespace = createHash("sha256").update(JSON.stringify([reply.resource, taskId ?? contextId ?? reply.requestId])).digest("hex");
@@ -177,11 +186,20 @@ export async function runIpAssets(input: Input, cwd = process.cwd()) {
       // The caller may have reused the message ID in a different context.
       contextId = undefined;
     }
+    const lookup = v1 ? "tasks/get" : "tasks/get or tasks/resubscribe";
     let hint = taskId
-      ? "Use tasks/get or tasks/resubscribe with the returned taskId. Do not automatically resend the message."
+      ? `Use ${lookup} with the returned taskId. Do not automatically resend the message.`
       : "Keep the messageId and pool for operator dispatch lookup. The message may have executed. Do not automatically resend it.";
     if (error === "artifact_write_failed" || error === "artifact_invalid") {
       hint = "Check the artifact data and local output directory before retrieving the task again.";
+    } else if (error === "a2a_task_not_accepting_messages") {
+      hint = "The task cannot accept another message. For a follow-up, reuse contextId and omit taskId. Do not automatically resend.";
+    } else if (error === "a2a_streaming_unsupported") {
+      hint = "Use message/send and poll with tasks/get for the A2A 1.0 library.";
+    } else if (error === "a2a_invalid_version") {
+      hint = "Set VERSE8_A2A_VERSION to 0.3 or 1.0.";
+    } else if (error === "a2a_origin_mismatch") {
+      hint = "Use the same HTTPS origin for the A2A 1.0 library and token exchange.";
     } else if (e instanceof IpAssetError && !e.dispatched) {
       hint = "Check the token exchange and A2A endpoints, login and pool eligibility.";
     }
