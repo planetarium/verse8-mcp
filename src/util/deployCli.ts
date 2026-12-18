@@ -24,7 +24,7 @@ export const DEPLOY_CLI_PACKAGE = "@agent8/deploy";
  * `dependencies` in package.json, after re-reading what the new version
  * trusts in the project folder.
  */
-export const DEPLOY_CLI_VERSION = "1.5.6";
+export const DEPLOY_CLI_VERSION = "1.5.7";
 
 export type DeployCli = { ok: true; script: string } | { ok: false; why: string };
 
