@@ -5,6 +5,23 @@ loosely based on [Keep a Changelog](https://keepachangelog.com/), versioning
 follows [SemVer](https://semver.org/) — pre-1.0 minor bumps may include
 breaking changes when clearly documented.
 
+## [0.12.1] — 2026-12-18
+
+A patch release: it only updates the pinned deploy CLI, and no call that
+worked before fails or answers differently.
+
+### Fixed
+
+- **Deploys upload the game's entry files last** (#102). `@agent8/deploy`
+  moves from `1.5.6` to `1.5.7`, which uploads the root `index.html` and
+  `version.json` (and `server.js`) only after every other file has uploaded.
+  Before, the new entry files could go up before the new bundle, so players
+  who loaded the game during a deploy could get 404s for files that were not
+  there yet. If any other file fails to upload, the entry files and
+  `server.js` are held back, so the previous version keeps serving. A step's
+  `command` in `verse8_preview` and `verse8_deploy` results now reads
+  `@agent8/deploy@1.5.7 --preview …` / `--prod …`.
+
 ## [0.12.0] — 2026-12-17
 
 A minor release, not the 0.11.1 patch that 0.11.0's "Known issues" named: it

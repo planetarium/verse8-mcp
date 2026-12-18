@@ -3,7 +3,7 @@
     "verse8": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@verse8/mcp@0.12.0"],
+      "args": ["-y", "@verse8/mcp@0.12.1"],
       "tool_timeout_sec": 300
     }
   }
