@@ -17,6 +17,7 @@ import { applyAttachmentArtifacts, attachInputSchema, runAttach } from "../../di
 import { runCheckpoint } from "../../dist/tools/checkpoint.js";
 import { runDeploy, deployInputSchema } from "../../dist/tools/deploy.js";
 import { deployInputProblem } from "../../dist/tools/deployGuard.js";
+import { parseV8CommitMessage } from "../../dist/format/v8CommitMessage.js";
 import { resolveVerseContext } from "../../dist/tools/verseContext.js";
 
 const A = "0xaaa-1700000000001";
@@ -367,6 +368,23 @@ test("runCheckpoint stageAll:false: other changes still need `files` (the lock i
   assert.equal((await checkpoint(dir, { stageAll: false })).error, "nothing_to_commit");
 });
 
+test("runCheckpoint stageAll:false: a tracked lock is listed when the user edited something else in it, in the folder or staged", async () => {
+  for (const where of ["folder", "both", "staged"]) {
+    const { dir } = makeProject({ lock: ids(A), env: ids(A), ignore: ".env\n" });
+    write(dir, ".agent8.lock", `NOTE=1\n${ids(A)}`);
+    if (where !== "folder") git(dir, "add", ".agent8.lock");
+    if (where === "staged") write(dir, ".agent8.lock", ids(A));
+    const r = await checkpoint(dir, { stageAll: false });
+    assert.equal(r.error, "files_required", `${where}: ${JSON.stringify(r)}`);
+    assert.deepEqual(r.changedFiles, [".agent8.lock"], where);
+  }
+  // A new id alone is not the caller's to list.
+  const { dir } = makeProject({ lock: ids(A), env: ids(A), ignore: ".env\n" });
+  ensureVerseIdentity(dir, "0xccc", { overwrite: true });
+  assert.equal((await checkpoint(dir, { stageAll: false })).ok, true);
+  assert.deepEqual(lastCommit(dir), [".agent8.lock"]);
+});
+
 test("runCheckpoint: a failed commit takes the force-added lock out of the index again", async () => {
   const { dir, root } = makeProject({ env: ids(A) });
   const hooks = path.join(root, "hooks");
@@ -417,6 +435,14 @@ test("runCheckpoint without a message: a commit of the id alone passes the real 
     assert.equal(r.ok, true, JSON.stringify(r));
     assert.equal(r.v8Format, true);
     assert.deepEqual(lastCommit(dir), [".agent8.lock"]);
+    assert.equal(parseV8CommitMessage(git(dir, "show", "-s", "--format=%B")).workSummary, undefined, "it would become the suggested release note");
+    // The same when git has an empty lock, which gets the standard header too.
+    write(dir, ".agent8.lock", "");
+    git(dir, "add", ".agent8.lock");
+    git(dir, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "empty lock");
+    const filled = await checkpoint(dir, { skipAttachCheck: false, message: undefined });
+    assert.equal(filled.ok, true, JSON.stringify(filled));
+    assert.match(git(dir, "show", "HEAD:.agent8.lock"), /^# Auto-generated/);
     // A new id in an .env written another way: quotes and an unfinished last line.
     write(dir, ".env", `KEEP=1\nVITE_AGENT8_ACCOUNT="0xaaa"\nVITE_AGENT8_VERSE="${A}"`);
     git(dir, "add", ".env");
@@ -570,6 +596,24 @@ test("runCheckpoint: a committed lock whose id line sits inside quoted text is n
   assert.equal(git(dir, "show", "HEAD:.agent8.lock"), odd.trim());
 });
 
+test("runCheckpoint: setting the id in a committed file leaves a key that is already right, and look-alike text, alone", async () => {
+  const note = 'NOTE="\nVITE_AGENT8_ACCOUNT=example\n"\n';
+  const { dir } = makeProject({ lock: ids(A), env: ids(A) + note, ignore: "node_modules\n" });
+  const next = "0xaaa-1700000000009";
+  write(dir, ".agent8.lock", ids(next));
+  write(dir, ".env", ids(next) + note);
+  write(dir, "game.js", "v2\n");
+  assert.equal((await checkpoint(dir, { files: ["game.js"] })).ok, true);
+  assert.equal(git(dir, "show", "HEAD:.env"), (ids(next) + note).trim());
+});
+
+test("runCheckpoint: a lock left out of git is reported also when there is nothing else to commit", async () => {
+  const { dir } = makeProject({ lock: `NOTE=1\n${ids(A)}`, env: ids(A) });
+  const r = await checkpoint(dir);
+  assert.equal(r.error, "nothing_to_commit");
+  assert.match(r.verseIdentityHint, /other content/);
+});
+
 // ── an id git already has ───────────────────────────────────────────────────
 
 /** Only `.env` is committed, with game A; the folder has no lock. */
@@ -600,27 +644,55 @@ test("no lock, and git names another game than .env: nothing is written, the pub
   }
 });
 
-test("no lock, and git names another game: the default checkpoint commits the rest but not .env, so the question stays open", async () => {
-  // .env changed, only staged, or deleted: each would take game A out of git.
+const indexOf = (dir) => git(dir, "ls-files", "-s");
+
+// INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
+test("no lock, and the last commit names another game: a commit that would change or drop that id is not made, and the index stays as it was", async () => {
+  const stage = (dir, body) => (write(dir, ".env", body), git(dir, "add", ".env"));
   const cases = {
-    changed: (dir) => write(dir, ".env", ids(B)),
-    staged: (dir) => (write(dir, ".env", ids(B)), git(dir, "add", ".env")),
-    deleted: (dir) => fs.rmSync(path.join(dir, ".env")),
+    changed: { change: (dir) => write(dir, ".env", ids(B)) },
+    "staged, with another edit": { change: (dir) => stage(dir, `KEEP=1\n${ids(B)}`), extra: { files: ["game.js"] } },
+    "a third id staged": { change: (dir) => (stage(dir, ids("0xccc-3")), write(dir, ".env", ids(B))), extra: { files: ["game.js"] } },
+    deleted: { change: (dir) => fs.rmSync(path.join(dir, ".env")) },
+    "a lock only staged": {
+      change: (dir) => {
+        write(dir, ".env", ids(B));
+        write(dir, ".agent8.lock", ids(B));
+        git(dir, "add", "-f", ".agent8.lock");
+        fs.rmSync(path.join(dir, ".agent8.lock"));
+      },
+      extra: { files: ["game.js"] },
+      file: ".agent8.lock",
+    },
   };
-  for (const [name, change] of Object.entries(cases)) {
+  for (const [name, { change, extra = {}, file = ".env" }] of Object.entries(cases)) {
     const { dir } = gitNamesA();
     change(dir);
     write(dir, "game.js", "v2\n");
-    const r = await checkpoint(dir);
-    assert.equal(r.ok, true, `${name}: ${JSON.stringify(r)}`);
-    assert.match(r.verseIdentityHint, /\.env stays out of the commit/, name);
-    assert.deepEqual(lastCommit(dir), ["game.js"], name);
-    assert.equal(git(dir, "show", "HEAD:.env"), ids(A).trim(), name);
-    assert.equal(name === "deleted" ? exists(dir, ".env") : read(dir, ".env"), name === "deleted" ? false : ids(B), name);
-    assert.equal((await checkpoint(dir)).error, "nothing_to_commit", name);
+    const before = [git(dir, "rev-parse", "HEAD"), indexOf(dir), exists(dir, ".env") && read(dir, ".env")];
+    const r = await checkpoint(dir, extra);
+    assert.equal(r.error, "verse_identity_mismatch", `${name}: ${JSON.stringify(r)}`);
+    assert.deepEqual(r.verseIds, { lock: null, env: name === "deleted" ? null : B, git: [A] }, name);
+    assert.ok(r.hint.includes(`would change the game id in ${file}.`), name);
+    assert.match(r.hint, /Ask the user which game/, name);
+    assert.equal(r.indexRestored, true, name);
+    assert.deepEqual([git(dir, "rev-parse", "HEAD"), indexOf(dir), exists(dir, ".env") && read(dir, ".env")], before, name);
     assert.equal((await deploy(dir, { dryRun: true })).error, "verse_identity_mismatch", name);
     assert.equal((await attach(dir, { verseId: A })).ok, true, name);
+    assert.equal((await checkpoint(dir)).ok, true, name);
+    assert.match(git(dir, "show", "HEAD:.env"), new RegExp(`VERSE=${A}`), name);
   }
+});
+
+test("no lock, and the last commit names another game: an .env the checkpoint does not take is no reason to stop it", async () => {
+  const { dir } = gitNamesA();
+  git(dir, "update-index", "--skip-worktree", ".env");
+  write(dir, ".env", ids(B));
+  write(dir, "game.js", "v2\n");
+  const r = await checkpoint(dir);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.match(r.verseIdentityHint, /do not name the same game/);
+  assert.deepEqual(lastCommit(dir), ["game.js"]);
 });
 
 test("no id left in the folder, but git names a game: no new id is made", async () => {
@@ -632,14 +704,13 @@ test("no id left in the folder, but git names a game: no new id is made", async 
   assert.deepEqual([exists(dir, ".env"), exists(dir, ".agent8.lock")], [false, false]);
 });
 
-test("an id that is only staged counts as git's; a lock with an id, a folder outside git and a repository without commits do not ask git", () => {
+test("only the last commit is compared: not the index, and nothing outside git or before the first commit", () => {
   const { dir } = makeProject({ lock: ids(B) });
   write(dir, ".agent8.lock", ids(A));
   git(dir, "add", "-f", ".agent8.lock");
-  assert.equal(resolveVerseIdentity(dir).verse, A, "the lock's own id decides");
   fs.rmSync(path.join(dir, ".agent8.lock"));
   write(dir, ".env", ids(B));
-  assert.deepEqual(resolveVerseIdentity(dir).verseIds?.git, [A]);
+  assert.equal(resolveVerseIdentity(dir).verse, B);
 
   const plain = tmp();
   write(plain, ".env", ids(A));
@@ -650,6 +721,25 @@ test("an id that is only staged counts as git's; a lock with an id, a folder out
   git(fresh, "add", ".env");
   fs.rmSync(path.join(fresh, ".env"));
   assert.equal(ensureVerseIdentity(fresh, "0xccc").minted, true);
+});
+
+test("a last commit that cannot be read is an error, never \"no id in git\"; a large file is read", async () => {
+  const { dir } = makeProject({ env: `${ids(A)}# ${"x".repeat(2 * 1024 * 1024)}\n`, ignore: "/.agent8.lock\n" });
+  write(dir, ".env", ids(B));
+  assert.deepEqual(resolveVerseIdentity(dir).verseIds?.git, [A]);
+
+  const blob = git(dir, "rev-parse", "HEAD:.env");
+  fs.rmSync(path.join(dir, ".git", "objects", blob.slice(0, 2), blob.slice(2)), { force: true });
+  const r = resolveVerseIdentity(dir);
+  assert.equal(r.error, "invalid_input");
+  assert.match(r.hint, /last commit .* could not be read/s);
+  assert.equal(ensureVerseIdentity(dir, "0xccc").status, "refused");
+  assert.equal(exists(dir, ".agent8.lock"), false);
+  assert.equal((await deploy(dir, { dryRun: true })).error, "invalid_input");
+  write(dir, ".a.js", "sorts before .env\n");
+  const head = git(dir, "rev-parse", "HEAD");
+  assert.equal((await checkpoint(dir)).error, "stage_failed");
+  assert.equal(git(dir, "rev-parse", "HEAD"), head);
 });
 
 // ── a project in a subfolder of a larger repository ─────────────────────────
@@ -700,6 +790,41 @@ test("runCheckpoint in a subfolder: a submodule staged outside it counts, also w
   const head = git(top, "rev-parse", "HEAD");
   assert.equal((await checkpoint(dir)).error, "nothing_to_commit");
   assert.equal(git(top, "rev-parse", "HEAD"), head);
+});
+
+test("runCheckpoint in a subfolder: files staged outside it count with diff.relative on", async () => {
+  const { top, dir } = makeNested();
+  git(top, "config", "diff.relative", "true");
+  write(top, "other.js", "another session\n");
+  git(top, "add", "other.js");
+  const r = await checkpoint(dir);
+  assert.equal(r.error, "nothing_to_commit", JSON.stringify(r));
+  assert.match(r.verseIdentityHint, /1 file\(s\) staged outside/);
+  git(top, "rm", "-q", "--cached", "other.js");
+  assert.equal((await checkpoint(dir)).ok, true, "the lock itself is not taken for an outside file");
+  assert.deepEqual(lastCommit(top), ["games/one/.agent8.lock"]);
+});
+
+test("runCheckpoint: a git that refuses the last check before the commit → stage_failed, and the index is restored", { skip: isWin }, async () => {
+  const { dir, root } = makeProject({ env: ids(A) });
+  write(dir, "game.js", "v2\n");
+  const before = indexOf(dir);
+  const real = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\ncase "$*" in *--no-renames*) echo "error: invalid option" >&2; exit 129;; esac\nexec "${real}" "$@"\n`, { mode: 0o755 });
+  const saved = process.env.PATH;
+  process.env.PATH = bin + path.delimiter + saved;
+  let r;
+  try {
+    r = await checkpoint(dir);
+  } finally {
+    process.env.PATH = saved;
+  }
+  assert.equal(r.error, "stage_failed", JSON.stringify(r));
+  assert.match(r.hint, /invalid option/);
+  assert.equal(r.indexRestored, true);
+  assert.equal(indexOf(dir), before);
 });
 
 // ── writing the files ───────────────────────────────────────────────────────

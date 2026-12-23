@@ -21,8 +21,10 @@ import {
   readGitVerse,
   readVerseIds,
   resolveVerseIdentity,
+  runGit as git,
   sameButIdentity,
   withEnvValues,
+  type VerseIds,
 } from "../context/envFile.js";
 import { verifyToken } from "../api/v8MemeApi.js";
 import {
@@ -54,8 +56,9 @@ import { synthesizeFileChangesFromDiff } from "../format/fileChangeSynthesis.js"
  *  - Else → fall back to "[verse8] checkpoint" subject-only message.
  *
  * On commit-hook failure we surface stderr verbatim so the LLM sees why.
- * A staging or commit failure restores the index to its state before the
- * call, so a retry does not pick up files this call staged.
+ * A staging or commit failure, or a stop because the commit would change
+ * the game id in git, restores the index to its state before the call, so a
+ * retry does not pick up files this call staged.
  */
 
 const toolCallEntrySchema = z
@@ -178,6 +181,15 @@ export type CheckpointResult =
       ok: false;
       error: "stage_failed";
       hint: string;
+      /** The index is back to its state before this call. */
+      indexRestored?: boolean;
+    }
+  | {
+      /** The last commit names another game than the folder, and this commit would have replaced that id. */
+      ok: false;
+      error: "verse_identity_mismatch";
+      hint: string;
+      verseIds: VerseIds;
       /** The index is back to its state before this call. */
       indexRestored?: boolean;
     }
@@ -474,11 +486,9 @@ function resolveMessage(
   }
   if (identityOnly) {
     // The caller changed nothing and may not know a commit is needed, so the
-    // commit-msg hook must not refuse it for a missing prompt.
-    const text = buildV8CommitMessage({
-      userPrompt: "Keep the game id in the repository",
-      workSummary: "Maintenance commit by verse8-mcp: only the game id in .agent8.lock / .env changed.",
-    });
+    // commit-msg hook must not refuse it for a missing prompt. No workSummary:
+    // verse8_deploy suggests those as the public release note.
+    const text = buildV8CommitMessage({ userPrompt: "Keep the game id in the repository" });
     return { text, v8Format: true, subject: text.split(/\r?\n/)[0] ?? "", fileCount: 0 };
   }
   const fallback = "[verse8] checkpoint";
@@ -501,11 +511,11 @@ export interface IdentityNote {
  * Make `.agent8.lock` and `.env` name the project's game (carry an id over,
  * or mint one when neither has it). If both are intact this is a
  * zero-network noop. Failures never block a commit: they go into `note`.
- * Returns the game id to commit, or null; `gitDiffers` when git names another
- * game than the folder and the user has to choose.
+ * Returns the game id to commit, or null; `gitMismatch` when the last commit
+ * names another game than the folder and the user has to choose.
  */
-async function settleIdentity(cwd: string, note: IdentityNote): Promise<{ verse: string | null; gitDiffers: boolean }> {
-  let gitDiffers = false;
+async function settleIdentity(cwd: string, note: IdentityNote): Promise<{ verse: string | null; gitMismatch?: VerseIds }> {
+  let gitMismatch: VerseIds | undefined;
   try {
     const id = resolveVerseIdentity(cwd);
     let walletAddress = id.ok ? id.account : null;
@@ -517,24 +527,20 @@ async function settleIdentity(cwd: string, note: IdentityNote): Promise<{ verse:
     const r = ensureVerseIdentity(cwd, walletAddress, { tool: "verse8_checkpoint" });
     if ("verse" in r) {
       if (r.minted) note.envCreatedVerse = r.verse;
-      return { verse: r.verse, gitDiffers };
+      return { verse: r.verse };
     }
     note.verseIdentityHint = r.hint;
-    gitDiffers = r.status === "verse-mismatch" && r.verseIds.git !== undefined;
+    if (r.status === "verse-mismatch" && r.verseIds.git) gitMismatch = r.verseIds;
     // `.env` could not take the id, but the lock has it: that one still goes in.
-    if (r.status === "refused" && id.ok && id.file === AGENT8_LOCK_FILE) return { verse: id.verse, gitDiffers };
+    if (r.status === "refused" && id.ok && id.file === AGENT8_LOCK_FILE) return { verse: id.verse };
   } catch (e) {
     note.verseIdentityHint = `The game id could not be written: ${(e as Error).message}`;
   }
   process.stderr.write(`[verse8-checkpoint] game id not settled (non-fatal): ${note.verseIdentityHint}\n`);
-  return { verse: null, gitDiffers };
+  return { verse: null, gitMismatch };
 }
 
 const IDENTITY_FILES = [AGENT8_LOCK_FILE, ENV_FILE] as const;
-
-function git(cwd: string, args: string[], input = ""): string {
-  return execFileSync("git", args, { cwd, input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
-}
 
 /** `name`'s index entry, "<mode> <sha> <stage>\t<path from the repository root>\0"; "" when it has none. */
 function indexEntry(cwd: string, name: string): string {
@@ -601,36 +607,25 @@ function stageIdentity(cwd: string, verse: string | null): string | null {
   return null;
 }
 
-/** Does the staged version of `name` differ from the last commit's in its game id alone? */
-function isIdentityChange(cwd: string, name: string): boolean {
-  const after = readGitFile(cwd, "", name);
-  if (after === null) return false;
-  const before = readGitFile(cwd, "HEAD", name);
-  if (before === null) return isPlainLock(after);
-  return sameButIdentity(before, after);
+/** Is `body`, a version of the identity file `name`, the last commit's with nothing but the game id changed? */
+function isIdentityChange(cwd: string, name: string, body: string | null): boolean {
+  return body !== null && sameButIdentity(readGitFile(cwd, "HEAD", name) ?? "", body);
 }
 
-/**
- * Undo what this call staged for `name`, or go back to the last commit's
- * version when that names a game. True when something was undone.
- */
-function keepGitIdentity(cwd: string, name: string, before: string): boolean {
-  // "<mode> blob <sha>\t<path>", which --index-info takes as well.
-  const entry = readGitVerse(cwd, "HEAD", name) ? git(cwd, ["ls-tree", "-z", "--full-name", "HEAD", "--", name]) : before;
-  const staged = indexEntry(cwd, name);
-  if (entry.split(/\s/).find(isObjectId) === staged.split(/\s/).find(isObjectId)) return false;
-  setIndexEntry(cwd, name, entry);
-  return true;
-}
-
-function isObjectId(s: string): boolean {
-  return /^[0-9a-f]{40,}$/.test(s);
+/** Can the changed lock be left to `stageIdentity`, or did the user edit something else in it? */
+function isLockOurs(cwd: string): boolean {
+  const staged = readGitFile(cwd, "", AGENT8_LOCK_FILE);
+  if (staged !== null && !isIdentityChange(cwd, AGENT8_LOCK_FILE, staged)) return false;
+  // One the last commit lacks is staged only when it holds nothing else (`isPlainLock`).
+  if (readGitFile(cwd, "HEAD", AGENT8_LOCK_FILE) === null) return true;
+  return isIdentityChange(cwd, AGENT8_LOCK_FILE, fs.readFileSync(path.join(cwd, AGENT8_LOCK_FILE), "utf8"));
 }
 
 /** Everything staged in the repository, split at the project folder. */
 function listRepoStaged(cwd: string): { inside: string[]; outside: string[] } {
   const prefix = git(cwd, ["rev-parse", "--show-prefix"]).replace(/\r?\n$/, "");
-  const all = git(cwd, ["diff", "--cached", "--name-only", "--no-renames", "--no-relative", "--ignore-submodules=none", "-z"]).split("\0").filter(Boolean);
+  // `-c`, not `--no-relative`: git before 2.28 refuses that option.
+  const all = git(cwd, ["-c", "diff.relative=false", "diff", "--cached", "--name-only", "--no-renames", "--ignore-submodules=none", "-z"]).split("\0").filter(Boolean);
   return {
     inside: all.filter((p) => p.startsWith(prefix)).map((p) => p.slice(prefix.length)),
     outside: all.filter((p) => !p.startsWith(prefix)),
@@ -683,14 +678,14 @@ async function runCheckpointSteps(
 
   // 0. The game id: a commit that lands without it boots a broken preview,
   // and a clone without it publishes as a new game.
-  const { verse, gitDiffers } = await settleIdentity(cwd, note);
+  const { verse, gitMismatch } = await settleIdentity(cwd, note);
 
   // Without `files`, staging everything must be allowed (stageAll).
   const hasFiles = !!input.files && input.files.length > 0;
   const stageAll = !hasFiles && resolveStageAll(input.stageAll);
-  // The lock goes in by itself (stageIdentity), so it is nobody's to list;
+  // The game id goes in by itself (stageIdentity), so it is nobody's to list;
   // when it is the only change it is committed alone.
-  const changed = hasFiles || stageAll ? [] : listChangedFiles(cwd).filter((p) => !(verse && p === AGENT8_LOCK_FILE));
+  const changed = hasFiles || stageAll ? [] : listChangedFiles(cwd).filter((p) => !(verse && p === AGENT8_LOCK_FILE && isLockOurs(cwd)));
   if (changed.length > 0) {
     const truncated = changed.length > CHANGED_FILES_LIMIT;
     return {
@@ -714,6 +709,16 @@ async function runCheckpointSteps(
 
   // 1. Stage — remember the index first so a failure below can undo it.
   const indexBefore = snapshotIndex(cwd);
+  const stageFailed = (e: unknown, what = ""): CheckpointResult => {
+    const err = e as RunError;
+    const indexRestored = restoreIndex(cwd, indexBefore);
+    return {
+      ok: false,
+      error: "stage_failed",
+      hint: what + (err.stderr?.toString().trim() || err.message) + (indexRestored ? RESTORED_NOTE : ""),
+      indexRestored,
+    };
+  };
   let identityBefore: Array<{ name: string; entry: string }> = [];
   let notStaged: string | null = null;
   try {
@@ -730,58 +735,56 @@ async function runCheckpointSteps(
       // below agree when the project is nested inside a larger repo.
       execFileSync("git", ["add", "-A", "--", "."], { cwd, stdio: ["ignore", "pipe", "pipe"] });
     }
-    // The rest is committed as usual, but the id git has stays: with it gone,
-    // nothing would ask any more and the repository would name another game.
-    if (gitDiffers) {
-      const kept = identityBefore.filter(({ name, entry }) => keepGitIdentity(cwd, name, entry));
-      if (kept.length > 0) note.verseIdentityHint += ` Until then ${kept.map((f) => f.name).join(" and ")} stays out of the commit.`;
-    }
   } catch (e) {
-    const err = e as RunError;
-    const indexRestored = restoreIndex(cwd, indexBefore);
-    return {
-      ok: false,
-      error: "stage_failed",
-      hint: (err.stderr?.toString().trim() || err.message) + (indexRestored ? RESTORED_NOTE : ""),
-      indexRestored,
-    };
+    return stageFailed(e);
   }
 
   // Never commit local deploy / secret state (container parity).
   try {
     unstageNeverCommitFiles(cwd);
   } catch (e) {
-    const err = e as RunError;
-    const indexRestored = restoreIndex(cwd, indexBefore);
-    return {
-      ok: false,
-      error: "stage_failed",
-      hint: `could not unstage ${NEVER_COMMIT_FILES.join(", ")}: ${err.stderr?.toString().trim() || err.message}` + (indexRestored ? RESTORED_NOTE : ""),
-      indexRestored,
-    };
+    return stageFailed(e, `could not unstage ${NEVER_COMMIT_FILES.join(", ")}: `);
   }
 
-  // Nothing to commit? Judge by the index, not the working tree — an
-  // unstaged .deployed must not count as a pending change.
-  if (listStagedFiles(cwd).length === 0) {
-    return {
-      ok: false,
-      error: "nothing_to_commit",
-      hint: "nothing staged; no changes to checkpoint",
-    };
-  }
+  let identityOnly: boolean;
+  try {
+    // Until the user has chosen, no commit may replace or drop the id the last
+    // one has: nothing would ask any more, and the repository would name
+    // another game. Read whenever no id was settled, so that a last commit
+    // that cannot be read stops here too.
+    // INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
+    const replaced = verse ? [] : IDENTITY_FILES.filter((name) => readGitVerse(cwd, "", name) !== readGitVerse(cwd, "HEAD", name));
+    if (gitMismatch && replaced.length > 0) {
+      const indexRestored = restoreIndex(cwd, indexBefore);
+      const hint = `Nothing was committed: the commit would change the game id in ${replaced.join(" and ")}. ${note.verseIdentityHint}${indexRestored ? RESTORED_NOTE : ""}`;
+      delete note.verseIdentityHint;
+      return { ok: false, error: "verse_identity_mismatch", hint, verseIds: gitMismatch, indexRestored };
+    }
 
-  // The staging above may have added the lock after all (`git add -A`).
-  if (notStaged && readGitVerse(cwd, "", AGENT8_LOCK_FILE) !== verse) note.verseIdentityHint = notStaged;
+    // The staging above may have added the lock after all (`git add -A`).
+    if (notStaged && readGitVerse(cwd, "", AGENT8_LOCK_FILE) !== verse) note.verseIdentityHint = notStaged;
 
-  // `git commit` takes the whole index, also what is staged outside the
-  // project folder. A commit made only for the game id must not carry that.
-  const staged = listRepoStaged(cwd);
-  const identityOnly = staged.inside.every((p) => (IDENTITY_FILES as readonly string[]).includes(p) && isIdentityChange(cwd, p));
-  if (identityOnly && staged.outside.length > 0) {
-    for (const { name, entry } of identityBefore) if (indexEntry(cwd, name) !== entry) setIndexEntry(cwd, name, entry);
-    note.verseIdentityHint = `The game id was not committed: it is the only change in the project folder, and the commit would also take ${staged.outside.length} file(s) staged outside it. Commit or unstage those, then run verse8_checkpoint again.`;
-    return { ok: false, error: "nothing_to_commit", hint: `no changes to checkpoint in the project folder. ${note.verseIdentityHint}` };
+    // Nothing to commit? Judge by the index, not the working tree — an
+    // unstaged .deployed must not count as a pending change.
+    if (listStagedFiles(cwd).length === 0) {
+      return {
+        ok: false,
+        error: "nothing_to_commit",
+        hint: "nothing staged; no changes to checkpoint",
+      };
+    }
+
+    // `git commit` takes the whole index, also what is staged outside the
+    // project folder. A commit made only for the game id must not carry that.
+    const staged = listRepoStaged(cwd);
+    identityOnly = staged.inside.every((p) => (IDENTITY_FILES as readonly string[]).includes(p) && isIdentityChange(cwd, p, readGitFile(cwd, "", p)));
+    if (identityOnly && staged.outside.length > 0) {
+      for (const { name, entry } of identityBefore) if (indexEntry(cwd, name) !== entry) setIndexEntry(cwd, name, entry);
+      note.verseIdentityHint = `The game id was not committed: it is the only change in the project folder, and the commit would also take ${staged.outside.length} file(s) staged outside it. Commit or unstage those, then run verse8_checkpoint again.`;
+      return { ok: false, error: "nothing_to_commit", hint: `no changes to checkpoint in the project folder. ${note.verseIdentityHint}` };
+    }
+  } catch (e) {
+    return stageFailed(e);
   }
 
   const { text: messageText, v8Format, subject, fileCount } = resolveMessage(

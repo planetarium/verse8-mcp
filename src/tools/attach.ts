@@ -120,7 +120,7 @@ export const attachInputSchema = z
       .refine(isSafeCliValue, { message: 'verseId must be letters, digits, "_", "." or "-", not starting with "-"' })
       .optional()
       .describe(
-        "The user's answer after a `verse_identity_mismatch` (.agent8.lock, .env or the git repository name different games): the id of the game this project is, one of those the error lists. Writes it to both files and does nothing else. Ask the user; never choose for them.",
+        "The user's answer after a `verse_identity_mismatch` (.agent8.lock, .env or the last commit name different games): the id of the game this project is, one of those the error lists. Writes it to both files and does nothing else. Ask the user; never choose for them.",
       ),
   })
   .strict();
@@ -230,7 +230,7 @@ export async function runAttach(
   }
 }
 
-/** The user's choice after a mismatch: `verseId`, one of the ids the project or its repository has, goes into both files. */
+/** The user's choice after a mismatch: `verseId`, one of the ids the project or its last commit has, goes into both files. */
 function chooseVerse(projectDir: string, verseId: string, overwriteEnv: boolean): AttachResult {
   if (overwriteEnv) {
     return { ok: false, error: "invalid_input", hint: "Pass either verseId (keep one of the existing games) or overwriteEnv (make a new one), not both." };
@@ -240,7 +240,7 @@ function chooseVerse(projectDir: string, verseId: string, overwriteEnv: boolean)
     return {
       ok: false,
       error: "invalid_input",
-      hint: `verseId must be an id the project already has: ${AGENT8_LOCK_FILE} has ${ids.lock ?? "none"}, ${ENV_FILE} has ${ids.env ?? "none"}${ids.git ? `, git has ${ids.git.join(" and ")}` : ""}. Nothing was changed.`,
+      hint: `verseId must be an id the project already has: ${AGENT8_LOCK_FILE} has ${ids.lock ?? "none"}, ${ENV_FILE} has ${ids.env ?? "none"}${ids.git ? `, the last commit has ${ids.git.join(" and ")}` : ""}. Nothing was changed.`,
     };
   }
   try {
