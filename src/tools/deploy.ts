@@ -11,7 +11,7 @@ import {
   type VerseInfo,
 } from "../api/v8MemeApi.js";
 import { detectAttachment } from "../context/attachment.js";
-import { resolveVerseIdentity } from "../context/envFile.js";
+import { readGitVerse, resolveVerseIdentity } from "../context/envFile.js";
 import { resolveJamProject, type JamProject } from "../context/msuProject.js";
 import { rejectedTokenHint, resolveToken, type TokenWhere } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
@@ -24,7 +24,6 @@ import { stepUsesShell, unsafeShellTokens } from "../util/shellArgv.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import {
   checkpointInputSchema,
-  readGitVerse,
   runCheckpoint,
   type CheckpointResult,
 } from "./checkpoint.js";

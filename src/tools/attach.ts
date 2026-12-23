@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { detectAttachment, type AttachmentState } from "../context/attachment.js";
+import { LOGIN_HINT } from "../util/hints.js";
 import { detectWorkspace } from "../context/workspace.js";
 import {
   AGENT8_LOCK_FILE,
@@ -119,7 +120,7 @@ export const attachInputSchema = z
       .refine(isSafeCliValue, { message: 'verseId must be letters, digits, "_", "." or "-", not starting with "-"' })
       .optional()
       .describe(
-        "The user's answer after a `verse_identity_mismatch` (.agent8.lock and .env name two different games): the id of the game this project is, one of the two. Writes it to both files and does nothing else. Ask the user; never choose for them.",
+        "The user's answer after a `verse_identity_mismatch` (.agent8.lock, .env or the git repository name different games): the id of the game this project is, one of those the error lists. Writes it to both files and does nothing else. Ask the user; never choose for them.",
       ),
   })
   .strict();
@@ -148,6 +149,7 @@ export type AttachResult =
   /** With `verseId`: only the game id was written. */
   | { ok: true; projectDir: string; identity: EnsureVerseIdentityResult; hint: string }
   | { ok: false; error: "invalid_input"; hint: string }
+  | { ok: false; error: "not_logged_in"; hint: string }
   | { ok: false; error: "not_a_verse_project"; hint: string }
   | { ok: false; error: "missing_git"; hint: string }
   | { ok: false; error: "attach_failed"; hint: string };
@@ -198,7 +200,14 @@ export async function runAttach(
     };
   }
 
-  const walletAddress = await resolveWalletAddress(projectDir, input.overwriteEnv === true);
+  const walletAddress = input.overwriteEnv ? await loggedInWallet(projectDir) : await resolveWalletAddress(projectDir);
+  if (input.overwriteEnv && !walletAddress) {
+    return {
+      ok: false,
+      error: "not_logged_in",
+      hint: `overwriteEnv makes a new game under the logged-in account, and that account could not be verified. Nothing was changed. To log in: ${LOGIN_HINT}; then re-run verse8_attach.`,
+    };
+  }
 
   try {
     const installed = applyAttachmentArtifacts(projectDir, {
@@ -221,17 +230,17 @@ export async function runAttach(
   }
 }
 
-/** The user's choice after a mismatch: `verseId`, one of the two ids, goes into both files. */
+/** The user's choice after a mismatch: `verseId`, one of the ids the project or its repository has, goes into both files. */
 function chooseVerse(projectDir: string, verseId: string, overwriteEnv: boolean): AttachResult {
   if (overwriteEnv) {
     return { ok: false, error: "invalid_input", hint: "Pass either verseId (keep one of the existing games) or overwriteEnv (make a new one), not both." };
   }
   const ids = readVerseIds(projectDir);
-  if (verseId !== ids.lock && verseId !== ids.env) {
+  if (verseId !== ids.lock && verseId !== ids.env && !ids.git?.includes(verseId)) {
     return {
       ok: false,
       error: "invalid_input",
-      hint: `verseId must be the id one of the two files already has: ${AGENT8_LOCK_FILE} has ${ids.lock ?? "none"}, ${ENV_FILE} has ${ids.env ?? "none"}. Nothing was changed.`,
+      hint: `verseId must be an id the project already has: ${AGENT8_LOCK_FILE} has ${ids.lock ?? "none"}, ${ENV_FILE} has ${ids.env ?? "none"}${ids.git ? `, git has ${ids.git.join(" and ")}` : ""}. Nothing was changed.`,
     };
   }
   try {
@@ -999,15 +1008,10 @@ function writeAgentsDoc(
 export const AGENTS_MD_TEMPLATE_SOURCE = AGENTS_MD_TEMPLATE;
 export { AGENTS_MD_TEMPLATE_HAS_CATALOG_MARKER };
 
-/**
- * Resolve wallet: the project's account (immutable once set) > the login's >
- * null. For a new id (`overwriteEnv`) the login's comes first.
- */
-async function resolveWalletAddress(projectDir: string, forNewId: boolean): Promise<string | null> {
+/** Resolve wallet: the project's account (immutable once set) > the login's > null. */
+async function resolveWalletAddress(projectDir: string): Promise<string | null> {
   const id = resolveVerseIdentity(projectDir);
-  const existing = id.ok ? id.account : null;
-  if (forNewId) return (await loggedInWallet(projectDir)) ?? existing;
-  return existing ?? loggedInWallet(projectDir);
+  return (id.ok ? id.account : null) ?? loggedInWallet(projectDir);
 }
 
 async function loggedInWallet(projectDir: string): Promise<string | null> {

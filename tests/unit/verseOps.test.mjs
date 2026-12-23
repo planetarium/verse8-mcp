@@ -133,6 +133,15 @@ test("mine: works without a verse in .env; asks for review info", async () => {
   );
 });
 
+test("mine: works while .agent8.lock and .env name two games", async () => {
+  const dir = project();
+  fs.writeFileSync(path.join(dir, ".agent8.lock"), "VITE_AGENT8_VERSE=0xother-1\n");
+  await withApi({ "GET /v1/verse/my": () => json(200, { total: 0, page: 1, limit: 20, items: [] }) }, async () => {
+    assert.equal((await run(dir, { action: "get" })).error, "verse_identity_mismatch");
+    assert.equal((await run(dir, { action: "mine" })).ok, true);
+  });
+});
+
 test("update without planId: preview only — changes listed, current visibility kept, no write call", async () => {
   const dir = project();
   await withApi({ "GET /v1/verse/verseId": () => json(200, LIVE) }, async (calls) => {

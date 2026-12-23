@@ -12,10 +12,16 @@ import {
   ENV_FILE,
   VERSE_KEY,
   ensureVerseIdentity,
+  MERGE_CONFLICT,
+  conflictedIdentityFiles,
+  hasMergeConflict,
+  isPlainLock,
   parseDotenv,
+  readGitFile,
+  readGitVerse,
   readVerseIds,
   resolveVerseIdentity,
-  upsertEnvLines,
+  withEnvValues,
 } from "../context/envFile.js";
 import { verifyToken } from "../api/v8MemeApi.js";
 import {
@@ -417,9 +423,11 @@ function mergeToolCalls(
   return result;
 }
 
+/** `identityOnly`: the commit holds nothing but the game id (`isIdentityChange`). */
 function resolveMessage(
   input: CheckpointInput,
   cwd: string,
+  identityOnly: boolean,
 ): {
   text: string;
   v8Format: boolean;
@@ -463,6 +471,15 @@ function resolveMessage(
     const subject = input.message.split(/\r?\n/)[0] ?? "";
     return { text: input.message, v8Format: false, subject, fileCount: 0 };
   }
+  if (identityOnly) {
+    // The caller changed nothing and may not know a commit is needed, so the
+    // commit-msg hook must not refuse it for a missing prompt.
+    const text = buildV8CommitMessage({
+      userPrompt: "Keep the game id in the repository",
+      workSummary: "Maintenance commit by verse8-mcp: only the game id in .agent8.lock / .env changed.",
+    });
+    return { text, v8Format: true, subject: text.split(/\r?\n/)[0] ?? "", fileCount: 0 };
+  }
   const fallback = "[verse8] checkpoint";
   return { text: fallback, v8Format: false, subject: fallback, fileCount: 0 };
 }
@@ -483,7 +500,7 @@ export interface IdentityNote {
  * Make `.agent8.lock` and `.env` name the project's game (carry an id over,
  * or mint one when neither has it). If both are intact this is a
  * zero-network noop. Failures never block a commit: they go into `note`.
- * Returns the settled game id, or null.
+ * Returns the game id to commit, or null.
  */
 async function settleIdentity(cwd: string, note: IdentityNote): Promise<string | null> {
   try {
@@ -500,11 +517,38 @@ async function settleIdentity(cwd: string, note: IdentityNote): Promise<string |
       return r.verse;
     }
     note.verseIdentityHint = r.hint;
+    // `.env` could not take the id, but the lock has it: that one still goes in.
+    if (r.status === "refused" && id.ok && id.file === AGENT8_LOCK_FILE) return id.verse;
   } catch (e) {
     note.verseIdentityHint = `The game id could not be written: ${(e as Error).message}`;
   }
   process.stderr.write(`[verse8-checkpoint] game id not settled (non-fatal): ${note.verseIdentityHint}\n`);
   return null;
+}
+
+const IDENTITY_FILES = [AGENT8_LOCK_FILE, ENV_FILE] as const;
+
+function git(cwd: string, args: string[], input = ""): string {
+  return execFileSync("git", args, { cwd, input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+}
+
+/** `name`'s index entry, "<mode> <sha> <stage>\t<path from the repository root>\0"; "" when it has none. */
+function indexEntry(cwd: string, name: string): string {
+  return git(cwd, ["ls-files", "-s", "-z", "--full-name", "--", name]);
+}
+
+/** Set `name`'s index entry (from `indexEntry`; "" removes it). */
+function setIndexEntry(cwd: string, name: string, entry: string): void {
+  if (entry === "") {
+    git(cwd, ["update-index", "--force-remove", "--", name]);
+    return;
+  }
+  // Writing the entry clears the user's "leave my local copy alone" flags;
+  // without them a later `git add -A` would stage the whole local file.
+  const flags = git(cwd, ["ls-files", "-v", "--", name]).charAt(0);
+  git(cwd, ["update-index", "-z", "--index-info"], entry);
+  if (/[a-z]/.test(flags)) git(cwd, ["update-index", "--assume-unchanged", "--", name]);
+  if (/s/i.test(flags)) git(cwd, ["update-index", "--skip-worktree", "--", name]);
 }
 
 /**
@@ -513,55 +557,64 @@ async function settleIdentity(cwd: string, note: IdentityNote): Promise<string |
  * would mint a new game. A file git already tracks gets only its id lines
  * changed, so the commit cannot hold two different ids and the user's other
  * edits stay out of it. `.env` is never forced in. Neither is a lock with
- * other keys (a copy of `.env`, say), which may be secrets.
+ * anything but the id in it (a copy of `.env`, say), which may be private.
+ * Returns why it staged nothing, or null.
  */
 // INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
-function stageIdentity(cwd: string, verse: string | null, note: IdentityNote): void {
-  if (!verse || readVerseIds(cwd).lock !== verse) return;
-  const run = (args: string[], input = "") => execFileSync("git", args, { cwd, input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+function stageIdentity(cwd: string, verse: string | null): string | null {
+  if (!verse || readVerseIds(cwd).lock !== verse) return null;
   const id = resolveVerseIdentity(cwd);
   const updates: Array<[string, string]> = [[VERSE_KEY, verse]];
   if (id.ok && id.account) updates.unshift([ACCOUNT_KEY, id.account]);
-  for (const name of [AGENT8_LOCK_FILE, ENV_FILE]) {
-    // "<mode> <sha> <stage>\t<path from the repository root>", as --index-info
-    // takes it. A link git tracks here is replaced by the regular file.
-    const entry = run(["ls-files", "-s", "-z", "--full-name", "--", name]);
-    const inGit = entry.startsWith("120000") ? null : readGitFile(cwd, "", name);
-    let body = inGit;
-    if (body === null) {
-      if (name === ENV_FILE) continue;
-      body = fs.readFileSync(path.join(cwd, name), "utf8");
-      const others = [...parseDotenv(body).keys()].filter((k) => k !== VERSE_KEY && k !== ACCOUNT_KEY);
-      if (others.length > 0) {
-        note.verseIdentityHint = `${AGENT8_LOCK_FILE} was not added to git by itself: it has other keys than the game id (${others.length}), which may be secrets. Tell the user; with only ${ACCOUNT_KEY} and ${VERSE_KEY} in it, the next checkpoint commits it.`;
-        return;
+  const changes: Array<{ name: string; body: string; entry: string }> = [];
+  for (const name of IDENTITY_FILES) {
+    const entry = indexEntry(cwd, name);
+    const inGit = readGitFile(cwd, "", name);
+    // A lock git tracks as a link, or with a committed conflict, is replaced
+    // by the file in the folder, like one git does not have.
+    const asFile = name === AGENT8_LOCK_FILE && (inGit === null || entry.startsWith("120000") || hasMergeConflict(inGit));
+    if (asFile) {
+      const raw = fs.readFileSync(path.join(cwd, name), "utf8");
+      if (!isPlainLock(raw)) {
+        return `${AGENT8_LOCK_FILE} was not added to git: it has other content than the game id, which may be private. Tell the user; with only ${ACCOUNT_KEY} and ${VERSE_KEY} in it, the next checkpoint commits it.`;
       }
-    } else if (parseDotenv(body).get(VERSE_KEY) === verse || (name === ENV_FILE && !parseDotenv(body).get(VERSE_KEY))) {
-      continue;
+      const prefix = git(cwd, ["rev-parse", "--show-prefix"]).replace(/\r?\n$/, "");
+      changes.push({ name, body: raw, entry: `100644 - 0\t${prefix}${name}\0` });
+    } else if (inGit !== null) {
+      const has = parseDotenv(inGit).get(VERSE_KEY);
+      if (has !== verse && (has || name === AGENT8_LOCK_FILE)) changes.push({ name, body: inGit, entry });
     }
-    const blob = run(["hash-object", "-w", "--stdin"], upsertEnvLines(body, updates)).trim();
-    const next = inGit !== null ? entry : `100644 - 0\t${run(["rev-parse", "--show-prefix"]).trimEnd()}${name}\0`;
-    // Writing the entry clears the user's "leave my local copy alone" flags;
-    // without them the `git add -A` below would stage the whole local file.
-    const flags = run(["ls-files", "-v", "--", name]).charAt(0);
-    run(["update-index", "-z", "--index-info"], next.replace(/^(\d+) \S+/, `$1 ${blob}`));
-    if (/[a-z]/.test(flags)) run(["update-index", "--assume-unchanged", "--", name]);
-    if (/s/i.test(flags)) run(["update-index", "--skip-worktree", "--", name]);
   }
+  const bodies = changes.map((c) => withEnvValues(c.body, updates));
+  if (bodies.includes(null)) {
+    const names = changes.filter((_, i) => bodies[i] === null).map((c) => c.name);
+    return `The game id was not added to git: the ${names.join(" and ")} git has does not read back with ${verse}. Tell the user; its ${VERSE_KEY} / ${ACCOUNT_KEY} lines have to be fixed by hand.`;
+  }
+  changes.forEach(({ name, entry }, i) => {
+    const blob = git(cwd, ["hash-object", "-w", "--stdin"], bodies[i]!).trim();
+    setIndexEntry(cwd, name, entry.replace(/^(\d+) \S+/, `$1 ${blob}`));
+  });
+  return null;
 }
 
-/** `file` as git has it at `rev` (`""` = the index); null when it does not have it. */
-function readGitFile(cwd: string, rev: string, file: string): string | null {
-  try {
-    return execFileSync("git", ["cat-file", "blob", `${rev}:./${file}`], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-  } catch {
-    return null;
-  }
+/** Does the staged version of `name` differ from the last commit's in its game id alone? */
+function isIdentityChange(cwd: string, name: string): boolean {
+  const after = readGitFile(cwd, "", name);
+  if (after === null) return false;
+  const before = readGitFile(cwd, "HEAD", name);
+  if (before === null) return isPlainLock(after);
+  const ids = parseDotenv(after);
+  return withEnvValues(before, [ACCOUNT_KEY, VERSE_KEY].flatMap((k) => (ids.has(k) ? [[k, ids.get(k)!] as [string, string]] : []))) === after;
 }
 
-/** The game id in `file` as git has it at `rev` (`""` = the index); null when it has none. */
-export function readGitVerse(cwd: string, rev: string, file: string): string | null {
-  return parseDotenv(readGitFile(cwd, rev, file) ?? "").get(VERSE_KEY) || null;
+/** Everything staged in the repository, split at the project folder. */
+function listRepoStaged(cwd: string): { inside: string[]; outside: string[] } {
+  const prefix = git(cwd, ["rev-parse", "--show-prefix"]).replace(/\r?\n$/, "");
+  const all = git(cwd, ["diff", "--cached", "--name-only", "--no-renames", "--no-relative", "-z"]).split("\0").filter(Boolean);
+  return {
+    inside: all.filter((p) => p.startsWith(prefix)).map((p) => p.slice(prefix.length)),
+    outside: all.filter((p) => !p.startsWith(prefix)),
+  };
 }
 
 export async function runCheckpoint(
@@ -629,11 +682,24 @@ async function runCheckpointSteps(
     };
   }
 
+  // `git add -A` would take conflict markers for the resolved text.
+  const conflicted = stageAll ? conflictedIdentityFiles(cwd) : [];
+  if (conflicted.length > 0) {
+    return {
+      ok: false,
+      error: "stage_failed",
+      hint: `Nothing was staged or committed: ${conflicted.join(" and ")} ${MERGE_CONFLICT}. Tell the user; resolve it, then re-run.`,
+    };
+  }
+
   // 1. Stage — remember the index first so a failure below can undo it.
   const indexBefore = snapshotIndex(cwd);
+  let identityBefore: Array<{ name: string; entry: string }> = [];
+  let notStaged: string | null = null;
   try {
+    identityBefore = IDENTITY_FILES.map((name) => ({ name, entry: indexEntry(cwd, name) }));
     // First, so that `files` may name an ignored lock.
-    stageIdentity(cwd, verse, note);
+    notStaged = stageIdentity(cwd, verse);
     if (hasFiles) {
       execFileSync("git", ["add", "--", ...input.files!], {
         cwd,
@@ -679,9 +745,23 @@ async function runCheckpointSteps(
     };
   }
 
+  // The staging above may have added the lock after all (`git add -A`).
+  if (notStaged && readGitVerse(cwd, "", AGENT8_LOCK_FILE) !== verse) note.verseIdentityHint = notStaged;
+
+  // `git commit` takes the whole index, also what is staged outside the
+  // project folder. A commit made only for the game id must not carry that.
+  const staged = listRepoStaged(cwd);
+  const identityOnly = staged.inside.every((p) => (IDENTITY_FILES as readonly string[]).includes(p) && isIdentityChange(cwd, p));
+  if (identityOnly && staged.outside.length > 0) {
+    for (const { name, entry } of identityBefore) if (indexEntry(cwd, name) !== entry) setIndexEntry(cwd, name, entry);
+    note.verseIdentityHint = `The game id was not committed: it is the only change in the project folder, and the commit would also take ${staged.outside.length} file(s) staged outside it. Commit or unstage those, then run verse8_checkpoint again.`;
+    return { ok: false, error: "nothing_to_commit", hint: `no changes to checkpoint in the project folder. ${note.verseIdentityHint}` };
+  }
+
   const { text: messageText, v8Format, subject, fileCount } = resolveMessage(
     input,
     cwd,
+    identityOnly,
   );
 
   // 2. Commit — message via a file (-F): it can be longer than argv allows.

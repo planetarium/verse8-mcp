@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import dotenv from "dotenv";
@@ -16,7 +17,9 @@ import { LOGIN_HINT } from "../util/hints.js";
  *   - A new id is minted only when neither file has one. Once set, an id is
  *     never replaced automatically: only `verse8_attach` with `verseId` (the
  *     user's choice between two ids) or `overwriteEnv` does that.
- *   - Two different ids are two different games. Nothing here picks one.
+ *   - Two different ids are two different games. Nothing here picks one. While
+ *     the lock has no id, the ids git already holds count too: otherwise a
+ *     carried-over or new id would silently repoint the repository.
  *
  * `resolveVerseIdentity` is the one reader and `ensureVerseIdentity` the one
  * writer. The preview alone follows the client's env files instead
@@ -176,10 +179,51 @@ function readIdentityFile(projectDir: string, name: string): IdentityFile {
   }
 }
 
+/** The identity files that still have conflict markers in the folder. */
+export function conflictedIdentityFiles(projectDir: string): string[] {
+  return [AGENT8_LOCK_FILE, ENV_FILE].filter((name) => readIdentityFile(projectDir, name).problem?.endsWith(MERGE_CONFLICT));
+}
+
+/** `file` as git has it at `rev` (`""` = the index); null when it does not have it. */
+export function readGitFile(cwd: string, rev: string, file: string): string | null {
+  try {
+    return execFileSync("git", ["cat-file", "blob", `${rev}:./${file}`], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return null;
+  }
+}
+
+/** The game id in `file` as git has it at `rev` (`""` = the index); null when it has none. */
+export function readGitVerse(cwd: string, rev: string, file: string): string | null {
+  return parseDotenv(readGitFile(cwd, rev, file) ?? "").get(VERSE_KEY) || null;
+}
+
+type NamedGame = Pick<IdentityFile, "verse" | "account">;
+
+/**
+ * The games the last commit and the index name, looked up only while the lock
+ * has no id: a project whose lock has one never starts git here. Empty for a
+ * folder that is not in git or has no commits.
+ */
+function gitGames(projectDir: string, lock: IdentityFile): NamedGame[] {
+  if (lock.verse) return [];
+  const games: NamedGame[] = [];
+  for (const rev of ["HEAD", ""]) {
+    for (const file of [AGENT8_LOCK_FILE, ENV_FILE]) {
+      const map = parseDotenv(readGitFile(projectDir, rev, file) ?? "");
+      const verse = map.get(VERSE_KEY);
+      if (verse && !games.some((g) => g.verse === verse)) games.push({ verse, account: map.get(ACCOUNT_KEY) || null });
+    }
+  }
+  return games;
+}
+
 /** The id each file names, as it may be shown (`shownValue`). */
 export interface VerseIds {
   lock: string | null;
   env: string | null;
+  /** The ids git holds; set only when the lock has none and git names a game. */
+  git?: string[];
 }
 
 export type VerseIdentity =
@@ -198,9 +242,15 @@ export type VerseIdentity =
 
 /** The game id each file names; null when it names none (or cannot be read). */
 export function readVerseIds(projectDir: string): VerseIds {
+  const lock = readIdentityFile(projectDir, AGENT8_LOCK_FILE);
+  return shownIds(lock, readIdentityFile(projectDir, ENV_FILE), gitGames(projectDir, lock));
+}
+
+function shownIds(lock: IdentityFile, env: IdentityFile, git: NamedGame[]): VerseIds {
   return {
-    lock: shownValue(readIdentityFile(projectDir, AGENT8_LOCK_FILE).verse),
-    env: shownValue(readIdentityFile(projectDir, ENV_FILE).verse),
+    lock: shownValue(lock.verse),
+    env: shownValue(env.verse),
+    ...(git.length > 0 ? { git: [...new Set(git.map((g) => shownValue(g.verse!)))] } : {}),
   };
 }
 
@@ -214,22 +264,19 @@ function accountInVerse(verse: string): string | null {
  * names this very game (the lock first, unless its account is unusable and
  * `.env`'s is not), then the account in the id itself.
  */
-function accountOf(verse: string, lock: IdentityFile, env: IdentityFile): string | null {
-  const own = [lock, env].flatMap((f) => (f.verse === verse && f.account ? [f.account] : []));
+function accountOf(verse: string, lock: NamedGame, env: NamedGame, git: NamedGame[]): string | null {
+  const own = [lock, env, ...git].flatMap((f) => (f.verse === verse && f.account ? [f.account] : []));
   return own.find(isSafeCliValue) ?? own[0] ?? accountInVerse(verse) ?? lock.account ?? env.account;
 }
 
 /** Which game the project is, without writing anything. */
 // INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
 export function resolveVerseIdentity(projectDir: string): VerseIdentity {
-  return judgeIdentity(
-    projectDir,
-    readIdentityFile(projectDir, AGENT8_LOCK_FILE),
-    readIdentityFile(projectDir, ENV_FILE),
-  );
+  const lock = readIdentityFile(projectDir, AGENT8_LOCK_FILE);
+  return judgeIdentity(projectDir, lock, readIdentityFile(projectDir, ENV_FILE), gitGames(projectDir, lock));
 }
 
-function judgeIdentity(projectDir: string, lock: IdentityFile, env: IdentityFile): VerseIdentity {
+function judgeIdentity(projectDir: string, lock: IdentityFile, env: IdentityFile, git: NamedGame[]): VerseIdentity {
   const problem = lock.problem ?? env.problem;
   if (problem) {
     return {
@@ -238,22 +285,27 @@ function judgeIdentity(projectDir: string, lock: IdentityFile, env: IdentityFile
       hint: `${problem}, so which game this project is cannot be read from it. Tell the user; when it is a readable regular file again, re-run.`,
     };
   }
-  if (lock.verse && env.verse && lock.verse !== env.verse) {
-    const verseIds = { lock: shownValue(lock.verse), env: shownValue(env.verse) };
+  const filesDiffer = lock.verse !== null && env.verse !== null && lock.verse !== env.verse;
+  if (filesDiffer || git.some((g) => g.verse !== env.verse)) {
+    const verseIds = shownIds(lock, env, git);
+    const what = filesDiffer
+      ? `${AGENT8_LOCK_FILE} and ${ENV_FILE} in ${projectDir} name two different games: ${AGENT8_LOCK_FILE} has ${verseIds.lock}, ${ENV_FILE} has ${verseIds.env}. `
+      : `${projectDir} and its git repository do not name the same game: ${ENV_FILE} has ${verseIds.env ?? "none"}, ${AGENT8_LOCK_FILE} has none, and git (the last commit or the staged files) has ${verseIds.git?.join(" and ")}. `;
     return {
       ok: false,
       error: "verse_identity_mismatch",
       verseIds,
       hint:
-        `${AGENT8_LOCK_FILE} and ${ENV_FILE} in ${projectDir} name two different games: ${AGENT8_LOCK_FILE} has ${verseIds.lock}, ${ENV_FILE} has ${verseIds.env}. ` +
-        `Ask the user which game this project is; do not choose for them, and do not assume ${AGENT8_LOCK_FILE} is right (the web editor may have made a new id there). ` +
+        what +
+        `Ask the user which game this project is; do not choose for them` +
+        (filesDiffer ? `, and do not assume ${AGENT8_LOCK_FILE} is right (the web editor may have made a new id there). ` : `. `) +
         `verse8_deploy_status with verseId shows what each id is published as. ` +
         `Then call verse8_attach({projectDir: ${JSON.stringify(projectDir)}, verseId: "<the id the user chose>"}), which writes that id to both files, and re-run.`,
     };
   }
   const file = lock.verse ? AGENT8_LOCK_FILE : env.verse ? ENV_FILE : null;
   const verse = lock.verse ?? env.verse;
-  const account = verse ? accountOf(verse, lock, env) : (lock.account ?? env.account);
+  const account = verse ? accountOf(verse, lock, env, git) : (lock.account ?? env.account);
   if ((verse && !isSafeCliValue(verse)) || (account && !isSafeCliValue(account))) {
     return {
       ok: false,
@@ -292,6 +344,7 @@ export function ensureVerseIdentity(
   const tool = opts.tool ?? "verse8_attach";
   const lock = readIdentityFile(projectDir, AGENT8_LOCK_FILE);
   const env = readIdentityFile(projectDir, ENV_FILE);
+  const git = gitGames(projectDir, lock);
   const forced = opts.overwrite === true || opts.chosenVerse !== undefined;
 
   let verse: string | null;
@@ -301,9 +354,9 @@ export function ensureVerseIdentity(
     const problem = lock.problem ?? env.problem;
     if (problem) throw new ProjectWriteError(`refusing to write the game id: ${problem}. When it is a readable regular file again, run ${tool} again.`);
     verse = opts.overwrite ? null : opts.chosenVerse!;
-    account = verse ? accountOf(verse, lock, env) : null;
+    account = verse ? accountOf(verse, lock, env, git) : null;
   } else {
-    const id = judgeIdentity(projectDir, lock, env);
+    const id = judgeIdentity(projectDir, lock, env, git);
     if (!id.ok) {
       return id.error === "verse_identity_mismatch"
         ? { status: "verse-mismatch", hint: id.hint, verseIds: id.verseIds }
@@ -354,9 +407,9 @@ export function ensureVerseIdentity(
   try {
     if (changes.length > 0) writeIdentity(projectDir, tool, changes);
   } catch (e) {
-    // Only the lock was to be written, from a `.env` that leads outside the
-    // project: that file already has the id, so nothing is broken by leaving
-    // both as they are.
+    // Nothing was written. A `.env` link that leads outside the project is an
+    // error only when `.env` itself was to change.
+    if (e instanceof LinkedEnvError && !forced) return { status: "refused", hint: e.message };
     if (e instanceof ProjectWriteError && !forced && !written.includes(ENV_FILE)) return { status: "refused", hint: e.message };
     throw e;
   }
@@ -384,18 +437,44 @@ function writeIdentity(
   const writer = projectWriter(projectDir, { tool });
   // Before any write: a `.env` value read through a link that leads outside
   // must not reach the lock, which gets committed (INV-14).
-  writer.assertInside(path.join(projectDir, ENV_FILE));
+  const envPath = path.join(projectDir, ENV_FILE);
+  writer.assertInside(envPath);
+  // INV-14: a linked `.env` is read but not rewritten (that would turn the link into a file)
+  if (changes.some((c) => c.name === ENV_FILE) && fs.lstatSync(envPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new LinkedEnvError(`${envPath} is a link, which ${tool} does not rewrite, so the game id was not written to it or to ${AGENT8_LOCK_FILE}. Tell the user; put a regular file in its place and run ${tool} again.`);
+  }
   const files = changes.map(({ name, body, updates }) => {
-    const data = upsertEnvLines(body, updates);
-    const read = parseDotenv(data);
-    // An odd file (the key's line inside another key's quoted text, say)
-    // could read back as something else than what was written.
-    if (updates.some(([key, value]) => read.get(key) !== value)) {
+    const data = withEnvValues(body, updates);
+    if (data === null) {
       throw new Error(`could not set the game id in ${path.join(projectDir, name)}: the file does not read back as written. Fix its ${VERSE_KEY} / ${ACCOUNT_KEY} lines by hand, then re-run ${tool}.`);
     }
     return { target: path.join(projectDir, name), data };
   });
   writer.writeFilesAtomic(files);
+}
+
+/** A write that would replace a linked `.env`. */
+class LinkedEnvError extends ProjectWriteError {}
+
+/**
+ * `body` with `updates` set, or null when it does not read back that way: in
+ * an odd file the key's line can sit inside another key's quoted text.
+ */
+export function withEnvValues(body: string, updates: Array<[string, string]>): string | null {
+  const data = upsertEnvLines(body, updates);
+  const read = parseDotenv(data);
+  return updates.every(([key, value]) => read.get(key) === value) ? data : null;
+}
+
+/**
+ * Has a lock nothing but the standard header, blank lines and the two keys?
+ * Anything else — a comment too — may be private, so such a lock is not
+ * forced past `.gitignore`.
+ */
+export function isPlainLock(raw: string): boolean {
+  const header = new Set(LOCK_HEADER.split("\n"));
+  const key = new RegExp(`^(?:${ACCOUNT_KEY}|${VERSE_KEY})=(["']?)[A-Za-z0-9_.-]*\\1$`);
+  return raw.split("\n").every((line) => header.has(line.trim()) || key.test(line.trim()));
 }
 
 /** `@agent8/deploy`'s own record of the verse / account, at the project root. */

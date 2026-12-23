@@ -156,7 +156,8 @@ export async function runVerseOps(input: VerseOpsInput, serverCwd: string = proc
 
 async function runVerseOpsWith(input: VerseOpsInput, serverCwd: string, auth: TokenResolution, host: ConfirmHost | undefined): Promise<VerseOpsResult> {
   const ctx = resolveVerseContext(input, serverCwd, auth);
-  if (!ctx.ok && !(input.action === "mine" && ctx.error === "missing_verse_env")) return ctx as OpFail;
+  // `mine` needs only the login, whatever the project's game id looks like.
+  if (!ctx.ok && input.action !== "mine") return ctx as OpFail;
   try {
     switch (input.action) {
       case "get": {
@@ -166,7 +167,6 @@ async function runVerseOpsWith(input: VerseOpsInput, serverCwd: string, auth: To
         return { ok: true, action: "get", verse: summarizeVerse(v.verse) };
       }
       case "mine": {
-        // Needs only the login, not a verse in .env.
         const token = auth.token;
         if (!token) return opFail("not_logged_in", LOGIN_HINT);
         const r = await v8Request<{ total: number; page: number; limit: number; items: VerseInfo[] }>("GET", "/v1/verse/my", {

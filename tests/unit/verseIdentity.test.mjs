@@ -381,32 +381,46 @@ test("runCheckpoint: a failed commit takes the force-added lock out of the index
   assert.equal(readVerseIds(dir).lock, A, "the file itself stays for the next try");
 });
 
-test("runCheckpoint: the hooks verse8_attach installs let the lock through", async () => {
-  const { dir, root } = makeProject({ env: ids(A) });
-  assert.equal((await attach(dir)).ok, true);
-  assert.equal(exists(dir, ".git/hooks/pre-commit"), true);
-  // The hooks run `verse8-mcp` from PATH.
+/** Run `fn` with `verse8-mcp`, which the hooks verse8_attach installs call, on PATH. */
+async function withHookCli(root, fn) {
   const cli = fileURLToPath(new URL("../../dist/index.js", import.meta.url)).split(path.sep).join("/");
   write(root, "verse8-mcp", `#!/bin/sh\nexec node "${cli}" "$@"\n`);
   fs.chmodSync(path.join(root, "verse8-mcp"), 0o755);
-  const savedPath = process.env.PATH;
-  process.env.PATH = root + path.delimiter + savedPath;
-  let r;
+  const saved = process.env.PATH;
+  process.env.PATH = root + path.delimiter + saved;
   try {
-    r = await checkpoint(dir, {
-      skipAttachCheck: false,
-      message: undefined,
-      userPrompt: "add a game",
-      model: "test-model",
-      provider: "test",
-      problemStatement: "The game id was not in git.",
-      workSummary: "Committed the project.",
-    });
+    return await fn();
   } finally {
-    process.env.PATH = savedPath;
+    process.env.PATH = saved;
   }
+}
+
+test("runCheckpoint: the hooks verse8_attach installs let the lock through", async () => {
+  const { dir, root } = makeProject({ env: ids(A) });
+  assert.equal((await attach(dir)).ok, true);
+  const r = await withHookCli(root, () =>
+    checkpoint(dir, { skipAttachCheck: false, message: undefined, userPrompt: "add a game", model: "test-model", provider: "test" }),
+  );
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.ok(lastCommit(dir).includes(".agent8.lock"));
+});
+
+test("runCheckpoint without a message: a commit of the id alone passes the real commit-msg hook; any other change is still refused", async () => {
+  const { dir, root } = makeProject({ env: ids(A), ignore: "node_modules\n" });
+  assert.equal((await attach(dir)).ok, true);
+  // As before the upgrade: attached and committed, but no lock.
+  fs.rmSync(path.join(dir, ".agent8.lock"));
+  git(dir, "add", "-A");
+  git(dir, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "attached");
+  await withHookCli(root, async () => {
+    const r = await checkpoint(dir, { skipAttachCheck: false, message: undefined });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.v8Format, true);
+    assert.deepEqual(lastCommit(dir), [".agent8.lock"]);
+    // An .env edit is the user's change, not the id's.
+    fs.appendFileSync(path.join(dir, ".env"), "OTHER=1\n");
+    assert.equal((await checkpoint(dir, { skipAttachCheck: false, message: undefined })).error, "commit_failed");
+  });
 });
 
 test("runCheckpoint files: a tracked .env with another id gets the new id in the commit, not the user's other edits", async () => {
@@ -429,7 +443,7 @@ test("runCheckpoint: an ignored lock with other keys (a copy of .env) is not for
   write(dir, "game.js", "v2\n");
   const r = await checkpoint(dir);
   assert.equal(r.ok, true, JSON.stringify(r));
-  assert.match(r.verseIdentityHint, /other keys/);
+  assert.match(r.verseIdentityHint, /other content/);
   assert.doesNotMatch(JSON.stringify(r), /s3cret/);
   assert.deepEqual(lastCommit(dir), ["game.js"]);
 });
@@ -498,6 +512,264 @@ test("runCheckpoint: two ids → the work is committed, the ignored lock is not 
   assert.match(r.verseIdentityHint, /two different games/);
   assert.deepEqual(lastCommit(dir), ["game.js"]);
   assert.deepEqual(readVerseIds(dir), { lock: A, env: B });
+});
+
+test("runCheckpoint: a conflicted identity file stops the default mode before anything is staged", async () => {
+  for (const name of [".agent8.lock", ".env"]) {
+    const { dir } = makeProject({ lock: ids(A), env: ids(A), ignore: "node_modules\n" });
+    write(dir, name, `<<<<<<< HEAD\n${ids(A)}=======\n${ids(B)}>>>>>>> other\n`);
+    write(dir, "game.js", "v2\n");
+    const head = git(dir, "rev-parse", "HEAD");
+    const r = await checkpoint(dir);
+    assert.equal(r.error, "stage_failed", name);
+    assert.match(r.hint, new RegExp(`${name.replace(".", "\\.")} has an unresolved git merge conflict`));
+    assert.equal(git(dir, "rev-parse", "HEAD"), head);
+    assert.equal(git(dir, "diff", "--cached", "--name-only"), "");
+  }
+});
+
+test("runCheckpoint: an ignored lock with a comment of the user's is not forced in; the standard header is fine", async () => {
+  const { dir } = makeProject({ lock: `# API_SECRET=s3cret\n${ids(A)}`, env: ids(A) });
+  write(dir, "game.js", "v2\n");
+  const r = await checkpoint(dir);
+  assert.match(r.verseIdentityHint, /other content/);
+  assert.deepEqual(lastCommit(dir), ["game.js"]);
+  fs.rmSync(path.join(dir, ".agent8.lock"));
+  assert.equal((await checkpoint(dir)).ok, true);
+  assert.match(read(dir, ".agent8.lock"), /^# Auto-generated by Agent8/);
+  assert.deepEqual(lastCommit(dir), [".agent8.lock"]);
+});
+
+test("runCheckpoint: a lock with other content that `git add -A` does add is not reported as left out", async () => {
+  const { dir } = makeProject({ env: ids(A), ignore: "node_modules\n" });
+  write(dir, ".agent8.lock", `NOTE=1\n${ids(A)}`);
+  const r = await checkpoint(dir);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(lastCommit(dir), [".agent8.lock"]);
+  assert.equal(r.verseIdentityHint, undefined);
+});
+
+test("runCheckpoint: a committed lock whose id line sits inside quoted text is not rewritten to a wrong id", async () => {
+  const odd = `${ids(A)}NOTE="\nVITE_AGENT8_VERSE=example\n"\n`;
+  const { dir } = makeProject({ lock: odd, env: ids(A), ignore: ".env\n" });
+  write(dir, ".agent8.lock", ids(B));
+  write(dir, ".env", ids(B));
+  write(dir, "game.js", "v2\n");
+  const r = await checkpoint(dir, { files: ["game.js"] });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.match(r.verseIdentityHint, /does not read back/);
+  assert.deepEqual(lastCommit(dir), ["game.js"]);
+  assert.equal(git(dir, "show", "HEAD:.agent8.lock"), odd.trim());
+});
+
+// ── an id git already has ───────────────────────────────────────────────────
+
+/** Only `.env` is committed, with game A; the folder has no lock. */
+const gitNamesA = () => makeProject({ env: ids(A), ignore: "/.agent8.lock\n" });
+
+// INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
+test("no lock, and git names another game than .env: nothing is written, the publish stops, and the user can choose either id", async () => {
+  for (const chosen of [A, B]) {
+    const { dir } = gitNamesA();
+    write(dir, ".env", ids(B));
+    write(dir, "game.js", "v2\n");
+    const r = await checkpoint(dir, { files: ["game.js"] });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.match(r.verseIdentityHint, /do not name the same game/);
+    assert.deepEqual(lastCommit(dir), ["game.js"]);
+    assert.equal(exists(dir, ".agent8.lock"), false);
+    assert.equal(read(dir, ".env"), ids(B));
+    for (const dryRun of [true, false]) {
+      const d = await deploy(dir, { dryRun });
+      assert.deepEqual([d.stage, d.error, d.verseIds], ["preflight", "verse_identity_mismatch", { lock: null, env: B, git: [A] }]);
+    }
+    assert.equal((await attach(dir, { verseId: "0xccc-3" })).error, "invalid_input");
+    assert.equal((await attach(dir, { verseId: chosen })).ok, true);
+    assert.deepEqual(resolveVerseIdentity(dir), { ok: true, verse: chosen, account: chosen.split("-")[0], file: ".agent8.lock", accounts: null });
+    write(dir, "game.js", "v3\n");
+    assert.equal((await checkpoint(dir, { files: ["game.js"] })).verseIdentityHint, undefined);
+    for (const f of [".agent8.lock", ".env"]) assert.match(git(dir, "show", `HEAD:${f}`), new RegExp(`VERSE=${chosen}`));
+  }
+});
+
+test("no id left in the folder, but git names a game: no new id is made", async () => {
+  const { dir } = gitNamesA();
+  fs.rmSync(path.join(dir, ".env"));
+  const r = ensureVerseIdentity(dir, "0xccc");
+  assert.equal(r.status, "verse-mismatch");
+  assert.deepEqual(r.verseIds, { lock: null, env: null, git: [A] });
+  assert.deepEqual([exists(dir, ".env"), exists(dir, ".agent8.lock")], [false, false]);
+});
+
+test("an id that is only staged counts as git's; a lock with an id, a folder outside git and a repository without commits do not ask git", () => {
+  const { dir } = makeProject({ lock: ids(B) });
+  write(dir, ".agent8.lock", ids(A));
+  git(dir, "add", "-f", ".agent8.lock");
+  assert.equal(resolveVerseIdentity(dir).verse, A, "the lock's own id decides");
+  fs.rmSync(path.join(dir, ".agent8.lock"));
+  write(dir, ".env", ids(B));
+  assert.deepEqual(resolveVerseIdentity(dir).verseIds?.git, [A]);
+
+  const plain = tmp();
+  write(plain, ".env", ids(A));
+  assert.equal(ensureVerseIdentity(plain, null).verse, A);
+  const fresh = tmp();
+  git(fresh, "init", "-q");
+  assert.equal(ensureVerseIdentity(fresh, "0xccc").minted, true);
+});
+
+// ── a project in a subfolder of a larger repository ─────────────────────────
+
+/** An existing project at `games/one`, with both identity files ignored. */
+function makeNested() {
+  const { dir: top } = makeProject();
+  const dir = path.join(top, "games", "one");
+  fs.mkdirSync(path.join(dir, ".verse8"), { recursive: true });
+  write(dir, ".verse8/project.json", JSON.stringify({ version: 1, projectId: "one" }));
+  write(dir, ".gitignore", ".env*\n/.agent8.lock\n");
+  write(dir, "game.js", "v1\n");
+  write(dir, ".env", ids(A));
+  git(top, "add", "-A");
+  git(top, "commit", "-q", "-m", "nested");
+  return { top, dir };
+}
+
+test("runCheckpoint in a subfolder: an ignored lock is committed for the first time at the project's path", async () => {
+  for (const extra of [{}, { files: ["game.js"] }, { stageAll: false }]) {
+    const { top, dir } = makeNested();
+    if (extra.stageAll !== false) write(dir, "game.js", "v2\n");
+    const r = await checkpoint(dir, extra);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.deepEqual(lastCommit(top).filter((f) => f.endsWith(".lock")), ["games/one/.agent8.lock"]);
+    assert.match(git(top, "show", "HEAD:games/one/.agent8.lock"), new RegExp(`VERSE=${A}`));
+  }
+});
+
+test("runCheckpoint in a subfolder: files staged outside it are not committed for the id's sake, and stay staged", async () => {
+  for (const extra of [{}, { files: ["game.js"] }, { stageAll: false }]) {
+    const { top, dir } = makeNested();
+    write(top, "other.js", "another session\n");
+    git(top, "add", "other.js");
+    const head = git(top, "rev-parse", "HEAD");
+    const r = await checkpoint(dir, extra);
+    assert.equal(r.error, "nothing_to_commit", JSON.stringify(r));
+    assert.match(r.verseIdentityHint, /1 file\(s\) staged outside/);
+    assert.equal(git(top, "rev-parse", "HEAD"), head);
+    assert.equal(git(top, "diff", "--cached", "--name-only"), "other.js");
+  }
+});
+
+// ── writing the files ───────────────────────────────────────────────────────
+
+/** Run `fn` with `fs[name]` replaced, for the modules under test too. */
+function withFs(name, replacement, fn) {
+  const real = nodeFs[name];
+  nodeFs[name] = (...args) => replacement(real, ...args);
+  syncBuiltinESMExports();
+  try {
+    return fn();
+  } finally {
+    nodeFs[name] = real;
+    syncBuiltinESMExports();
+  }
+}
+
+test("a temp file that cannot be deleted does not turn a finished write into a failure, and git never sees it", () => {
+  const { dir } = makeProject({ lock: ids(A), env: `API_SECRET=s3cret\n${ids(A)}`, ignore: ".env\n" });
+  const keep = (real, p, ...rest) => {
+    if (String(p).includes(".verse8-tmp-")) throw new Error("EBUSY: test");
+    return real(p, ...rest);
+  };
+  const r = withFs("rmSync", keep, () => ensureVerseIdentity(dir, "0xccc", { overwrite: true }));
+  assert.equal(r.status, "overwrote");
+  assert.equal(readVerseIds(dir).env, r.verse);
+  const left = fs.readdirSync(dir).filter((f) => f.startsWith(".verse8-tmp-"));
+  assert.equal(left.length, 1, "the leftover this test is about");
+  git(dir, "add", "-A");
+  assert.deepEqual(git(dir, "diff", "--cached", "--name-only").split("\n"), [".agent8.lock"]);
+
+  // And it does not hide why a write failed.
+  const failRename = (real, from, to) => {
+    if (path.basename(to) === ".env") throw new Error("EPERM: the real reason");
+    return real(from, to);
+  };
+  assert.throws(
+    () => withFs("rmSync", keep, () => withFs("renameSync", failRename, () => ensureVerseIdentity(dir, "0xccc", { overwrite: true }))),
+    /the real reason/,
+  );
+});
+
+// INV-14: Attach writes never leave the project folder
+test("a linked .env is read but never rewritten", (t) => {
+  const { dir } = makeProject({ ignore: ".env*\n" });
+  write(dir, ".env.shared", "OTHER=1\n");
+  if (!tryLink(".env.shared", path.join(dir, ".env"), t)) return;
+  write(dir, ".agent8.lock", ids(A));
+  const r = ensureVerseIdentity(dir, "0xaaa");
+  assert.equal(r.status, "refused");
+  assert.match(r.hint, /\.env is a link/);
+  assert.throws(() => ensureVerseIdentity(dir, "0xaaa", { overwrite: true }), /\.env is a link/);
+  assert.equal(fs.lstatSync(path.join(dir, ".env")).isSymbolicLink(), true);
+  assert.equal(read(dir, ".env.shared"), "OTHER=1\n");
+  assert.equal(read(dir, ".agent8.lock"), ids(A));
+  // Its id still counts, and can be carried over to the lock.
+  fs.rmSync(path.join(dir, ".agent8.lock"));
+  write(dir, ".env.shared", ids(B));
+  assert.deepEqual(ensureVerseIdentity(dir, "0xbbb").written, [".agent8.lock"]);
+  assert.equal(readVerseIds(dir).lock, B);
+});
+
+test("runCheckpoint: a linked .env without the id does not keep the lock out of the commit", async (t) => {
+  const { dir } = makeProject({ ignore: ".env*\n/.agent8.lock\n" });
+  write(dir, ".env.shared", "OTHER=1\n");
+  if (!tryLink(".env.shared", path.join(dir, ".env"), t)) return;
+  write(dir, ".agent8.lock", ids(A));
+  const r = await checkpoint(dir);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.match(r.verseIdentityHint, /\.env is a link/);
+  assert.deepEqual(lastCommit(dir), [".agent8.lock"]);
+});
+
+// ── verse8_attach overwriteEnv uses the login ───────────────────────────────
+
+test("runAttach overwriteEnv: the new id is the logged-in wallet's; without a verified wallet nothing is written", async () => {
+  const { dir } = makeProject({ lock: ids(A), env: ids(A) });
+  const saved = globalThis.fetch;
+  const answer = (status, body) => {
+    globalThis.fetch = async () => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  };
+  try {
+    answer(503, {});
+    const failed = await withToken(() => attach(dir, { overwriteEnv: true }));
+    assert.equal(failed.error, "not_logged_in", JSON.stringify(failed));
+    assert.deepEqual(readVerseIds(dir), { lock: A, env: A });
+    assert.equal(exists(dir, "AGENTS.md"), false, "no attach step ran");
+
+    answer(200, { walletAddress: "0xccc" });
+    const r = await withToken(() => attach(dir, { overwriteEnv: true }));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const id = resolveVerseIdentity(dir);
+    assert.match(id.verse, /^0xccc-\d+$/);
+    assert.equal(id.account, "0xccc");
+    assert.equal(readVerseIds(dir).env, id.verse);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test("resolveVerseIdentity: an unusable account in the lock gives way to .env's for the same game", () => {
+  const dir = tmp();
+  write(dir, ".agent8.lock", `VITE_AGENT8_ACCOUNT="not an account"\nVITE_AGENT8_VERSE=${A}\n`);
+  write(dir, ".env", ids(A));
+  assert.equal(resolveVerseIdentity(dir).account, "0xaaa");
+});
+
+test("a committed lock that is a link or has a merge conflict is refused for buildFrom \"head\"", () => {
+  const dir = tmp();
+  const problem = (mode, body) => deployInputProblem(dir, { committed: { ".agent8.lock": { mode, body: Buffer.from(body) } } });
+  assert.match(problem("120000", "/somewhere/else"), /committed \.agent8\.lock .* is a link/);
+  assert.match(problem("100644", `<<<<<<< HEAD\n${ids(A)}=======\n${ids(B)}>>>>>>> other\n`), /committed \.agent8\.lock .* merge conflict/);
+  assert.equal(problem("100644", ids(A)), null);
 });
 
 // ── the tools that act on the published game ────────────────────────────────

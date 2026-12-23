@@ -19,25 +19,26 @@ export interface AtomicWriteOptions {
   exactMode?: boolean;
 }
 
-function tempBeside(filePath: string): string {
-  return path.join(
-    path.dirname(filePath),
-    `.${path.basename(filePath)}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`,
-  );
-}
-
 /**
- * Replace several files, all or none. The new contents and copies of the old
- * ones are on disk before the first rename, so neither a failed write nor
- * putting a file back needs more disk space. A failure leaves every file as
- * it was; the error is the caller's. When a file cannot even be put back, its
- * old content stays in the temp copy the error names.
+ * Replace several files of one filesystem, all or none. The new contents and
+ * copies of the old ones are on disk before the first rename, so neither a
+ * failed write nor putting a file back needs more disk space. A failure leaves
+ * every file as it was; the error is the caller's. When a file cannot even be
+ * put back, its old content stays in the copy the error names.
+ *
+ * Both sit in a folder that ignores itself (`.gitignore` with `*`), so a copy
+ * left behind — a crash, a delete that fails — is never picked up by git. The
+ * `.gitignore` goes last, and a failed cleanup changes nothing about the
+ * outcome of the write.
  */
 export function atomicWriteFilesSync(files: ReadonlyArray<{ filePath: string; body: string }>): void {
-  const staged = files.map(({ filePath, body }) => ({ filePath, body, next: tempBeside(filePath), old: tempBeside(filePath), existed: false }));
+  if (files.length === 0) return;
+  const tmp = fs.mkdtempSync(path.join(path.dirname(files[0].filePath), ".verse8-tmp-"));
+  const staged = files.map(({ filePath, body }, i) => ({ filePath, body, next: path.join(tmp, `${i}.new`), old: path.join(tmp, `${i}.old`), existed: false }));
   const replaced: typeof staged = [];
   const kept: typeof staged = [];
   try {
+    fs.writeFileSync(path.join(tmp, ".gitignore"), "*\n");
     for (const f of staged) {
       f.existed = fs.existsSync(f.filePath);
       // A replaced file keeps its permissions, and the temp file is never wider.
@@ -64,10 +65,18 @@ export function atomicWriteFilesSync(files: ReadonlyArray<{ filePath: string; bo
     const where = kept.map((f) => (f.existed ? `${f.filePath} (its old content is in ${f.old})` : `${f.filePath} (delete it)`)).join(", ");
     throw new Error(`${(e as Error).message}; and could not put back ${where}`);
   } finally {
-    for (const f of staged) {
-      fs.rmSync(f.next, { force: true });
-      if (!kept.includes(f)) fs.rmSync(f.old, { force: true });
-    }
+    if (!kept.some((f) => f.existed)) removeTempFolder(tmp);
+  }
+}
+
+/** Best effort: the `.gitignore` stays as long as anything else does. */
+function removeTempFolder(dir: string): void {
+  try {
+    for (const name of fs.readdirSync(dir)) if (name !== ".gitignore") fs.rmSync(path.join(dir, name), { force: true });
+    fs.rmSync(path.join(dir, ".gitignore"), { force: true });
+    fs.rmdirSync(dir);
+  } catch {
+    /* left behind, ignored by git */
   }
 }
 
@@ -76,7 +85,10 @@ export function atomicWriteFileSync(
   body: string | Buffer,
   opts: AtomicWriteOptions = {},
 ): void {
-  const tmp = tempBeside(filePath);
+  const tmp = path.join(
+    path.dirname(filePath),
+    `.${path.basename(filePath)}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`,
+  );
   const writeOpts: fs.WriteFileOptions =
     opts.mode !== undefined ? { mode: opts.mode } : {};
   try {
