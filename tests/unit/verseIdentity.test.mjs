@@ -378,6 +378,10 @@ test("runCheckpoint stageAll:false: a tracked lock is listed when the user edite
     assert.equal(r.error, "files_required", `${where}: ${JSON.stringify(r)}`);
     assert.deepEqual(r.changedFiles, [".agent8.lock"], where);
   }
+  // Nor is a blank line in the user's quoted text ours.
+  const quoted = makeProject({ lock: `NOTE="a\nb"\n${ids(A)}`, env: ids(A), ignore: ".env\n" }).dir;
+  write(quoted, ".agent8.lock", `NOTE="a\n\nb"\n${ids(A)}`);
+  assert.equal((await checkpoint(quoted, { stageAll: false })).error, "files_required");
   // A new id alone is not the caller's to list.
   const { dir } = makeProject({ lock: ids(A), env: ids(A), ignore: ".env\n" });
   ensureVerseIdentity(dir, "0xccc", { overwrite: true });
@@ -534,7 +538,8 @@ for (const size of [5, 7, 32]) test(`a merge conflict (markers of ${size}) betwe
   assert.match(deployInputProblem(dir), /merge conflict/);
   assert.equal((await deploy(dir, { dryRun: true })).error, "invalid_input");
   const r = await checkpoint(dir, { files: ["game.js"] });
-  assert.match(r.verseIdentityHint, /merge conflict/);
+  assert.equal(r.ok, false);
+  assert.match(r.hint, /merge conflict/);
   assert.equal(exists(dir, ".env"), false, "no id was taken from it");
 });
 
@@ -682,6 +687,44 @@ test("no lock, and the last commit names another game: a commit that would chang
     assert.equal((await checkpoint(dir)).ok, true, name);
     assert.match(git(dir, "show", "HEAD:.env"), new RegExp(`VERSE=${A}`), name);
   }
+});
+
+test("the last commit's id is also kept while the lock cannot be used", async (t) => {
+  const { dir } = gitNamesA();
+  if (!tryLink("nowhere", path.join(dir, ".agent8.lock"), t)) return;
+  write(dir, ".env", ids(B));
+  const before = indexOf(dir);
+  const r = await checkpoint(dir);
+  assert.equal(r.error, "verse_identity_mismatch", JSON.stringify(r));
+  assert.match(r.hint, /\.agent8\.lock is a link/);
+  assert.equal(indexOf(dir), before);
+});
+
+test("runCheckpoint: more than 1 MB of staged paths is not taken for nothing staged, and local state still stays out", async () => {
+  const { dir } = makeProject({ env: ids(A) });
+  write(dir, ".deployed", "{}\n");
+  git(dir, "add", ".deployed");
+  const blob = git(dir, "rev-parse", ":.deployed");
+  const many = Array.from({ length: 6000 }, (_, i) => `100644 ${blob} 0\tassets/${String(i).padStart(200, "x")}\n`).join("");
+  execFileSync("git", ["update-index", "--index-info"], { cwd: dir, input: many });
+  const r = await checkpoint(dir, { files: ["game.js"] });
+  assert.equal(r.ok, true, JSON.stringify(r).slice(0, 500));
+  const tree = execFileSync("git", ["ls-tree", "--name-only", "HEAD"], { cwd: dir, encoding: "utf8" }).split("\n");
+  assert.deepEqual([tree.includes("assets"), tree.includes(".deployed")], [true, false]);
+});
+
+test("runCheckpoint: a file in a folder git has under the name .env is not taken for .env", async () => {
+  const { dir } = makeProject({ ignore: "/.agent8.lock\n" });
+  fs.mkdirSync(path.join(dir, ".env"));
+  write(dir, ".env/prod.env", ids(A));
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "folder");
+  fs.rmSync(path.join(dir, ".env"), { recursive: true });
+  write(dir, ".env", ids(B));
+  write(dir, "game.js", "v2\n");
+  const r = await checkpoint(dir, { files: ["game.js"] });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(lastCommit(dir), [".agent8.lock", "game.js"]);
 });
 
 test("no lock, and the last commit names another game: an .env the checkpoint does not take is no reason to stop it", async () => {

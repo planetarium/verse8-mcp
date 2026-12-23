@@ -121,11 +121,11 @@ function assignmentLine(key: string): RegExp {
   return new RegExp(`^[ \\t]*(export[ \\t]+)?${escapeRegex(key)}(?:[ \\t]*=|:[ \\t]).*$`, "gm");
 }
 
-/** Do two env bodies differ in nothing but the game id's lines, the standard lock header and blank lines? */
+/** Do two env bodies differ in nothing but the game id's lines and the standard lock header? */
 export function sameButIdentity(a: string, b: string): boolean {
   const rest = (s: string) => {
-    const ours = new Set([...LOCK_HEADER.split("\n"), ...[ACCOUNT_KEY, VERSE_KEY].flatMap((key) => s.match(assignmentLine(key)) ?? [])]);
-    return s.split(/\r?\n/).filter((line) => !ours.has(line)).join("\n");
+    const ours = new Set([...LOCK_HEADER.trim().split("\n"), ...[ACCOUNT_KEY, VERSE_KEY].flatMap((key) => s.match(assignmentLine(key)) ?? [])]);
+    return s.split(/\r?\n/).filter((line) => !ours.has(line)).join("\n").trim();
   };
   return rest(a) === rest(b);
 }
@@ -209,9 +209,10 @@ export function runGit(cwd: string, args: string[], input = ""): string {
  */
 export function readGitFile(cwd: string, rev: string, file: string): string | null {
   if (rev === "HEAD" && !hasCommits(cwd)) return null;
-  // "<mode> blob <id>\t…" and, for an entry that is not in conflict, "<mode> <id> 0\t…".
+  // "<mode> blob <id>\t<file>" and, for an entry that is not in conflict,
+  // "<mode> <id> 0\t<file>"; for a folder of that name, the files in it.
   const entry = runGit(cwd, rev ? ["ls-tree", "-z", rev, "--", file] : ["ls-files", "-s", "-z", "--", file]);
-  const id = /^\d+ (?:blob ([0-9a-f]+)|([0-9a-f]+) 0)\t/.exec(entry);
+  const id = new RegExp(`^\\d+ (?:blob ([0-9a-f]+)|([0-9a-f]+) 0)\t${escapeRegex(file)}\0`).exec(entry);
   return id ? runGit(cwd, ["cat-file", "blob", id[1] ?? id[2]]) : null;
 }
 
