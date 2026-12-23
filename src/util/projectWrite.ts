@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { atomicWriteFileSync } from "./atomicWrite.js";
+import { atomicWriteFilesSync, atomicWriteFileSync } from "./atomicWrite.js";
 
 /**
  * Filesystem writes confined to one folder (the project being attached).
@@ -63,6 +63,8 @@ export interface ProjectWriter {
    * applied exactly, regardless of the umask.
    */
   writeFileAtomic(target: string, data: string | Buffer, mode?: number): void;
+  /** `writeFileAtomic` for files that must change together: all of them, or none. */
+  writeFilesAtomic(files: ReadonlyArray<{ target: string; data: string }>): void;
   /** `fs.mkdirSync(dir, { recursive: true })`. */
   mkdirp(dir: string): void;
   /** `fs.rmSync(target, { force: true })` on a single file or link. */
@@ -324,6 +326,9 @@ export function projectWriter(
     writeFileAtomic(target, data, mode) {
       const p = check(target);
       atomicWriteFileSync(p, data, mode === undefined ? {} : { mode, exactMode: true });
+    },
+    writeFilesAtomic(files) {
+      atomicWriteFilesSync(files.map(({ target, data }) => ({ filePath: check(target), body: data })));
     },
     mkdirp(dir) {
       const p = check(dir);

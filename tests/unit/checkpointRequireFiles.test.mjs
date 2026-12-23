@@ -43,6 +43,7 @@ function makeProject(sub = "") {
   fs.mkdirSync(path.join(dir, ".verse8"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".verse8", "project.json"), JSON.stringify({ version: 1, projectId: "demo" }));
   fs.writeFileSync(path.join(dir, ".env"), "VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=0xabc-1\n");
+  fs.copyFileSync(path.join(dir, ".env"), path.join(dir, ".agent8.lock"));
   fs.writeFileSync(path.join(dir, ".gitignore"), "ignored.log\n");
   fs.writeFileSync(path.join(dir, "mine.js"), "v1\n");
   fs.writeFileSync(path.join(dir, "theirs.js"), "v1\n");

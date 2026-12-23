@@ -401,7 +401,7 @@ test("attach: a dangling CLAUDE.md → sub/../AGENTS.md with sub → deep/a is j
 });
 
 // INV-14: Attach writes never leave the project folder
-test("attach: .env linked outside that already holds both keys is left alone (already-present)", (t) => {
+test("attach: .env linked outside that already holds both keys is left alone, and its id is not copied into .agent8.lock", (t) => {
   const { base, project, outside } = setup();
   try {
     const target = path.join(outside, "shared.env");
@@ -412,7 +412,9 @@ test("attach: .env linked outside that already holds both keys is left alone (al
       return;
     }
     const r = attach(project, { walletAddress: WALLET });
-    assert.equal(r.env.status, "already-present");
+    assert.equal(r.env.status, "refused");
+    assert.match(r.env.hint, /\.env is a link to .*outside the project folder/);
+    assert.equal(fs.existsSync(path.join(project, ".agent8.lock")), false);
     assert.equal(fs.lstatSync(path.join(project, ".env")).isSymbolicLink(), true);
     assert.equal(fs.readFileSync(target, "utf8"), body);
   } finally {

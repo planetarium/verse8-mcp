@@ -1,14 +1,15 @@
 import * as path from "node:path";
 import { z } from "zod";
-import { isSafeCliValue, readEnvVerse, readPreviewVerse } from "../context/envFile.js";
+import { isSafeCliValue, readPreviewVerse, resolveVerseIdentity } from "../context/envFile.js";
 import { resolveToken, type TokenResolution, type TokenWhere } from "../context/token.js";
 import { isSafeAbsPath } from "../util/safePath.js";
 import { LOGIN_HINT } from "../util/hints.js";
 
 /**
  * Shared inputs + resolution for tools that act on "this project's verse":
- * the verse id comes from `<projectDir>/.env` VITE_AGENT8_VERSE unless the
- * caller names one, and the Verse8 login token from the usual lookup. A
+ * the verse id is the project's game (`resolveVerseIdentity`: `.agent8.lock`,
+ * else `.env`; an error when the two name different games) unless the caller
+ * names one, and the Verse8 login token from the usual lookup. A
  * preview lookup (`{ preview: true }`) instead takes the verse the preview
  * deploy uses: the client's env files in Vite's dev order, else
  * `.agent8.lock`, else `.env`.
@@ -31,7 +32,7 @@ export const verseIdField = z
   .string()
   .regex(VERSE_ID, "verseId must be letters, digits, `_` or `-`")
   .optional()
-  .describe("Verse id to act on. Defaults to VITE_AGENT8_VERSE in <projectDir>/.env.");
+  .describe("Verse id to act on. Defaults to the project's game: VITE_AGENT8_VERSE in <projectDir>/.agent8.lock, else .env.");
 
 /**
  * `verseId` of verse8_gameserver, whose preview target accepts the same values
@@ -51,7 +52,7 @@ export const previewVerseIdField = z
 
 /** Description of `verseId` for the tools that also look up the preview server. */
 export const PREVIEW_VERSE_ID_DESCRIPTION =
-  "Verse id to act on. Defaults to VITE_AGENT8_VERSE in <projectDir>/.env. A preview lookup uses the verse verse8_preview deploys to: the verse the client reads (.env.development.local > .env.development > .env.local > .env), else .agent8.lock, else .env — so it works without a .env verse.";
+  "Verse id to act on. Defaults to the project's game: VITE_AGENT8_VERSE in <projectDir>/.agent8.lock, else .env. A preview lookup uses the verse verse8_preview deploys to: the verse the client reads (.env.development.local > .env.development > .env.local > .env), else .agent8.lock, else .env — so it works without a .env verse.";
 
 export type VerseContext =
   | {
@@ -62,7 +63,7 @@ export type VerseContext =
       /** Where `token` came from, for the hint when the server rejects it. */
       tokenWhere: TokenWhere;
     }
-  | { ok: false; error: "not_logged_in" | "missing_verse_env" | "invalid_input"; hint: string };
+  | { ok: false; error: "not_logged_in" | "missing_verse_env" | "invalid_input" | "verse_identity_mismatch"; hint: string };
 
 /**
  * `auth` lets a caller that already resolved the token for this project
@@ -84,15 +85,17 @@ export function resolveVerseContext(
       hint: LOGIN_HINT,
     };
   }
-  const verseId = input.verseId ?? readEnvVerse(projectDir);
+  const id = input.verseId ? null : resolveVerseIdentity(projectDir);
+  if (id && !id.ok) return { ok: false, error: id.error, hint: id.hint };
+  const verseId = input.verseId ?? id?.verse;
   if (!verseId) {
     return {
       ok: false,
       error: "missing_verse_env",
-      hint: `No verseId given and VITE_AGENT8_VERSE is absent from ${path.join(projectDir, ".env")}. Pass verseId, or projectDir of an attached verse8 project.`,
+      hint: `No verseId given and VITE_AGENT8_VERSE is absent from .agent8.lock and .env in ${projectDir}. Pass verseId, or projectDir of an attached verse8 project.`,
     };
   }
-  // Production lookups take VERSE_ID only, explicit or from `.env`, as before
+  // Production lookups take VERSE_ID only, explicit or from the project, as before
   // the preview lookups were loosened: verse8_gameserver's schema accepts
   // previewVerseIdField for its preview target, so a `.` id must stop here
   // before a production getVerse / gateway request.
@@ -102,7 +105,7 @@ export function resolveVerseContext(
       error: "invalid_input",
       hint: input.verseId
         ? "verseId must be letters, digits, `_` or `-` for a production lookup."
-        : "VITE_AGENT8_VERSE in .env contains unexpected characters.",
+        : `VITE_AGENT8_VERSE in ${id?.file} contains unexpected characters.`,
     };
   }
   return { ok: true, projectDir, verseId, token, tokenWhere };

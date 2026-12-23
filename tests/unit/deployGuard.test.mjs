@@ -900,16 +900,25 @@ test("filesAsCommitted: a tracked file the checkpoint leaves alone is given as g
   fs.writeFileSync(path.join(dir, ".deployed"), "{}");
   assert.deepEqual(Object.keys(filesAsCommitted(dir, ["game.js"])), [".env"]);
 
+  // The lock is staged by every checkpoint, whatever `files` says: the
+  // folder's file is what the commit will hold.
+  git(dir, "add", "-f", ".agent8.lock");
+  fs.appendFileSync(path.join(dir, ".agent8.lock"), "# edited\n");
+  assert.equal(".agent8.lock" in filesAsCommitted(dir, ["game.js"]), false);
+  fs.writeFileSync(path.join(dir, ".agent8.lock"), BASE_ENV);
+  assert.equal(filesAsCommitted(dir, ["game.js"])[".agent8.lock"].body.toString(), BASE_ENV);
+
   // A tracked link is known by its mode, and `.deployed` by HEAD's entry: a
   // checkpoint never commits a changed `.deployed`.
-  stageLink(dir, ".agent8.lock", "/proc/self/cwd/x");
+  git(dir, "rm", "-q", "-f", "--cached", ".env");
+  stageLink(dir, ".env", "/proc/self/cwd/x");
   stageLink(dir, ".deployed", "/somewhere/else");
-  assert.equal(filesAsCommitted(dir, ["game.js"])[".agent8.lock"].mode, "120000");
+  assert.equal(filesAsCommitted(dir, ["game.js"])[".env"].mode, "120000");
   assert.equal(".deployed" in filesAsCommitted(dir, ["game.js"]), false, "staged, not in HEAD: the checkpoint unstages it");
   git(dir, "commit", "-q", "-m", "track links");
   const committed = filesAsCommitted(dir, ["game.js"]);
   assert.equal(committed[".deployed"].mode, "120000");
-  assert.match(guard.lockFileProblem(dir, { committed }), /^The committed \.agent8\.lock \(buildFrom: "head" uploads with git's copy.*\) is a link/);
+  assert.match(guard.deployEndpointProblem(dir, { committed }), /^The committed \.env \(buildFrom: "head" uploads with git's copy.*\) is a link/);
   assert.match(guard.deployedFileProblem(dir, { committed }), /^\.deployed in the commit buildFrom: "head" would deploy is a link/);
 
   // Outside a git repository there is nothing to say: the folder is judged.

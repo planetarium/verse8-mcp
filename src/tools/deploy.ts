@@ -11,7 +11,7 @@ import {
   type VerseInfo,
 } from "../api/v8MemeApi.js";
 import { detectAttachment } from "../context/attachment.js";
-import { isSafeCliValue, readEnvAccount, readEnvVerse, verseSourceDifferences } from "../context/envFile.js";
+import { resolveVerseIdentity } from "../context/envFile.js";
 import { resolveJamProject, type JamProject } from "../context/msuProject.js";
 import { rejectedTokenHint, resolveToken, type TokenWhere } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
@@ -24,6 +24,7 @@ import { stepUsesShell, unsafeShellTokens } from "../util/shellArgv.js";
 import { LOGIN_HINT } from "../util/hints.js";
 import {
   checkpointInputSchema,
+  readGitVerse,
   runCheckpoint,
   type CheckpointResult,
 } from "./checkpoint.js";
@@ -710,7 +711,7 @@ function gitEntries(out: string, from: "index" | "tree"): Map<string, { mode: st
  *   - git does not track it: the checkpoint adds the folder's file, or it is
  *     copied into the checkout (`isLocalOnlyBuildFile`);
  *   - git tracks it, it differs in the folder, and the checkpoint stages it
- *     (`git add -A`, or `files` that cover it).
+ *     (`git add -A`, or `files` that cover it; `.agent8.lock` always).
  *
  * Otherwise the commit keeps the index entry — or, for `.deployed`, HEAD's:
  * a checkpoint never commits an added or changed `.deployed`
@@ -727,7 +728,8 @@ export function filesAsCommitted(cwd: string, files?: string[]): Record<string, 
     const index = gitEntries(gitOut(cwd, ["ls-files", "-s", "-z", "--", ...names]), "index");
     if (index.size === 0) return committed;
     const pathspec = files && files.length > 0 ? files : ["."];
-    const restaged = new Set(gitOut(cwd, ["diff-files", "--name-only", "--relative", "-z", "--", ...pathspec]).split("\0"));
+    // The checkpoint stages the lock whatever `files` says.
+    const restaged = new Set(gitOut(cwd, ["diff-files", "--name-only", "--relative", "-z", "--", ...pathspec, LOCK_FILE]).split("\0"));
     for (const name of names) {
       let entry = index.get(name);
       if (!entry) continue;
@@ -1229,23 +1231,6 @@ export async function runDeploy(
       missing: attachment.missing,
     });
   }
-  const verseId = readEnvVerse(cwd);
-  if (!verseId) {
-    return fail("preflight", "missing_verse_env", "VITE_AGENT8_VERSE is absent from <projectDir>/.env. Call verse8_attach to materialize it.");
-  }
-  const account = readEnvAccount(cwd);
-  if (!account) {
-    return fail("preflight", "missing_account_env", "VITE_AGENT8_ACCOUNT is absent from <projectDir>/.env. Call verse8_attach to materialize it.");
-  }
-  // Both go into the upload step as flag values: a value starting with "-"
-  // would be read by the CLI as another flag.
-  if (!isSafeCliValue(verseId) || !isSafeCliValue(account)) {
-    return fail(
-      "preflight",
-      "invalid_input",
-      'VITE_AGENT8_VERSE / VITE_AGENT8_ACCOUNT in .env contain unexpected characters (only letters, digits, "_", "." and "-", not leading "-").',
-    );
-  }
   // The upload step hands the login token to `@agent8/deploy`, which sends
   // it to `.env`'s VITE_AGENT8_REMOTE_URL and rewrites `.deployed`: refuse
   // an endpoint off the allow-list and a `.deployed` link before anything
@@ -1256,23 +1241,25 @@ export async function runDeploy(
   // INV-3: URL overrides are host-validated
   const untrustedInput = deployInputProblem(cwd, input.buildFrom === "head" ? { committed: filesAsCommitted(cwd, input.files) } : {});
   if (untrustedInput) return fail("preflight", "invalid_input", untrustedInput);
-  // `@agent8/deploy` reads `.agent8.lock` before `.env`; the upload step
-  // passes the `.env` values as flags, which win over both, so the lock
-  // cannot redirect a publish. Report it when the two files disagree. If the
-  // caller skipped the dryRun, this warning is read after the publish, so
-  // outside dryRun it reports what happened rather than asking first.
-  const lockDiffers = verseSourceDifferences(cwd, [".env"]);
-  if (lockDiffers.length > 0) {
-    const listed = lockDiffers.map((d) => `${d.key}: .agent8.lock ${d.lock}, .env ${d.env ?? "(not set)"}`).join("; ");
+  // Which game this publishes to. Two different ids stop here, the dryRun
+  // too: publishing to the wrong one updates another game or makes a new one.
+  // The values go into the upload step as flags, so the resolver refuses one
+  // that starts with "-" (the CLI would read it as another flag).
+  // INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
+  const identity = resolveVerseIdentity(cwd);
+  if (!identity.ok) {
+    return fail("preflight", identity.error, identity.hint, "verseIds" in identity ? { verseIds: identity.verseIds } : {});
+  }
+  const { verse: verseId, account } = identity;
+  if (!verseId) {
+    return fail("preflight", "missing_verse_env", "VITE_AGENT8_VERSE is absent from <projectDir>/.agent8.lock and .env. Call verse8_attach to materialize it.");
+  }
+  if (!account) {
+    return fail("preflight", "missing_account_env", "VITE_AGENT8_ACCOUNT is absent from <projectDir>/.agent8.lock and .env. Call verse8_attach to materialize it.");
+  }
+  if (identity.accounts) {
     warnings.push(
-      `.agent8.lock disagrees with .env (${listed}). ` +
-        (input.dryRun
-          ? `This deploy will publish to the .env verse (${verseId}) with the .env account, not the .agent8.lock values.`
-          : `This deploy published to the .env verse (${verseId}) with the .env account; the .agent8.lock values were not used.`) +
-        // Only another verse makes another game; an account difference alone does not.
-        (lockDiffers.some((d) => d.key === "VITE_AGENT8_VERSE")
-          ? " If the game was published before under the .agent8.lock verse, that is a separate game from this one — tell the user."
-          : ""),
+      `.agent8.lock and .env name the same game (${verseId}) but different accounts (.agent8.lock ${identity.accounts.lock}, .env ${identity.accounts.env}). The game is not affected; ${account} is used. verse8_attach({projectDir: ${JSON.stringify(cwd)}, verseId: "${verseId}"}) makes the files agree.`,
     );
   }
 
@@ -1314,7 +1301,7 @@ export async function runDeploy(
         return fail(
           "resolve_mode",
           "verse_owned_by_other",
-          `Verse ${verseId} is already published by another account. This project's .env points at someone else's verse; run verse8_attach with overwriteEnv:true to mint a new verse id for your account (a new id starts with no VX Shop products).`,
+          `Verse ${verseId} is already published by another account. This project's game id (.agent8.lock / .env) is someone else's verse; run verse8_attach with overwriteEnv:true to mint a new verse id for your account (a new id starts with no VX Shop products).`,
         );
       }
       mode = "update";
@@ -1564,9 +1551,25 @@ export async function runDeploy(
   // already have moved; HEAD only when the checkpoint made none it reports
   // (nothing_to_commit, or push_failed after a local commit).
   const deployedSha = (commit.ok && commit.commitSha) || readHeadSha(cwd);
+  // The checkpoint settles the game id again; another session may have changed
+  // it since this deploy was planned (and confirmed) for `verseId`.
+  const idNow = resolveVerseIdentity(cwd);
+  if (!idNow.ok || idNow.verse !== verseId) {
+    return fail(
+      "checkpoint",
+      "verse_identity_mismatch",
+      `Not deployed: the project's game id changed while this deploy was starting (it was planned for ${verseId}). ${idNow.ok ? `It is now ${idNow.verse ?? "not set"}. Run verse8_deploy again.` : idNow.hint}`,
+      { checkpoint: commit },
+    );
+  }
+  if (readGitVerse(cwd, deployedSha ?? "HEAD", LOCK_FILE) !== verseId) {
+    warnings.push(
+      `The game id (${verseId}) is not in the repository: the deployed commit has no .agent8.lock with it. ${commit.verseIdentityHint ? `${commit.verseIdentityHint} ` : ""}Until a verse8_checkpoint commits .agent8.lock, opening this project in the web editor or another clone can make a new game instead of updating this one. Tell the user.`,
+    );
+  }
   const checkpointCommitted = commit.ok || (commit as { error: string }).error === "push_failed";
   if (input.buildFrom === "head" && !(input.files && input.files.length > 0) && checkpointCommitted) {
-    const swept = pathsInCommit(cwd, deployedSha ?? "HEAD");
+    const swept = pathsInCommit(cwd, deployedSha ?? "HEAD").filter((p) => p !== LOCK_FILE);
     if (swept.length > 0) {
       const shown = swept.slice(0, CHECKPOINT_PATHS_SHOWN).join(", ");
       const more = swept.length > CHECKPOINT_PATHS_SHOWN ? ` … and ${swept.length - CHECKPOINT_PATHS_SHOWN} more` : "";

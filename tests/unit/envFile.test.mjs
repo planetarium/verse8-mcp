@@ -1,7 +1,7 @@
 // Unit tests for `.env` materialization.
 //
 // The verse8 runtime requires VITE_AGENT8_ACCOUNT + VITE_AGENT8_VERSE to
-// exist in every attached project. `ensureVerse8EnvFile` enforces this with
+// exist in every attached project. `ensureVerseIdentity` enforces this with
 // an "once set, never auto-overwritten" policy: a different logged-in
 // wallet does NOT replace an existing binding — the user must opt into
 // overwrite explicitly.
@@ -15,15 +15,17 @@ import * as path from "node:path";
 import {
   ACCOUNT_KEY,
   VERSE_KEY,
-  ensureVerse8EnvFile,
+  ensureVerseIdentity,
   parseDotenv,
-  readEnvAccount,
-  readEnvVerse,
+  readEnvValue,
   upsertEnvLines,
 } from "../../dist/context/envFile.js";
 
 const WALLET_A = "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const WALLET_B = "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+const readEnvAccount = (dir) => readEnvValue(dir, ACCOUNT_KEY, [".env"]).value;
+const readEnvVerse = (dir) => readEnvValue(dir, VERSE_KEY, [".env"]).value;
 
 function tmpProject() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "verse8-env-"));
@@ -149,12 +151,12 @@ test("upsertEnvLines: a CRLF file keeps its lines apart — a replaced key does 
   assert.equal(m.get("B"), "y");
 });
 
-test("ensureVerse8EnvFile: an empty verse (`export KEY=` or `KEY= # note`) counts as missing — a verse is minted, never reported as \"\"", () => {
+test("ensureVerseIdentity: an empty verse (`export KEY=` or `KEY= # note`) counts as missing — a verse is minted, never reported as \"\"", () => {
   for (const line of [`export ${VERSE_KEY}=`, `${VERSE_KEY}= # note`]) {
     const dir = tmpProject();
     try {
       fs.writeFileSync(path.join(dir, ".env"), `${ACCOUNT_KEY}=${WALLET_A}\n${line}\n`);
-      const r = ensureVerse8EnvFile(dir, WALLET_A);
+      const r = ensureVerseIdentity(dir, WALLET_A);
       assert.equal(r.status, "added-missing", line);
       assert.match(r.verse, new RegExp(`^${WALLET_A}-\\d+$`), line);
       assert.equal(readEnvVerse(dir), r.verse, line);
@@ -166,7 +168,7 @@ test("ensureVerse8EnvFile: an empty verse (`export KEY=` or `KEY= # note`) count
   const dir = tmpProject();
   try {
     fs.writeFileSync(path.join(dir, ".env"), `export ${ACCOUNT_KEY}=\n${VERSE_KEY}=${WALLET_A}-1\n`);
-    const r = ensureVerse8EnvFile(dir, WALLET_A);
+    const r = ensureVerseIdentity(dir, WALLET_A);
     assert.equal(r.status, "added-missing");
     assert.equal(r.account, WALLET_A);
     assert.equal(readEnvAccount(dir), WALLET_A);
@@ -175,11 +177,11 @@ test("ensureVerse8EnvFile: an empty verse (`export KEY=` or `KEY= # note`) count
   }
 });
 
-test("ensureVerse8EnvFile overwrite: a CRLF .env stays readable — every key keeps its own line", () => {
+test("ensureVerseIdentity overwrite: a CRLF .env stays readable — every key keeps its own line", () => {
   const dir = tmpProject();
   try {
     fs.writeFileSync(path.join(dir, ".env"), `${ACCOUNT_KEY}=${WALLET_A}\r\nFOO=1\r\n${VERSE_KEY}=${WALLET_A}-1\r\n`);
-    const o = ensureVerse8EnvFile(dir, WALLET_B, { overwrite: true });
+    const o = ensureVerseIdentity(dir, WALLET_B, { overwrite: true });
     // The exact body: every key on its own CRLF line (a lone CR would still
     // parse, so reading the values back would not show a joined line).
     assert.equal(readEnv(dir), `${ACCOUNT_KEY}=${WALLET_B}\r\nFOO=1\r\n${VERSE_KEY}=${o.verse}\r\n`);
@@ -189,17 +191,18 @@ test("ensureVerse8EnvFile overwrite: a CRLF .env stays readable — every key ke
   }
 });
 
-test("ensureVerse8EnvFile: `export ` lines and trailing comments count as set — nothing is minted or rewritten (attach / checkpoint)", () => {
+test("ensureVerseIdentity: `export ` lines and trailing comments count as set — nothing is minted or rewritten (attach / checkpoint)", () => {
   const dir = tmpProject();
   try {
     const body = `export ${ACCOUNT_KEY}=${WALLET_A} # me\nexport ${VERSE_KEY}=${WALLET_A}-1 # main\n`;
     fs.writeFileSync(path.join(dir, ".env"), body);
-    const r = ensureVerse8EnvFile(dir, WALLET_A);
-    assert.equal(r.status, "already-present");
+    const r = ensureVerseIdentity(dir, WALLET_A);
+    assert.deepEqual(r.written, [".agent8.lock"]);
+    assert.equal(r.minted, false);
     assert.equal(r.verse, `${WALLET_A}-1`);
     assert.equal(readEnv(dir), body);
     // overwriteEnv replaces both lines in place.
-    const o = ensureVerse8EnvFile(dir, WALLET_B, { overwrite: true });
+    const o = ensureVerseIdentity(dir, WALLET_B, { overwrite: true });
     assert.equal(o.status, "overwrote");
     const after = readEnv(dir);
     assert.equal(after.split("\n").filter((l) => l.includes(VERSE_KEY)).length, 1, after);
@@ -215,13 +218,13 @@ test("ensureVerse8EnvFile: `export ` lines and trailing comments count as set �
 });
 
 // ------------------------------------------------------------------
-// ensureVerse8EnvFile — lifecycle
+// ensureVerseIdentity — lifecycle
 // ------------------------------------------------------------------
 
-test("ensureVerse8EnvFile: creates fresh .env with ACCOUNT + VERSE", () => {
+test("ensureVerseIdentity: creates fresh .env with ACCOUNT + VERSE", () => {
   const dir = tmpProject();
   try {
-    const r = ensureVerse8EnvFile(dir, WALLET_A);
+    const r = ensureVerseIdentity(dir, WALLET_A);
     assert.equal(r.status, "created");
     assert.equal(r.account, WALLET_A);
     assert.match(r.verse, /^0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-\d{13}$/);
@@ -233,14 +236,14 @@ test("ensureVerse8EnvFile: creates fresh .env with ACCOUNT + VERSE", () => {
   }
 });
 
-test("ensureVerse8EnvFile: idempotent when both keys already match", () => {
+test("ensureVerseIdentity: idempotent when both keys already match", () => {
   const dir = tmpProject();
   try {
-    ensureVerse8EnvFile(dir, WALLET_A);
+    ensureVerseIdentity(dir, WALLET_A);
     const body1 = readEnv(dir);
     const mtime1 = fs.statSync(path.join(dir, ".env")).mtimeMs;
     // wait a tick to ensure any write would change mtime
-    const r = ensureVerse8EnvFile(dir, WALLET_A);
+    const r = ensureVerseIdentity(dir, WALLET_A);
     assert.equal(r.status, "already-present");
     const body2 = readEnv(dir);
     assert.equal(body2, body1);
@@ -252,17 +255,17 @@ test("ensureVerse8EnvFile: idempotent when both keys already match", () => {
 });
 
 // INV-5: `.env` ACCOUNT/VERSE is immutable once set
-test("ensureVerse8EnvFile: account mismatch → preserve + hint (no overwrite)", () => {
+test("ensureVerseIdentity: account mismatch → preserve + hint (no overwrite)", () => {
   const dir = tmpProject();
   try {
-    ensureVerse8EnvFile(dir, WALLET_A);
+    ensureVerseIdentity(dir, WALLET_A);
     const before = readEnv(dir);
     // Silence the expected warn so test output stays clean.
     const origErr = console.error;
     console.error = () => {};
     let r;
     try {
-      r = ensureVerse8EnvFile(dir, WALLET_B);
+      r = ensureVerseIdentity(dir, WALLET_B);
     } finally {
       console.error = origErr;
     }
@@ -279,11 +282,11 @@ test("ensureVerse8EnvFile: account mismatch → preserve + hint (no overwrite)",
 
 // INV-5: `.env` ACCOUNT/VERSE is immutable once set
 // INV-7: `overwriteAllSkills: true` does not cascade to .env (and vice-versa)
-test("ensureVerse8EnvFile: overwrite: true replaces account AND verse", () => {
+test("ensureVerseIdentity: overwrite: true replaces account AND verse", () => {
   const dir = tmpProject();
   try {
-    ensureVerse8EnvFile(dir, WALLET_A);
-    const r = ensureVerse8EnvFile(dir, WALLET_B, { overwrite: true });
+    ensureVerseIdentity(dir, WALLET_A);
+    const r = ensureVerseIdentity(dir, WALLET_B, { overwrite: true });
     assert.equal(r.status, "overwrote");
     assert.equal(r.account, WALLET_B);
     assert.match(r.verse, /^0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB-\d{13}$/);
@@ -295,7 +298,7 @@ test("ensureVerse8EnvFile: overwrite: true replaces account AND verse", () => {
 });
 
 // INV-5: `.env` ACCOUNT/VERSE is immutable once set
-test("ensureVerse8EnvFile: VERSE reused verbatim when present", () => {
+test("ensureVerseIdentity: VERSE reused verbatim when present", () => {
   const dir = tmpProject();
   try {
     // Hand-craft a .env with a specific VERSE timestamp we control.
@@ -304,19 +307,19 @@ test("ensureVerse8EnvFile: VERSE reused verbatim when present", () => {
       path.join(dir, ".env"),
       `${ACCOUNT_KEY}=${WALLET_A}\n${VERSE_KEY}=${fixedVerse}\n`,
     );
-    const r = ensureVerse8EnvFile(dir, WALLET_A);
-    assert.equal(r.status, "already-present");
+    const r = ensureVerseIdentity(dir, WALLET_A);
+    assert.deepEqual(r.written, [".agent8.lock"], ".env is not rewritten");
     assert.equal(r.verse, fixedVerse, "existing VERSE must not be regenerated");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("ensureVerse8EnvFile: only VERSE missing → repair using existing ACCOUNT", () => {
+test("ensureVerseIdentity: only VERSE missing → repair using existing ACCOUNT", () => {
   const dir = tmpProject();
   try {
     fs.writeFileSync(path.join(dir, ".env"), `${ACCOUNT_KEY}=${WALLET_A}\n`);
-    const r = ensureVerse8EnvFile(dir, WALLET_A);
+    const r = ensureVerseIdentity(dir, WALLET_A);
     assert.equal(r.status, "added-missing");
     assert.match(r.verse, /^0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-\d{13}$/);
     const body = readEnv(dir);
@@ -326,12 +329,12 @@ test("ensureVerse8EnvFile: only VERSE missing → repair using existing ACCOUNT"
   }
 });
 
-test("ensureVerse8EnvFile: only ACCOUNT missing → patch without touching VERSE", () => {
+test("ensureVerseIdentity: only ACCOUNT missing → patch without touching VERSE", () => {
   const dir = tmpProject();
   try {
     const keepVerse = `${WALLET_A}-1234567890123`;
     fs.writeFileSync(path.join(dir, ".env"), `${VERSE_KEY}=${keepVerse}\nOTHER=preserve\n`);
-    const r = ensureVerse8EnvFile(dir, WALLET_A);
+    const r = ensureVerseIdentity(dir, WALLET_A);
     assert.equal(r.status, "added-missing");
     assert.equal(r.verse, keepVerse);
     const body = readEnv(dir);
@@ -342,10 +345,10 @@ test("ensureVerse8EnvFile: only ACCOUNT missing → patch without touching VERSE
   }
 });
 
-test("ensureVerse8EnvFile: skips when no wallet address", () => {
+test("ensureVerseIdentity: skips when no wallet address", () => {
   const dir = tmpProject();
   try {
-    const r = ensureVerse8EnvFile(dir, null);
+    const r = ensureVerseIdentity(dir, null);
     assert.equal(r.status, "skipped-not-logged-in");
     assert.equal(fs.existsSync(path.join(dir, ".env")), false);
   } finally {
@@ -353,14 +356,14 @@ test("ensureVerse8EnvFile: skips when no wallet address", () => {
   }
 });
 
-test("ensureVerse8EnvFile: preserves unrelated keys and comments", () => {
+test("ensureVerseIdentity: preserves unrelated keys and comments", () => {
   const dir = tmpProject();
   try {
     fs.writeFileSync(
       path.join(dir, ".env"),
       `# top comment\nDEBUG=true\nOTHER_KEY=value\n`,
     );
-    ensureVerse8EnvFile(dir, WALLET_A);
+    ensureVerseIdentity(dir, WALLET_A);
     const body = readEnv(dir);
     assert.match(body, /^# top comment$/m);
     assert.match(body, /^DEBUG=true$/m);
@@ -429,7 +432,7 @@ test("readEnvVerse: returns null when .env absent", () => {
 // INV-14: a refused write names the tool that was called. verse8_checkpoint
 // self-heals .env through this same helper, and its log used to tell the
 // user to run verse8_attach again.
-test("ensureVerse8EnvFile: a .env linked outside is refused, naming the calling tool", () => {
+test("ensureVerseIdentity: a .env linked outside is refused, naming the calling tool", () => {
   const dir = tmpProject();
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-env-outside-"));
   try {
@@ -437,7 +440,7 @@ test("ensureVerse8EnvFile: a .env linked outside is refused, naming the calling 
     fs.symlinkSync(path.join(outside, "env"), path.join(dir, ".env"));
     for (const tool of ["verse8_checkpoint", "verse8_attach"]) {
       assert.throws(
-        () => ensureVerse8EnvFile(dir, WALLET_A, { tool }),
+        () => ensureVerseIdentity(dir, WALLET_A, { tool }),
         (e) => {
           assert.equal(e.name, "ProjectWriteError");
           assert.match(e.message, new RegExp(`${tool} writes only inside the project folder; remove or replace the link and run ${tool} again`));
@@ -455,11 +458,11 @@ test("ensureVerse8EnvFile: a .env linked outside is refused, naming the calling 
   }
 });
 
-test("ensureVerse8EnvFile: the not-logged-in hint names the calling tool", () => {
+test("ensureVerseIdentity: the not-logged-in hint names the calling tool", () => {
   const dir = tmpProject();
   try {
-    assert.match(ensureVerse8EnvFile(dir, null, { tool: "verse8_checkpoint" }).hint, /then re-run verse8_checkpoint\./);
-    assert.match(ensureVerse8EnvFile(dir, null).hint, /then re-run verse8_attach\./);
+    assert.match(ensureVerseIdentity(dir, null, { tool: "verse8_checkpoint" }).hint, /then re-run verse8_checkpoint\./);
+    assert.match(ensureVerseIdentity(dir, null).hint, /then re-run verse8_attach\./);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

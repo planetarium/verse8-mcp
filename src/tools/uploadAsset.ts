@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { z } from "zod";
 import { uploadAttachment } from "../api/agent8Backend.js";
 import { detectAttachment } from "../context/attachment.js";
-import { readEnvVerse } from "../context/envFile.js";
+import { resolveVerseIdentity } from "../context/envFile.js";
 import { loadToken } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
 import {
@@ -144,12 +144,15 @@ export function checkUploadProject(
     ) as UploadFail;
   }
 
-  // 4. Verse env
-  const verse = readEnvVerse(cwd);
+  // 4. The project's game: files are stored under its id, so two different
+  // ids stop here too.
+  const id = resolveVerseIdentity(cwd);
+  if (!id.ok) return fail(id.error, id.hint) as UploadFail;
+  const verse = id.verse;
   if (!verse) {
     return fail(
       "missing_verse_env",
-      "VITE_AGENT8_VERSE is absent from <projectDir>/.env. Call verse8_attach to materialize it.",
+      "VITE_AGENT8_VERSE is absent from <projectDir>/.agent8.lock and .env. Call verse8_attach to materialize it.",
     ) as UploadFail;
   }
   return { ok: true, token, verse };

@@ -322,6 +322,51 @@ for (const buildFrom of ["head", "workingTree"]) {
   });
 }
 
+// ── the game id reaches the repository (.agent8.lock) ──────────────────────
+
+/** A project whose `.gitignore` keeps both identity files out, with the id only in `.env`. */
+function ignoredIdentityRepo() {
+  const { dir } = makeDeployableRepo();
+  fs.appendFileSync(path.join(dir, ".gitignore"), ".env*\n/.agent8.lock\n");
+  git(dir, "rm", "-q", "--cached", ".env");
+  git(dir, "commit", "-q", "-am", "ignore the identity files");
+  return dir;
+}
+
+/** Run `script` as the repository's pre-commit hook. */
+function preCommit(dir, script) {
+  const hooks = fs.mkdtempSync(path.join(os.tmpdir(), "verse8-deploy-hooks-"));
+  fs.writeFileSync(path.join(hooks, "pre-commit"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  git(dir, "config", "core.hooksPath", hooks);
+}
+
+for (const buildFrom of ["head", "workingTree"]) {
+  test(`runDeploy buildFrom:${buildFrom}: ignored identity files → same game, and the deployed commit has the id`, async () => {
+    const dir = ignoredIdentityRepo();
+    const { res, sha } = await deployWithFakes(dir, { buildFrom, files: ["game.js"] });
+    assert.equal(res.verseId, VERSE);
+    assert.match(git(dir, "show", `${sha}:.agent8.lock`), new RegExp(`^VITE_AGENT8_VERSE=${VERSE}$`, "m"));
+    assert.equal(git(dir, "ls-tree", "--name-only", sha, ".env"), "", ".env is never forced in");
+    assert.equal(JSON.stringify(res.warnings).includes("not in the repository"), false);
+  });
+}
+
+test("runDeploy: the deployed commit lacks the id → a warning says so", async () => {
+  const dir = ignoredIdentityRepo();
+  preCommit(dir, "git rm -q --cached .agent8.lock 2>/dev/null; exit 0");
+  fs.writeFileSync(path.join(dir, "game.js"), "v2\n");
+  const { res } = await deployWithFakes(dir, {});
+  assert.match(JSON.stringify(res.warnings), /The game id \(0xabc-1700000000000\) is not in the repository/);
+});
+
+// INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
+test("runDeploy: the id changes while the deploy starts → stopped before the build", async () => {
+  const dir = ignoredIdentityRepo();
+  preCommit(dir, "for f in .env .agent8.lock; do printf 'VITE_AGENT8_ACCOUNT=0xdef\\nVITE_AGENT8_VERSE=0xdef-1\\n' > $f; done");
+  await assert.rejects(deployWithFakes(dir, {}), /"stage":"checkpoint","error":"verse_identity_mismatch".*planned for 0xabc-1700000000000.*now 0xdef-1/);
+  assert.equal(fs.existsSync(path.join(dir, "dist")), false);
+});
+
 // ── theme colors (publishInfo): a new cover sends `colors`, as the web does ──
 
 const QUADRANTS = ["#112233", "#445566", "#778899", "#aabbcc"];
@@ -523,15 +568,26 @@ test("runDeploy update without a new cover: no color read, and no colors sent (t
   assert.equal("colors" in sent[0], false);
 });
 
-test("runDeploy (update, no dryRun): a stale .agent8.lock is reported after the publish, not as a question asked too late", async () => {
+// INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
+test("runDeploy (update, no dryRun): .agent8.lock and .env naming two games → stopped before the checkpoint, nothing committed, built or published", async () => {
   const { dir } = makeDeployableRepo();
-  fs.writeFileSync(path.join(dir, ".agent8.lock"), "VITE_AGENT8_ACCOUNT=0xold\nVITE_AGENT8_VERSE=0xold-1600000000000\n");
-  const { res } = await deployWithFakes(dir, {});
-  const warning = res.warnings.find((w) => w.includes(".agent8.lock"));
-  assert.ok(warning, JSON.stringify(res.warnings));
-  assert.ok(warning.includes(`This deploy published to the .env verse (${VERSE}) with the .env account; the .agent8.lock values were not used.`), warning);
-  assert.match(warning, /separate game/);
-  assert.doesNotMatch(warning, /confirm with the user|will publish/);
+  const lock = "VITE_AGENT8_ACCOUNT=0xold\nVITE_AGENT8_VERSE=0xold-1600000000000\n";
+  fs.writeFileSync(path.join(dir, ".agent8.lock"), lock);
+  const head = git(dir, "rev-parse", "HEAD");
+  const saved = process.env.VERSE8_ACCESS_TOKEN;
+  process.env.VERSE8_ACCESS_TOKEN = "tok";
+  try {
+    const res = await runDeploy(deployInputSchema.parse({ projectDir: dir, skipAttachCheck: true }), dir);
+    assert.equal(res.ok, false, JSON.stringify(res));
+    assert.equal(res.stage, "preflight");
+    assert.equal(res.error, "verse_identity_mismatch");
+    assert.deepEqual(res.verseIds, { lock: "0xold-1600000000000", env: VERSE });
+  } finally {
+    if (saved === undefined) delete process.env.VERSE8_ACCESS_TOKEN;
+    else process.env.VERSE8_ACCESS_TOKEN = saved;
+  }
+  assert.equal(git(dir, "rev-parse", "HEAD"), head);
+  assert.equal(fs.readFileSync(path.join(dir, ".agent8.lock"), "utf8"), lock);
 });
 
 /**

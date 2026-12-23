@@ -7,15 +7,15 @@ import { detectAttachment } from "../context/attachment.js";
 import { loadToken, PROJECT_TOKEN_REL_PATH } from "../context/token.js";
 import { detectVerseProject } from "../context/verseProject.js";
 import {
-  UNUSABLE_VALUE,
+  ACCOUNT_KEY,
+  AGENT8_LOCK_FILE,
+  ENV_FILE,
   VERSE_KEY,
-  ensureVerse8EnvFile,
-  isSafeCliValue,
+  ensureVerseIdentity,
   parseDotenv,
-  readAgent8Lock,
-  readEnvValue,
-  readEnvAccount,
-  readEnvVerse,
+  readVerseIds,
+  resolveVerseIdentity,
+  upsertEnvLines,
 } from "../context/envFile.js";
 import { verifyToken } from "../api/v8MemeApi.js";
 import {
@@ -32,6 +32,8 @@ import { synthesizeFileChangesFromDiff } from "../format/fileChangeSynthesis.js"
  *
  * Default staging is `git add -A` (verse8 projects commit `.env` by
  * convention — VITE_AGENT8_ACCOUNT / VITE_AGENT8_VERSE live there).
+ * `.agent8.lock`, which holds the same game id, goes into every checkpoint
+ * whatever `files` or `.gitignore` say (`stageIdentity`).
  * `stageAll: false` (or VERSE8_CHECKPOINT_REQUIRE_FILES=1) turns that off:
  * without `files` the call stops with `files_required` and lists the
  * changed paths, so work of another session in the same folder is not
@@ -465,29 +467,95 @@ function resolveMessage(
   return { text: fallback, v8Format: false, subject: fallback, fileCount: 0 };
 }
 
-/**
- * Set when this call's `.env` self-heal wrote a VITE_AGENT8_VERSE that was
- * not there before (a new `<account>-<ms>` verse). `envCreatedVerseHint` names a different
- * verse `.agent8.lock` holds, which the self-heal does not copy.
- */
-export interface EnvCreatedVerse {
+/** What the checkpoint has to say about the project's game id, on any result. */
+export interface IdentityNote {
+  /** This call made a new game id: neither `.agent8.lock` nor `.env` had one. */
   envCreatedVerse?: string;
-  envCreatedVerseHint?: string;
+  /**
+   * The game id could not be settled (`.agent8.lock` and `.env` name
+   * different games, or a file could not be used), so neither file was
+   * changed and `.agent8.lock` was not staged by `stageIdentity`.
+   */
+  verseIdentityHint?: string;
+}
+
+/**
+ * Make `.agent8.lock` and `.env` name the project's game (carry an id over,
+ * or mint one when neither has it). If both are intact this is a
+ * zero-network noop. Failures never block a commit: they go into `note`.
+ * Returns the settled game id, or null.
+ */
+async function settleIdentity(cwd: string, note: IdentityNote): Promise<string | null> {
+  try {
+    const id = resolveVerseIdentity(cwd);
+    let walletAddress = id.ok ? id.account : null;
+    if (id.ok && !walletAddress) {
+      const tk = loadToken(cwd);
+      const v = tk ? await verifyToken(tk) : null;
+      if (v?.ok && typeof v.profile.walletAddress === "string") walletAddress = v.profile.walletAddress;
+    }
+    const r = ensureVerseIdentity(cwd, walletAddress, { tool: "verse8_checkpoint" });
+    if ("verse" in r) {
+      if (r.minted) note.envCreatedVerse = r.verse;
+      return r.verse;
+    }
+    note.verseIdentityHint = r.hint;
+  } catch (e) {
+    note.verseIdentityHint = `The game id could not be written: ${(e as Error).message}`;
+  }
+  process.stderr.write(`[verse8-checkpoint] game id not settled (non-fatal): ${note.verseIdentityHint}\n`);
+  return null;
+}
+
+/**
+ * Stage `.agent8.lock` when it names `verse`, even when `.gitignore` excludes
+ * it: it holds only the game id and wallet address, and without it in the
+ * repository another clone (the web editor's) would mint a new game. `.env`
+ * is never forced in: when git already tracks a `.env` with another id, only
+ * its id lines are changed in the index, so the commit does not hold two
+ * different ids and the user's other `.env` edits stay out of it.
+ */
+// INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
+function stageIdentity(cwd: string, verse: string | null): void {
+  if (!verse || readVerseIds(cwd).lock !== verse) return;
+  const run = (args: string[], input = "") => execFileSync("git", args, { cwd, input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+  run(["add", "-f", "--", AGENT8_LOCK_FILE]);
+  const tracked = readGitVerse(cwd, "", ENV_FILE);
+  if (!tracked || tracked === verse) return;
+  const id = resolveVerseIdentity(cwd);
+  const body = upsertEnvLines(run(["cat-file", "blob", `:./${ENV_FILE}`]), [
+    ...(id.ok && id.account ? [[ACCOUNT_KEY, id.account] as [string, string]] : []),
+    [VERSE_KEY, verse],
+  ]);
+  const blob = run(["hash-object", "-w", "--stdin"], body).trim();
+  // "<mode> <sha> <stage>\t<path from the repository root>", as --index-info takes it.
+  const entry = run(["ls-files", "-s", "--full-name", "--", ENV_FILE]);
+  run(["update-index", "--index-info"], entry.replace(/^(\d+) \S+/, `$1 ${blob}`));
+}
+
+/** The game id in `file` as git has it at `rev` (`""` = the index); null when it has none. */
+export function readGitVerse(cwd: string, rev: string, file: string): string | null {
+  try {
+    const body = execFileSync("git", ["show", `${rev}:./${file}`], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    return parseDotenv(body).get(VERSE_KEY) || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function runCheckpoint(
   input: CheckpointInput,
   serverCwd: string = process.cwd(),
-): Promise<CheckpointResult & EnvCreatedVerse> {
-  const heal: EnvCreatedVerse = {};
-  const result = await runCheckpointSteps(input, serverCwd, heal);
-  return heal.envCreatedVerse ? { ...result, ...heal } : result;
+): Promise<CheckpointResult & IdentityNote> {
+  const note: IdentityNote = {};
+  const result = await runCheckpointSteps(input, serverCwd, note);
+  return { ...result, ...note };
 }
 
 async function runCheckpointSteps(
   input: CheckpointInput,
   serverCwd: string,
-  heal: EnvCreatedVerse,
+  note: IdentityNote,
 ): Promise<CheckpointResult> {
   const cwd = input.projectDir ?? serverCwd;
   const detection = detectVerseProject(cwd);
@@ -519,17 +587,17 @@ async function runCheckpointSteps(
     }
   }
 
+  // 0. The game id: a commit that lands without it boots a broken preview,
+  // and a clone without it publishes as a new game.
+  const verse = await settleIdentity(cwd, note);
+
   // Without `files`, staging everything must be allowed (stageAll).
   const hasFiles = !!input.files && input.files.length > 0;
-  if (!hasFiles && !resolveStageAll(input.stageAll)) {
-    const changed = listChangedFiles(cwd);
-    if (changed.length === 0) {
-      return {
-        ok: false,
-        error: "nothing_to_commit",
-        hint: "nothing staged; no changes to checkpoint",
-      };
-    }
+  const stageAll = !hasFiles && resolveStageAll(input.stageAll);
+  // The lock goes in by itself (stageIdentity), so it is nobody's to list;
+  // when it is the only change it is committed alone.
+  const changed = hasFiles || stageAll ? [] : listChangedFiles(cwd).filter((p) => !(verse && p === AGENT8_LOCK_FILE));
+  if (changed.length > 0) {
     const truncated = changed.length > CHANGED_FILES_LIMIT;
     return {
       ok: false,
@@ -540,57 +608,17 @@ async function runCheckpointSteps(
     };
   }
 
-  // 0. Self-heal .env. The verse8 runtime requires VITE_AGENT8_ACCOUNT /
-  // VITE_AGENT8_VERSE; a commit that lands without them will boot a broken
-  // preview. If the file is already intact this is a zero-network noop
-  // (readEnvAccount short-circuits); if not, we fall back to verifyToken.
-  // Failures are non-fatal — log to stderr and continue so a transient
-  // outage never blocks a commit.
-  try {
-    let walletAddress: string | null = readEnvAccount(cwd);
-    if (!walletAddress) {
-      const tk = loadToken(cwd);
-      if (tk) {
-        const v = await verifyToken(tk);
-        if (v.ok && typeof v.profile.walletAddress === "string") {
-          walletAddress = v.profile.walletAddress;
-        }
-      }
-    }
-    const verseBefore = readEnvVerse(cwd);
-    const envResult = ensureVerse8EnvFile(cwd, walletAddress, { tool: "verse8_checkpoint" });
-    if (envResult.status === "mismatch-preserved") {
-      // hint has already been echoed to stderr from inside ensureVerse8EnvFile
-    } else if ((envResult.status === "created" || envResult.status === "added-missing") && !verseBefore) {
-      heal.envCreatedVerse = envResult.verse;
-      const lockVerse = parseDotenv(readAgent8Lock(cwd) ?? "").get(VERSE_KEY);
-      if (lockVerse && lockVerse !== envResult.verse) {
-        // A lock value that is not a plain id is neither echoed nor offered
-        // for copying (other tooling writes that file). The copy goes into the
-        // env file the client reads first (Vite's dev order), as in the
-        // preview notice: a `.env.local` verse would still win over `.env`.
-        const clientFile = readEnvValue(cwd, VERSE_KEY).file ?? ".env";
-        heal.envCreatedVerseHint = isSafeCliValue(lockVerse)
-          ? `.env had no VITE_AGENT8_VERSE, so this call created ${envResult.verse} in .env; .agent8.lock names ${lockVerse}, which was not copied. ` +
-            `Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into ${clientFile}.`
-          : `.env had no VITE_AGENT8_VERSE, so this call created ${envResult.verse} in .env; .agent8.lock has a VITE_AGENT8_VERSE that is not a valid verse id (${UNUSABLE_VALUE}), which was not copied. Tell the user.`;
-      }
-    }
-  } catch (e) {
-    process.stderr.write(
-      `[verse8-checkpoint] .env self-heal failed (non-fatal): ${(e as Error).message}\n`,
-    );
-  }
-
   // 1. Stage — remember the index first so a failure below can undo it.
   const indexBefore = snapshotIndex(cwd);
   try {
+    // First, so that `files` may name an ignored lock.
+    stageIdentity(cwd, verse);
     if (hasFiles) {
       execFileSync("git", ["add", "--", ...input.files!], {
         cwd,
         stdio: ["ignore", "pipe", "pipe"],
       });
-    } else {
+    } else if (stageAll) {
       // Scope to the project dir so staging and the `--relative` index listing
       // below agree when the project is nested inside a larger repo.
       execFileSync("git", ["add", "-A", "--", "."], { cwd, stdio: ["ignore", "pipe", "pipe"] });

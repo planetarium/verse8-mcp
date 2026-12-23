@@ -19,17 +19,60 @@ export interface AtomicWriteOptions {
   exactMode?: boolean;
 }
 
+function tempBeside(filePath: string): string {
+  return path.join(
+    path.dirname(filePath),
+    `.${path.basename(filePath)}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`,
+  );
+}
+
+/**
+ * Replace several files, all or none. The new contents and copies of the old
+ * ones are on disk before the first rename, so neither a failed write nor
+ * putting a file back needs more disk space. A failure leaves every file as
+ * it was; the error is the caller's. When a file cannot even be put back, its
+ * old content stays in the temp copy the error names.
+ */
+export function atomicWriteFilesSync(files: ReadonlyArray<{ filePath: string; body: string }>): void {
+  const staged = files.map(({ filePath, body }) => ({ filePath, body, next: tempBeside(filePath), old: tempBeside(filePath), existed: false }));
+  const replaced: typeof staged = [];
+  const kept: typeof staged = [];
+  try {
+    for (const f of staged) {
+      fs.writeFileSync(f.next, f.body);
+      f.existed = fs.existsSync(f.filePath);
+      if (f.existed) fs.copyFileSync(f.filePath, f.old);
+    }
+    for (const f of staged) {
+      fs.renameSync(f.next, f.filePath);
+      replaced.push(f);
+    }
+  } catch (e) {
+    for (const f of replaced.reverse()) {
+      try {
+        if (f.existed) fs.renameSync(f.old, f.filePath);
+        else fs.rmSync(f.filePath, { force: true });
+      } catch {
+        kept.push(f);
+      }
+    }
+    if (kept.length === 0) throw e;
+    const where = kept.map((f) => (f.existed ? `${f.filePath} (its old content is in ${f.old})` : `${f.filePath} (delete it)`)).join(", ");
+    throw new Error(`${(e as Error).message}; and could not put back ${where}`);
+  } finally {
+    for (const f of staged) {
+      fs.rmSync(f.next, { force: true });
+      if (!kept.includes(f)) fs.rmSync(f.old, { force: true });
+    }
+  }
+}
+
 export function atomicWriteFileSync(
   filePath: string,
   body: string | Buffer,
   opts: AtomicWriteOptions = {},
 ): void {
-  const dir = path.dirname(filePath);
-  const base = path.basename(filePath);
-  const tmp = path.join(
-    dir,
-    `.${base}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`,
-  );
+  const tmp = tempBeside(filePath);
   const writeOpts: fs.WriteFileOptions =
     opts.mode !== undefined ? { mode: opts.mode } : {};
   try {

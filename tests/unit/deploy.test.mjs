@@ -1063,9 +1063,9 @@ test("runDeploy: reserved __ tags from the caller are rejected", async () => {
   }
 });
 
-test("runDeploy: missing VITE_AGENT8_ACCOUNT → missing_account_env", async () => {
+test("runDeploy: missing VITE_AGENT8_ACCOUNT, and an id that does not name it → missing_account_env", async () => {
   const dir = makeProject();
-  fs.writeFileSync(path.join(dir, ".env"), `VITE_AGENT8_VERSE=${VERSE}\n`);
+  fs.writeFileSync(path.join(dir, ".env"), "VITE_AGENT8_VERSE=my-game\n");
   const res = await withEnvToken(() => runDeploy(dryRunInput(dir), dir));
   assert.equal(res.error, "missing_account_env");
 });

@@ -40,6 +40,7 @@ function makeProject() {
   fs.mkdirSync(path.join(dir, ".verse8"));
   fs.writeFileSync(path.join(dir, ".verse8", "project.json"), JSON.stringify({ version: 1, projectId: "demo" }));
   fs.writeFileSync(path.join(dir, ".env"), "VITE_AGENT8_ACCOUNT=0xabc\nVITE_AGENT8_VERSE=0xabc-1\n");
+  fs.copyFileSync(path.join(dir, ".env"), path.join(dir, ".agent8.lock"));
   fs.writeFileSync(path.join(dir, "index.html"), "<title>demo</title>\n");
   fs.writeFileSync(path.join(dir, "tracked.js"), "v1\n");
   git(dir, "add", "-A");

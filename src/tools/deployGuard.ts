@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import dotenv from "dotenv";
+import { AGENT8_LOCK_FILE as LOCK_FILE, ENV_FILE } from "../context/envFile.js";
 import { DEPLOY_CLI_PACKAGE, DEPLOY_CLI_VERSION, isInsideDir, locateDeployCli } from "../util/deployCli.js";
 import { parseOverrideHost } from "../util/hostAllowlist.js";
 import { projectWriter } from "../util/projectWrite.js";
@@ -46,8 +47,7 @@ import { projectWriter } from "../util/projectWrite.js";
  */
 
 export const REMOTE_URL_KEY = "VITE_AGENT8_REMOTE_URL";
-export const ENV_FILE = ".env";
-export const LOCK_FILE = ".agent8.lock";
+export { ENV_FILE, LOCK_FILE };
 export const DEPLOYED_FILE = ".deployed";
 
 /** A project file the deploy step must not be run with; reported as `invalid_input`. */

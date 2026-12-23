@@ -26,7 +26,7 @@ import {
   checkpointInputSchema,
   runCheckpoint,
   type CheckpointResult,
-  type EnvCreatedVerse,
+  type IdentityNote,
 } from "./checkpoint.js";
 import { isSafeAbsPath } from "../util/safePath.js";
 import { LOGIN_HINT } from "../util/hints.js";
@@ -796,13 +796,11 @@ export function readPreviewDeployTarget(
  * or account than the env files the client reads. Built from `sources`, read
  * before the steps ran. `target` holds the flags this call passed to the
  * deploy step, so the hint reports what the deploy was given; null when no
- * deploy ran (`skipPreflight`, or an earlier step failed). `createdVerse` is
- * the verse this call's checkpoint wrote into `.env` because it had none.
+ * deploy ran (`skipPreflight`, or an earlier step failed).
  */
 export function verseMismatchNotice(
   sources: VerseSources,
   target: PreviewDeployTarget | null,
-  opts: { createdVerse?: string | null } = {},
 ): VerseMismatchNotice | undefined {
   const { differences } = sources;
   if (differences.length === 0) return undefined;
@@ -847,33 +845,21 @@ export function verseMismatchNotice(
       parts.push(`${noClientValue(ACCOUNT_KEY, sources.account)}, so the account came from ${account.source}.`);
     }
   }
-  // The file a copied verse has to go into for the client to read it: the
-  // one that wins in Vite's order (even when it sets the key empty).
-  const clientFile = sources.verse.file ?? ".env";
-  // A verse only the lock holds: verse8_attach would not copy it but mint a
-  // new verse, moving client and server off a verse that may already be
-  // published. A missing account alone is not that case — attach then keeps
-  // the verse and only adds the account.
-  // A lock value that is not a plain id is masked and never offered for copying.
+  // What settles it. The checkpoint copies a lock verse into a `.env` that has
+  // none; two ids need the user; an override above `.env` is edited by hand.
   const lockVerse = differences.find((d) => d.key === VERSE_KEY);
-  const copyable = lockVerse !== undefined && lockVerse.lock !== UNUSABLE_VALUE;
-  const ask = (after: string) =>
-    copyable
-      ? `Ask the user which verse is meant; if it is the .agent8.lock one (it may already be published), copy that value into ${clientFile}${after}.`
-      : "The .agent8.lock verse is not a valid verse id; tell the user.";
-  if (lockVerse && opts.createdVerse) {
+  const from = sources.verse.file;
+  if (lockVerse && lockVerse.lock === UNUSABLE_VALUE) {
+    parts.push("The .agent8.lock verse is not a valid verse id; tell the user.");
+  } else if (lockVerse && from !== null && from !== ".env") {
     parts.push(
-      `verse8_checkpoint created VITE_AGENT8_VERSE=${opts.createdVerse} in .env during this call because .env had none, while .agent8.lock names ${lockVerse.lock}. ` +
-        ask(" and re-run"),
+      `${from} ${sources.verse.value ? "overrides" : "hides"} the project's verse for the client in development only; verse8_deploy publishes the .agent8.lock / .env verse. Unless the user wants that, remove VITE_AGENT8_VERSE from ${from}.`,
     );
   } else if (lockVerse && lockVerse.env === null) {
-    // Attach writes `.env` only: it mints a verse when no env file sets the
-    // key, but when a higher file sets it empty `.env` may already have one
-    // (attach then changes nothing) and the empty value keeps winning anyway.
+    parts.push("verse8_checkpoint (or verse8_attach) copies the .agent8.lock verse into .env.");
+  } else if (lockVerse) {
     parts.push(
-      sources.verse.file === null
-        ? "verse8_attach does not copy the .agent8.lock verse: it creates a new one. " + ask(" instead of running verse8_attach")
-        : `${sources.verse.file} sets VITE_AGENT8_VERSE empty, which hides any .env verse from the client. ` + ask(""),
+      "These are two different games and verse8_deploy stops until it is settled: ask the user which one this project is, then call verse8_attach with verseId set to that id.",
     );
   }
   return {
@@ -899,9 +885,9 @@ function preflightSetupFailure(
   cwd: string,
   hint: string,
   stderrTail: string,
-  opts: { commit?: CheckpointResult | null; createdVerse?: string | null; error?: "invalid_input" } = {},
+  opts: { commit?: CheckpointResult | null; error?: "invalid_input" } = {},
 ): PreviewResult {
-  const verseMismatch = verseMismatchNotice(readVerseSources(cwd), null, { createdVerse: opts.createdVerse });
+  const verseMismatch = verseMismatchNotice(readVerseSources(cwd), null);
   return {
     ok: false,
     stage: "preflight_failed",
@@ -947,10 +933,9 @@ function failedPreflightNotice(
   target: PreviewDeployTarget,
   steps: PreflightSpec[],
   failed: PreflightStepResult,
-  opts: { createdVerse?: string | null } = {},
 ): { notice: VerseMismatchNotice | undefined; hintSuffix: string } {
   const deployRan = deployOutcome({ ok: false, failedStep: failed }, steps) === "deploy_failed";
-  const notice = verseMismatchNotice(sources, deployRan ? target : null, opts);
+  const notice = verseMismatchNotice(sources, deployRan ? target : null);
   if (!notice) return { notice, hintSuffix: "" };
   const lockUsed =
     notice.deployedWith?.verse.source === AGENT8_LOCK_FILE || notice.deployedWith?.account.source === AGENT8_LOCK_FILE;
@@ -1188,7 +1173,7 @@ export async function runPreview(
     return preflightSetupFailure(cwd, untrustedAtStart, UNTRUSTED_INPUT_TAIL, { commit: null, error: "invalid_input" });
   }
 
-  let checkpoint: (CheckpointResult & EnvCreatedVerse) | null = null;
+  let checkpoint: (CheckpointResult & IdentityNote) | null = null;
   if (!input.startOnly) {
     // Build the checkpoint input by stripping preview-specific fields.
     const ckInput = checkpointInputSchema.parse({
@@ -1235,13 +1220,10 @@ export async function runPreview(
     }
   }
 
-  // The checkpoint's .env self-heal may have just minted a verse; the notice
-  // says so, since a lock-only verse is then no longer "missing from .env".
-  const createdVerse = checkpoint?.envCreatedVerse ?? null;
   let preflightSummary: PreflightSummary;
   if (input.skipPreflight) {
     const gameserver = detectGameserver(cwd);
-    const verseMismatch = gameserver ? verseMismatchNotice(readVerseSources(cwd), null, { createdVerse }) : undefined;
+    const verseMismatch = gameserver ? verseMismatchNotice(readVerseSources(cwd), null) : undefined;
     preflightSummary = {
       ran: false,
       gameserver,
@@ -1255,7 +1237,7 @@ export async function runPreview(
     // gates on it, but startOnly skips the checkpoint — fail here rather
     // than after a full install + gameserver build.
     const token = gameserver ? loadToken(cwd) : null;
-    const failedEarly = { commit: checkpoint, createdVerse };
+    const failedEarly = { commit: checkpoint };
     if (gameserver && !token) {
       return preflightSetupFailure(
         cwd,
@@ -1301,7 +1283,7 @@ export async function runPreview(
     const deployVerse = uploadTarget.verse;
     if (!result.ok) {
       const failed = resolved?.ok
-        ? failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep, { createdVerse })
+        ? failedPreflightNotice(resolved.sources, resolved.target, steps, result.failedStep)
         : { notice: undefined, hintSuffix: "" };
       const verseMismatch = failed.notice;
       return {
@@ -1324,7 +1306,7 @@ export async function runPreview(
       };
     }
     const verseMismatch = resolved?.ok
-      ? verseMismatchNotice(resolved.sources, resolved.target, { createdVerse })
+      ? verseMismatchNotice(resolved.sources, resolved.target)
       : undefined;
     preflightSummary = {
       ran: true,
