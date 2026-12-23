@@ -103,7 +103,7 @@ export function upsertEnvLines(
     // `\s`: in a CRLF file `\s` would match the `\n` after a `\r` (which `^`
     // treats as a line end) and join the line to the one before.
     // dotenv also reads `KEY: value`.
-    const lineRe = new RegExp(`^[ \\t]*(export[ \\t]+)?${escapeRegex(key)}(?:[ \\t]*=|:[ \\t]).*$`, "gm");
+    const lineRe = assignmentLine(key);
     const last = [...body.matchAll(lineRe)].pop();
     if (last && last.index !== undefined) {
       body = body.slice(0, last.index) + `${last[1] ?? ""}${key}=${value}` + body.slice(last.index + last[0].length);
@@ -114,6 +114,20 @@ export function upsertEnvLines(
   }
   if (!endsWithNewline && !/\n$/.test(body)) body += "\n";
   return body;
+}
+
+/** The lines that set `key`, as dotenv reads them. */
+function assignmentLine(key: string): RegExp {
+  return new RegExp(`^[ \\t]*(export[ \\t]+)?${escapeRegex(key)}(?:[ \\t]*=|:[ \\t]).*$`, "gm");
+}
+
+/** Do two env bodies differ in nothing but the lines that set the game id? */
+export function sameButIdentity(a: string, b: string): boolean {
+  const rest = (s: string) => {
+    const ids = new Set([ACCOUNT_KEY, VERSE_KEY].flatMap((key) => s.match(assignmentLine(key)) ?? []));
+    return s.split(/\r?\n/).filter((line) => !ids.has(line)).join("\n").trimEnd();
+  };
+  return rest(a) === rest(b);
 }
 
 function escapeRegex(s: string): string {
@@ -198,6 +212,15 @@ export function readGitVerse(cwd: string, rev: string, file: string): string | n
   return parseDotenv(readGitFile(cwd, rev, file) ?? "").get(VERSE_KEY) || null;
 }
 
+function hasCommits(cwd: string): boolean {
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "-q", "HEAD"], { cwd, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 type NamedGame = Pick<IdentityFile, "verse" | "account">;
 
 /**
@@ -206,7 +229,7 @@ type NamedGame = Pick<IdentityFile, "verse" | "account">;
  * folder that is not in git or has no commits.
  */
 function gitGames(projectDir: string, lock: IdentityFile): NamedGame[] {
-  if (lock.verse) return [];
+  if (lock.verse || !hasCommits(projectDir)) return [];
   const games: NamedGame[] = [];
   for (const rev of ["HEAD", ""]) {
     for (const file of [AGENT8_LOCK_FILE, ENV_FILE]) {

@@ -21,6 +21,7 @@ import {
   readGitVerse,
   readVerseIds,
   resolveVerseIdentity,
+  sameButIdentity,
   withEnvValues,
 } from "../context/envFile.js";
 import { verifyToken } from "../api/v8MemeApi.js";
@@ -500,9 +501,11 @@ export interface IdentityNote {
  * Make `.agent8.lock` and `.env` name the project's game (carry an id over,
  * or mint one when neither has it). If both are intact this is a
  * zero-network noop. Failures never block a commit: they go into `note`.
- * Returns the game id to commit, or null.
+ * Returns the game id to commit, or null; `gitDiffers` when git names another
+ * game than the folder and the user has to choose.
  */
-async function settleIdentity(cwd: string, note: IdentityNote): Promise<string | null> {
+async function settleIdentity(cwd: string, note: IdentityNote): Promise<{ verse: string | null; gitDiffers: boolean }> {
+  let gitDiffers = false;
   try {
     const id = resolveVerseIdentity(cwd);
     let walletAddress = id.ok ? id.account : null;
@@ -514,16 +517,17 @@ async function settleIdentity(cwd: string, note: IdentityNote): Promise<string |
     const r = ensureVerseIdentity(cwd, walletAddress, { tool: "verse8_checkpoint" });
     if ("verse" in r) {
       if (r.minted) note.envCreatedVerse = r.verse;
-      return r.verse;
+      return { verse: r.verse, gitDiffers };
     }
     note.verseIdentityHint = r.hint;
+    gitDiffers = r.status === "verse-mismatch" && r.verseIds.git !== undefined;
     // `.env` could not take the id, but the lock has it: that one still goes in.
-    if (r.status === "refused" && id.ok && id.file === AGENT8_LOCK_FILE) return id.verse;
+    if (r.status === "refused" && id.ok && id.file === AGENT8_LOCK_FILE) return { verse: id.verse, gitDiffers };
   } catch (e) {
     note.verseIdentityHint = `The game id could not be written: ${(e as Error).message}`;
   }
   process.stderr.write(`[verse8-checkpoint] game id not settled (non-fatal): ${note.verseIdentityHint}\n`);
-  return null;
+  return { verse: null, gitDiffers };
 }
 
 const IDENTITY_FILES = [AGENT8_LOCK_FILE, ENV_FILE] as const;
@@ -576,7 +580,7 @@ function stageIdentity(cwd: string, verse: string | null): string | null {
     if (asFile) {
       const raw = fs.readFileSync(path.join(cwd, name), "utf8");
       if (!isPlainLock(raw)) {
-        return `${AGENT8_LOCK_FILE} was not added to git: it has other content than the game id, which may be private. Tell the user; with only ${ACCOUNT_KEY} and ${VERSE_KEY} in it, the next checkpoint commits it.`;
+        return `The game id was not added to git: ${AGENT8_LOCK_FILE} has other content than the game id, which may be private. Tell the user; with only ${ACCOUNT_KEY} and ${VERSE_KEY} in it, the next checkpoint commits it.`;
       }
       const prefix = git(cwd, ["rev-parse", "--show-prefix"]).replace(/\r?\n$/, "");
       changes.push({ name, body: raw, entry: `100644 - 0\t${prefix}${name}\0` });
@@ -603,14 +607,30 @@ function isIdentityChange(cwd: string, name: string): boolean {
   if (after === null) return false;
   const before = readGitFile(cwd, "HEAD", name);
   if (before === null) return isPlainLock(after);
-  const ids = parseDotenv(after);
-  return withEnvValues(before, [ACCOUNT_KEY, VERSE_KEY].flatMap((k) => (ids.has(k) ? [[k, ids.get(k)!] as [string, string]] : []))) === after;
+  return sameButIdentity(before, after);
+}
+
+/**
+ * Undo what this call staged for `name`, or go back to the last commit's
+ * version when that names a game. True when something was undone.
+ */
+function keepGitIdentity(cwd: string, name: string, before: string): boolean {
+  // "<mode> blob <sha>\t<path>", which --index-info takes as well.
+  const entry = readGitVerse(cwd, "HEAD", name) ? git(cwd, ["ls-tree", "-z", "--full-name", "HEAD", "--", name]) : before;
+  const staged = indexEntry(cwd, name);
+  if (entry.split(/\s/).find(isObjectId) === staged.split(/\s/).find(isObjectId)) return false;
+  setIndexEntry(cwd, name, entry);
+  return true;
+}
+
+function isObjectId(s: string): boolean {
+  return /^[0-9a-f]{40,}$/.test(s);
 }
 
 /** Everything staged in the repository, split at the project folder. */
 function listRepoStaged(cwd: string): { inside: string[]; outside: string[] } {
   const prefix = git(cwd, ["rev-parse", "--show-prefix"]).replace(/\r?\n$/, "");
-  const all = git(cwd, ["diff", "--cached", "--name-only", "--no-renames", "--no-relative", "-z"]).split("\0").filter(Boolean);
+  const all = git(cwd, ["diff", "--cached", "--name-only", "--no-renames", "--no-relative", "--ignore-submodules=none", "-z"]).split("\0").filter(Boolean);
   return {
     inside: all.filter((p) => p.startsWith(prefix)).map((p) => p.slice(prefix.length)),
     outside: all.filter((p) => !p.startsWith(prefix)),
@@ -663,7 +683,7 @@ async function runCheckpointSteps(
 
   // 0. The game id: a commit that lands without it boots a broken preview,
   // and a clone without it publishes as a new game.
-  const verse = await settleIdentity(cwd, note);
+  const { verse, gitDiffers } = await settleIdentity(cwd, note);
 
   // Without `files`, staging everything must be allowed (stageAll).
   const hasFiles = !!input.files && input.files.length > 0;
@@ -709,6 +729,12 @@ async function runCheckpointSteps(
       // Scope to the project dir so staging and the `--relative` index listing
       // below agree when the project is nested inside a larger repo.
       execFileSync("git", ["add", "-A", "--", "."], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    }
+    // The rest is committed as usual, but the id git has stays: with it gone,
+    // nothing would ask any more and the repository would name another game.
+    if (gitDiffers) {
+      const kept = identityBefore.filter(({ name, entry }) => keepGitIdentity(cwd, name, entry));
+      if (kept.length > 0) note.verseIdentityHint += ` Until then ${kept.map((f) => f.name).join(" and ")} stays out of the commit.`;
     }
   } catch (e) {
     const err = e as RunError;

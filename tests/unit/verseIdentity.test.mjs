@@ -417,6 +417,14 @@ test("runCheckpoint without a message: a commit of the id alone passes the real 
     assert.equal(r.ok, true, JSON.stringify(r));
     assert.equal(r.v8Format, true);
     assert.deepEqual(lastCommit(dir), [".agent8.lock"]);
+    // A new id in an .env written another way: quotes and an unfinished last line.
+    write(dir, ".env", `KEEP=1\nVITE_AGENT8_ACCOUNT="0xaaa"\nVITE_AGENT8_VERSE="${A}"`);
+    git(dir, "add", ".env");
+    git(dir, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "quoted");
+    ensureVerseIdentity(dir, "0xaaa", { overwrite: true });
+    const again = await checkpoint(dir, { skipAttachCheck: false, message: undefined });
+    assert.equal(again.ok, true, JSON.stringify(again));
+    assert.deepEqual(lastCommit(dir), [".agent8.lock", ".env"]);
     // An .env edit is the user's change, not the id's.
     fs.appendFileSync(path.join(dir, ".env"), "OTHER=1\n");
     assert.equal((await checkpoint(dir, { skipAttachCheck: false, message: undefined })).error, "commit_failed");
@@ -592,6 +600,29 @@ test("no lock, and git names another game than .env: nothing is written, the pub
   }
 });
 
+test("no lock, and git names another game: the default checkpoint commits the rest but not .env, so the question stays open", async () => {
+  // .env changed, only staged, or deleted: each would take game A out of git.
+  const cases = {
+    changed: (dir) => write(dir, ".env", ids(B)),
+    staged: (dir) => (write(dir, ".env", ids(B)), git(dir, "add", ".env")),
+    deleted: (dir) => fs.rmSync(path.join(dir, ".env")),
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const { dir } = gitNamesA();
+    change(dir);
+    write(dir, "game.js", "v2\n");
+    const r = await checkpoint(dir);
+    assert.equal(r.ok, true, `${name}: ${JSON.stringify(r)}`);
+    assert.match(r.verseIdentityHint, /\.env stays out of the commit/, name);
+    assert.deepEqual(lastCommit(dir), ["game.js"], name);
+    assert.equal(git(dir, "show", "HEAD:.env"), ids(A).trim(), name);
+    assert.equal(name === "deleted" ? exists(dir, ".env") : read(dir, ".env"), name === "deleted" ? false : ids(B), name);
+    assert.equal((await checkpoint(dir)).error, "nothing_to_commit", name);
+    assert.equal((await deploy(dir, { dryRun: true })).error, "verse_identity_mismatch", name);
+    assert.equal((await attach(dir, { verseId: A })).ok, true, name);
+  }
+});
+
 test("no id left in the folder, but git names a game: no new id is made", async () => {
   const { dir } = gitNamesA();
   fs.rmSync(path.join(dir, ".env"));
@@ -615,6 +646,9 @@ test("an id that is only staged counts as git's; a lock with an id, a folder out
   assert.equal(ensureVerseIdentity(plain, null).verse, A);
   const fresh = tmp();
   git(fresh, "init", "-q");
+  write(fresh, ".env", ids(B));
+  git(fresh, "add", ".env");
+  fs.rmSync(path.join(fresh, ".env"));
   assert.equal(ensureVerseIdentity(fresh, "0xccc").minted, true);
 });
 
@@ -657,6 +691,15 @@ test("runCheckpoint in a subfolder: files staged outside it are not committed fo
     assert.equal(git(top, "rev-parse", "HEAD"), head);
     assert.equal(git(top, "diff", "--cached", "--name-only"), "other.js");
   }
+});
+
+test("runCheckpoint in a subfolder: a submodule staged outside it counts, also when git's config hides it", async () => {
+  const { top, dir } = makeNested();
+  git(top, "config", "diff.ignoreSubmodules", "all");
+  git(top, "update-index", "--add", "--cacheinfo", `160000,${git(top, "rev-parse", "HEAD")},vendor/lib`);
+  const head = git(top, "rev-parse", "HEAD");
+  assert.equal((await checkpoint(dir)).error, "nothing_to_commit");
+  assert.equal(git(top, "rev-parse", "HEAD"), head);
 });
 
 // ── writing the files ───────────────────────────────────────────────────────
