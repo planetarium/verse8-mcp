@@ -906,6 +906,9 @@ test("filesAsCommitted: a tracked file the checkpoint leaves alone is given as g
   fs.appendFileSync(path.join(dir, ".agent8.lock"), "# edited\n");
   assert.equal(".agent8.lock" in filesAsCommitted(dir, ["game.js"]), false);
   fs.writeFileSync(path.join(dir, ".agent8.lock"), BASE_ENV);
+  // git diff-files judges by modification time: without this the same content
+  // counts as changed once the clock has moved to the next second.
+  git(dir, "add", "-f", ".agent8.lock");
   assert.equal(filesAsCommitted(dir, ["game.js"])[".agent8.lock"].body.toString(), BASE_ENV);
 
   // A tracked link is known by its mode, and `.deployed` by HEAD's entry: a
