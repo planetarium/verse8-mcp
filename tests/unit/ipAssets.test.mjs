@@ -10,11 +10,12 @@ import { runIpAssets } from '../../dist/tools/ipAssets.js';
 const originalFetch = globalThis.fetch;
 const exchangeUrl = 'https://vicoop-router.fly.dev/oauth/token';
 const poolBase = 'https://assets.verse8.io/services/pools';
-const settings = ['VERSE8_TOKEN_EXCHANGE_URL', 'VERSE8_A2A_BASE_URL', 'VERSE8_ACCESS_TOKEN'];
+const settings = ['VERSE8_TOKEN_EXCHANGE_URL', 'VERSE8_A2A_BASE_URL', 'VERSE8_ACCESS_TOKEN', 'VERSE8_A2A_VERSION'];
 const previous = new Map(settings.map(key => [key, process.env[key]]));
 let dir;
 beforeEach(async () => {
  clearExchangeTokenCache();
+ delete process.env.VERSE8_A2A_VERSION;
  process.env.VERSE8_TOKEN_EXCHANGE_URL = exchangeUrl;
  process.env.VERSE8_A2A_BASE_URL = poolBase + '/';
  process.env.VERSE8_ACCESS_TOKEN = 'source-secret';
@@ -245,6 +246,8 @@ test('repeated full task snapshots preserve colliding artifact IDs and status te
 test('unary send requests early receipt and retrieves completed bytes by public task ID', async () => {
  const calls = mock({kind: 'task', id: task.id, contextId: task.contextId, status: {state: 'working'}});
  const receipt = await runIpAssets({pool: 'maple', method: 'message/send', text: 'asset', projectDir: dir});
+ assert.equal(calls[1].init.headers['A2A-Version'], '0.3');
+ assert.equal(JSON.parse(calls[1].init.body).method, 'message/send');
  assert.deepEqual(JSON.parse(calls[1].init.body).params.configuration, {blocking: false});
  assert.equal(receipt.state, 'working');
  assert.equal(receipt.contextId, task.contextId);
@@ -306,3 +309,165 @@ for (const [method, outcome] of [['message/send', 'unrecognized'], ['tasks/get',
   assert.doesNotMatch(JSON.stringify(result), /private error/);
  });
 }
+
+const libraryBase = 'https://vicoop-router.fly.dev/a2a';
+function useLibrary() {
+ process.env.VERSE8_A2A_VERSION = '1.0';
+ process.env.VERSE8_A2A_BASE_URL = libraryBase + '/';
+}
+const submitted = {id: 'task-a', contextId: 'ctx', status: {state: 'TASK_STATE_SUBMITTED'}};
+const libraryInput = {pool: 'demo', method: 'message/send', messageId: 'msg', text: 'one icon'};
+
+test('1.0 exchanges for the IP resource and sends, polls and cancels at the versioned RPC URL', async () => {
+ useLibrary();
+ function check(calls, method, scope, params) {
+  assert.equal(calls.length, 2);
+  const [auth, rpc] = calls;
+  const form = new URLSearchParams(auth.init.body);
+  assert.equal(form.get('resource'), libraryBase + '/demo');
+  assert.equal(form.get('scope'), scope);
+  assert.equal(rpc.url, libraryBase + '/demo/v1');
+  assert.equal(rpc.init.headers['A2A-Version'], '1.0');
+  const body = JSON.parse(rpc.init.body);
+  assert.equal(body.method, method);
+  assert.deepEqual(body.params, params);
+ }
+ const sends = mock({task: submitted});
+ const receipt = await runIpAssets(libraryInput, dir);
+ check(sends, 'SendMessage', 'a2a:message.send', {
+  configuration: {returnImmediately: true},
+  message: {messageId: 'msg', role: 'ROLE_USER', parts: [{text: 'one icon'}]},
+ });
+ assert.equal(receipt.state, 'submitted');
+ assert.equal(receipt.contextId, 'ctx');
+ assert.equal(receipt.taskId, 'task-a');
+ assert.deepEqual(receipt.files, []);
+
+ const reads = mock({...submitted, status: {state: 'TASK_STATE_COMPLETED'},
+  history: [{role:'ROLE_USER', messageId:'msg', parts:[{text:'one icon'}]},
+            {role:'ROLE_AGENT', messageId:'response', parts:[{text:'Found it'}]}],
+  artifacts: [{artifactId:'image', parts:[{raw:'YWJj', filename:'../icon.bin', mediaType:'application/octet-stream'}]},
+              {artifactId:'answer', parts:[{text:'Done'}]}],
+ });
+ const result = await runIpAssets({pool: 'demo', method:'tasks/get', taskId:receipt.taskId}, dir);
+ check(reads,'GetTask','a2a:task.read',{id:'task-a'});
+ assert.equal(result.state,'completed');
+ assert.deepEqual(result.messages, ['Done','Found it']);
+ assert.equal(result.files[0].name,'icon.bin');
+ assert.equal(result.files[0].mimeType,'application/octet-stream');
+ assert.equal(await fs.readFile(result.files[0].path,'utf8'),'abc');
+
+ const cancels = mock({...submitted, status: {state:'TASK_STATE_CANCELED'}});
+ const canceled = await runIpAssets({pool:'demo', method:'tasks/cancel', taskId:'task-a'}, dir);
+ check(cancels,'CancelTask','a2a:task.cancel',{id:'task-a'});
+ assert.equal(canceled.state,'canceled');
+});
+
+test('1.0 preserves follow-up IDs, direct agent messages and interrupted task status', async () => {
+ useLibrary();
+ const calls = mock({message:{role:'ROLE_AGENT', contextId:'ctx', messageId:'reply', parts:[{text:'Ready'}]}});
+ const reply = await runIpAssets({...libraryInput, contextId:'ctx'}, dir);
+ assert.equal(JSON.parse(calls[1].init.body).params.message.contextId,'ctx');
+ assert.equal(reply.contextId,'ctx');
+ assert.equal(reply.messageId,'msg');
+ assert.deepEqual(reply.messages,['Ready']);
+ const follow = mock({task:{...submitted, status:{state:'TASK_STATE_INPUT_REQUIRED',
+  message:{role:'ROLE_AGENT', messageId:'question', parts:[{text:'Which size?'}]}}}});
+ const next = await runIpAssets({...libraryInput, messageId:'next', taskId:'task-a', contextId:'ctx'}, dir);
+ assert.equal(JSON.parse(follow[0].init.body).params.message.taskId,'task-a');
+ assert.equal(next.state,'input-required');
+ assert.deepEqual(next.messages,['Which size?']);
+});
+
+test('1.0 rejects unsupported operations, bad IP IDs and mismatched origins before exchange', async () => {
+ useLibrary();
+ let requests = 0;
+ globalThis.fetch = async () => { requests++; throw new Error(); };
+ for (const args of [{method:'message/stream',text:'asset'}, {method:'tasks/resubscribe',taskId:'id'}]) {
+  assert.equal((await runIpAssets({pool:'demo', ...args}, dir)).error,'a2a_streaming_unsupported');
+ }
+ assert.equal((await runIpAssets({...libraryInput,pool:'invalid_id'}, dir)).error,'invalid_input');
+ process.env.VERSE8_A2A_BASE_URL = poolBase;
+ assert.equal((await runIpAssets(libraryInput, dir)).error,'a2a_origin_mismatch');
+ process.env.VERSE8_A2A_VERSION = '1.1';
+ assert.equal((await runIpAssets(libraryInput, dir)).error,'a2a_invalid_version');
+ assert.equal(requests,0);
+});
+
+test('1.0 never downloads URI parts or accepts invalid bytes and ambiguous parts', async () => {
+ useLibrary();
+ for (const part of [{url:'https://provider.example/secret'}, {uri:'https://provider.example/secret', raw:'YQ=='},
+                     {raw:'YQ==',text:'ambiguous'}, {raw:'bad!'}]) {
+  clearExchangeTokenCache();
+  const calls = mock({task:{...submitted, artifacts:[{artifactId:'file',parts:[part]}]}});
+  const result = await runIpAssets(libraryInput, dir);
+  assert.equal(result.error,'artifact_invalid');
+  assert.equal(result.taskId,'task-a');
+  assert.doesNotMatch(JSON.stringify(result),/provider.example/);
+  assert.equal(calls.length,2);
+ }
+ assert.deepEqual(await fs.readdir(dir),[]);
+});
+
+test('1.0 rejects malformed or unrelated replies without downgrading or resending', async () => {
+ useLibrary();
+ for (const bad of [task, submitted, {task:submitted, message:{}}, {task:{...submitted,status:{state:'bogus'}}}]) {
+  clearExchangeTokenCache();
+  const calls = mock(bad);
+  const result = await runIpAssets(libraryInput, dir);
+  assert.equal(result.error,'a2a_invalid_response');
+  assert.equal(result.messageId,'msg');
+  assert.equal(calls.length,2);
+ }
+ mock(submitted);
+ const result = await runIpAssets({method:'tasks/get',pool:'demo',taskId:'different'}, dir);
+ assert.equal(result.error,'a2a_invalid_response');
+ assert.equal(result.taskId,'different');
+});
+
+test('1.0 discovery lists only library operations and 0.3 keeps streaming', async () => {
+ const {createServer} = await import('../../dist/server.js');
+ globalThis.fetch = async () => new Response(null, {status:503});
+ const list = createServer()._requestHandlers.get('tools/list');
+ const tool = async () => (await list({method:'tools/list',params:{}},{})).tools.find(t => t.name === 'verse8_ip_assets');
+ assert.ok((await tool()).inputSchema.properties.method.enum.includes('message/stream'));
+ useLibrary();
+ const v1 = await tool();
+ assert.deepEqual(v1.inputSchema.properties.method.enum,['message/send','tasks/get','tasks/cancel']);
+ assert.doesNotMatch(v1.description,/stream|resubscribe/);
+ assert.match(v1.description,/reuse contextId and omit taskId/);
+});
+
+test('1.0 never retries a lost send or accepts a receipt for a different context', async () => {
+ useLibrary();
+ let sent = 0;
+ globalThis.fetch = async url => {
+  if (url === exchangeUrl) return token('a2a:message.send');
+  sent++;
+  throw new Error('lost response');
+ };
+ const lost = await runIpAssets(libraryInput, dir);
+ assert.equal(lost.error,'a2a_interrupted');
+ assert.equal(lost.messageId,'msg');
+ assert.equal(sent,1);
+ mock({task:submitted});
+ const result = await runIpAssets({...libraryInput, contextId:'unrelated'}, dir);
+ assert.equal(result.error,'a2a_invalid_response');
+ assert.equal(result.contextId,'unrelated');
+});
+
+test('1.0 explains how to follow up when a task cannot accept another message', async () => {
+ useLibrary();
+ let sends = 0;
+ globalThis.fetch = async (url, init) => {
+  if (url === exchangeUrl) return token('a2a:message.send');
+  sends++;
+  return Response.json({jsonrpc:'2.0', id:JSON.parse(init.body).id, error:{code:-32004, message:'private detail'}});
+ };
+ const result = await runIpAssets({...libraryInput, taskId:'finished', contextId:'ctx'}, dir);
+ assert.equal(result.error,'a2a_task_not_accepting_messages');
+ assert.equal(result.contextId,'ctx');
+ assert.match(result.hint,/reuse contextId and omit taskId/);
+ assert.doesNotMatch(JSON.stringify(result),/private detail/);
+ assert.equal(sends,1);
+});
