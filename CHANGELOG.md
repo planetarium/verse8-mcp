@@ -5,6 +5,88 @@ loosely based on [Keep a Changelog](https://keepachangelog.com/), versioning
 follows [SemVer](https://semver.org/) — pre-1.0 minor bumps may include
 breaking changes when clearly documented.
 
+## [0.13.0] — 2026-12-23
+
+A minor release: some calls that worked before now stop or answer differently,
+and `verse8_attach` has a new input.
+
+A game is known by its id, `VITE_AGENT8_VERSE`. The web editor reads it from
+`.agent8.lock` first and makes a new one when a repository has none, while
+verse8-mcp used only `.env`. A project whose `.gitignore` excludes those files
+could therefore open in the web editor as a new game. Now every tool that acts
+on the published game reads the same id, and checkpoints keep it in the
+repository. Projects with only `.env`, or with matching files, keep publishing
+to the same game.
+
+### Breaking changes
+
+- **Two different game ids stop the tools that act on the published game**
+  (#104). When `.agent8.lock` and `.env` name different games, `verse8_deploy`
+  (its dryRun too), `verse8_upload_asset` and `verse8_assets` uploads stop with
+  the new error `verse_identity_mismatch`. So do `verse8_verse` (except
+  `mine`), `verse8_vxshop`, `verse8_deploy_status` and the production
+  `verse8_gameserver` when called without `verseId`. Before, they used the
+  `.env` id. What to do: decide which game the project is, then run
+  `verse8_attach({projectDir, verseId})` with that id; it writes the id to both
+  files.
+- **The same when the last commit names another game** and `.agent8.lock` has
+  no id (#104). A `verse8_checkpoint` that would change or drop the committed
+  id then commits nothing and returns `verse_identity_mismatch`, and
+  `verse8_preview` stops with it. A checkpoint with `files` that leave the id
+  alone still goes through, with a `verseIdentityHint`. If git cannot read the
+  last commit, these tools stop as well and say why.
+- **Checkpoints commit `.agent8.lock`** (#104), also with `files` and also when
+  `.gitignore` excludes it. It holds only the game id and the wallet address;
+  an ignored lock with anything else in it is left out, and the result says so.
+  `.env` keeps the same id for the game client and is never forced into git.
+  The first checkpoint, preview or deploy of an existing project adds the lock,
+  even when nothing else changed. With `stageAll: false` the lock is not listed
+  in `changedFiles`, unless you edited something else in it.
+- **`overwriteEnv` needs a login that can be verified** (#104).
+  `verse8_attach({overwriteEnv: true})` makes the new id under the logged-in
+  wallet and writes it to both files. Without a verified wallet it returns
+  `not_logged_in` and changes nothing; before, it kept the project's account.
+- **Merge conflict markers in `.agent8.lock` or `.env` are refused** (#104). A
+  checkpoint that stages everything stops with `stage_failed`, and a deploy
+  with `invalid_input`. Resolve the conflict and run it again.
+- **A linked `.env` is not rewritten** (#104). Before, a link inside the
+  project was replaced by a regular file. When the id has to go into it, attach
+  reports `refused` in `installed.env`, or `attach_failed` with `verseId` or
+  `overwriteEnv`.
+- **Result fields** (#104). `envCreatedVerseHint` is gone from checkpoint
+  results; `verseIdentityHint` replaces it and can come with a success or an error.
+  `installed.env.status` of `verse8_attach` can also be `verse-mismatch` or
+  `refused`.
+
+### Known issues
+
+- A repository that already lost its game id is not repaired by itself. If the
+  folder the game was published from still has the id in `.env`, run
+  `verse8_checkpoint` there once. Do it **before you pull**: if the web editor
+  has committed an id of its own since, a pull can overwrite an ignored `.env`
+  and the old id with it. If the push is then refused, pull and keep the old id
+  when you resolve `.agent8.lock`.
+- When a checkpoint stops or fails after staging, restoring the index clears
+  git's `skip-worktree` and `assume-unchanged` flags. 0.12.x does this too.
+- This version was not run on git older than 2.28. The git options it adds are
+  all documented for 2.25.1.
+
+### Added
+
+- `verse8_attach` input `verseId` (#104): the game you chose after a
+  `verse_identity_mismatch`. It takes only an id that `.agent8.lock`, `.env` or
+  the last commit already has, and does nothing else.
+
+### Fixed
+
+- A project published through verse8-mcp opens as the same game in the web
+  editor and in other clones once `.agent8.lock` is pushed (#104).
+- A project with its id only in `.agent8.lock` can be deployed; it was refused
+  with `missing_verse_env` (#104). Attach and checkpoint copy that id to `.env`
+  and no longer make a new one.
+- A checkpoint with more than 1 MB of staged file names no longer reports
+  `nothing_to_commit` (#104).
+
 ## [0.12.1] — 2026-12-18
 
 A patch release: it only updates the pinned deploy CLI, and no call that
