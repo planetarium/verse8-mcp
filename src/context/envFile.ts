@@ -131,9 +131,9 @@ function loadRaw(envPath: string): string {
   }
 }
 
-/** Unresolved conflict markers (7 characters, or more with `conflict-marker-size`). */
+/** Unresolved conflict markers, of any length (`conflict-marker-size`); no env line looks like one. */
 export function hasMergeConflict(raw: string): boolean {
-  return /^<{7,}( |\r?$)/m.test(raw) && /^>{7,}( |\r?$)/m.test(raw);
+  return [/^<+( |\r?$)/m, /^=+\r?$/m, /^>+( |\r?$)/m].every((marker) => marker.test(raw));
 }
 
 export const MERGE_CONFLICT =

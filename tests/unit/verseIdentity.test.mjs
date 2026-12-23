@@ -465,8 +465,11 @@ test("runCheckpoint files: a lock git tracks as a link becomes a regular file ag
   assert.equal(git(dir, "show", "HEAD:.agent8.lock"), read(dir, ".agent8.lock").trim());
 });
 
-test("a merge conflict between two ids is not resolved by taking one", async () => {
+for (const size of [5, 7, 32]) test(`a merge conflict (markers of ${size}) between two ids is not resolved by taking one`, async () => {
   const { dir } = makeProject({ lock: ids(A), ignore: "node_modules\n" });
+  write(dir, ".gitattributes", `.agent8.lock conflict-marker-size=${size}\n`);
+  git(dir, "add", ".gitattributes");
+  git(dir, "commit", "-q", "-m", "attributes");
   const main = git(dir, "rev-parse", "--abbrev-ref", "HEAD");
   git(dir, "checkout", "-q", "-b", "other");
   write(dir, ".agent8.lock", ids(B));
@@ -475,7 +478,7 @@ test("a merge conflict between two ids is not resolved by taking one", async () 
   write(dir, ".agent8.lock", ids("0xccc-3"));
   git(dir, "commit", "-q", "-am", "c");
   assert.throws(() => git(dir, "merge", "other"));
-  assert.match(read(dir, ".agent8.lock"), /^<{7}/m);
+  assert.match(read(dir, ".agent8.lock"), new RegExp(`^<{${size}} `, "m"));
   const id = resolveVerseIdentity(dir);
   assert.equal(id.error, "invalid_input");
   assert.match(id.hint, /merge conflict/);
