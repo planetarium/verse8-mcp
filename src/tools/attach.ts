@@ -3,11 +3,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { detectAttachment, type AttachmentState } from "../context/attachment.js";
+import { LOGIN_HINT } from "../util/hints.js";
 import { detectWorkspace } from "../context/workspace.js";
 import {
-  ensureVerse8EnvFile,
-  readEnvAccount,
-  type EnsureVerse8EnvResult,
+  AGENT8_LOCK_FILE,
+  ENV_FILE,
+  ensureVerseIdentity,
+  isSafeCliValue,
+  readVerseIds,
+  resolveVerseIdentity,
+  type EnsureVerseIdentityResult,
 } from "../context/envFile.js";
 import {
   ensureClaudeGitIgnore,
@@ -108,7 +113,14 @@ export const attachInputSchema = z
       .boolean()
       .default(false)
       .describe(
-        "When true, force-write the `.env` file's VITE_AGENT8_ACCOUNT / VITE_AGENT8_VERSE keys from the currently logged-in wallet, minting a fresh VITE_AGENT8_VERSE timestamp. Default false preserves any pre-existing account binding per the 'once set, never auto-overwritten' contract.",
+        "When true, give the project a NEW game id under the currently logged-in wallet, in both .agent8.lock and .env: the next publish creates a new game instead of updating the existing one. Default false keeps the existing id ('once set, never auto-overwritten'). To choose between two existing ids use verseId instead.",
+      ),
+    verseId: z
+      .string()
+      .refine(isSafeCliValue, { message: 'verseId must be letters, digits, "_", "." or "-", not starting with "-"' })
+      .optional()
+      .describe(
+        "The user's answer after a `verse_identity_mismatch` (.agent8.lock, .env or the last commit name different games): the id of the game this project is, one of those the error lists. Writes it to both files and does nothing else. Ask the user; never choose for them.",
       ),
   })
   .strict();
@@ -128,12 +140,16 @@ export type AttachResult =
         projectMarker: "created" | "already-present";
         skills: SkillWriteResult;
         skillPlugins: SkillPluginsReport;
-        env: EnsureVerse8EnvResult;
+        env: EnsureVerseIdentityResult;
         gitIgnore: EnsureGitIgnoreResult;
         claudeGitIgnore: EnsureGitIgnoreResult;
       };
       state: AttachmentState;
     }
+  /** With `verseId`: only the game id was written. */
+  | { ok: true; projectDir: string; identity: EnsureVerseIdentityResult; hint: string }
+  | { ok: false; error: "invalid_input"; hint: string }
+  | { ok: false; error: "not_logged_in"; hint: string }
   | { ok: false; error: "not_a_verse_project"; hint: string }
   | { ok: false; error: "missing_git"; hint: string }
   | { ok: false; error: "attach_failed"; hint: string };
@@ -165,6 +181,8 @@ export async function runAttach(
     };
   }
 
+  if (input.verseId !== undefined) return chooseVerse(projectDir, input.verseId, input.overwriteEnv === true);
+
   const gitDir = path.join(projectDir, ".git");
   try {
     if (!fs.statSync(gitDir).isDirectory()) {
@@ -182,7 +200,14 @@ export async function runAttach(
     };
   }
 
-  const walletAddress = await resolveWalletAddress(projectDir);
+  const walletAddress = input.overwriteEnv ? await loggedInWallet(projectDir) : await resolveWalletAddress(projectDir);
+  if (input.overwriteEnv && !walletAddress) {
+    return {
+      ok: false,
+      error: "not_logged_in",
+      hint: `overwriteEnv makes a new game under the logged-in account, and that account could not be verified. Nothing was changed. To log in: ${LOGIN_HINT}; then re-run verse8_attach.`,
+    };
+  }
 
   try {
     const installed = applyAttachmentArtifacts(projectDir, {
@@ -205,6 +230,31 @@ export async function runAttach(
   }
 }
 
+/** The user's choice after a mismatch: `verseId`, one of the ids the project or its last commit has, goes into both files. */
+function chooseVerse(projectDir: string, verseId: string, overwriteEnv: boolean): AttachResult {
+  if (overwriteEnv) {
+    return { ok: false, error: "invalid_input", hint: "Pass either verseId (keep one of the existing games) or overwriteEnv (make a new one), not both." };
+  }
+  const ids = readVerseIds(projectDir);
+  if (verseId !== ids.lock && verseId !== ids.env && !ids.git?.includes(verseId)) {
+    return {
+      ok: false,
+      error: "invalid_input",
+      hint: `verseId must be an id the project already has: ${AGENT8_LOCK_FILE} has ${ids.lock ?? "none"}, ${ENV_FILE} has ${ids.env ?? "none"}${ids.git ? `, the last commit has ${ids.git.join(" and ")}` : ""}. Nothing was changed.`,
+    };
+  }
+  try {
+    return {
+      ok: true,
+      projectDir,
+      identity: ensureVerseIdentity(projectDir, null, { chosenVerse: verseId, tool: "verse8_attach" }),
+      hint: `${AGENT8_LOCK_FILE} and ${ENV_FILE} now both name ${verseId}. The next verse8_checkpoint or verse8_deploy commits ${AGENT8_LOCK_FILE}.`,
+    };
+  } catch (e) {
+    return { ok: false, error: "attach_failed", hint: (e as Error).message };
+  }
+}
+
 /** Writes hooks + agents doc + marker + skills + env. Shared by runAttach and runNewProject. */
 export type AttachFailStep =
   | "hooks"
@@ -220,7 +270,7 @@ export interface ApplyAttachmentArtifactsOptions {
   projectId?: string;
   overwriteAllSkills?: boolean;
   pruneOrphanedSkills?: boolean;
-  /** Wallet for .env VITE_AGENT8_ACCOUNT; null degrades to skipped-not-logged-in. */
+  /** Wallet for a new game id; null degrades to skipped-not-logged-in. */
   walletAddress?: string | null;
   overwriteEnv?: boolean;
   /** Test-only: throw after the named step to verify AC-ATOMICITY rollback. */
@@ -240,7 +290,7 @@ export interface ApplyAttachmentArtifactsResult {
   projectMarker: "created" | "already-present";
   skills: SkillWriteResult;
   skillPlugins: SkillPluginsReport;
-  env: EnsureVerse8EnvResult;
+  env: EnsureVerseIdentityResult;
   gitIgnore: EnsureGitIgnoreResult;
   claudeGitIgnore: EnsureGitIgnoreResult;
 }
@@ -434,19 +484,17 @@ export function applyAttachmentArtifacts(
     });
     maybeFail(opts.__failAfter, "skills");
 
-    // Step 5 — .env.
-    const envPath = path.join(projectDir, ".env");
-    const envSnapshot = snapshotFile(envPath);
-    const env = ensureVerse8EnvFile(projectDir, opts.walletAddress ?? null, {
+    // Step 5 — the game id, in .agent8.lock and .env.
+    const identityFiles = [AGENT8_LOCK_FILE, ENV_FILE].map((name) => {
+      const p = path.join(projectDir, name);
+      return { name, p, snapshot: snapshotFile(p, name === AGENT8_LOCK_FILE ? fs.lstatSync : fs.statSync) };
+    });
+    const env = ensureVerseIdentity(projectDir, opts.walletAddress ?? null, {
       overwrite: opts.overwriteEnv === true,
       tool: "verse8_attach",
     });
-    if (
-      env.status === "created" ||
-      env.status === "added-missing" ||
-      env.status === "overwrote"
-    ) {
-      journal.record(() => restoreFile(writer, envPath, envSnapshot));
+    for (const f of identityFiles) {
+      if ("written" in env && env.written.includes(f.name)) journal.record(() => restoreFile(writer, f.p, f.snapshot));
     }
     maybeFail(opts.__failAfter, "env");
 
@@ -537,9 +585,10 @@ interface FileSnapshot {
   mode?: number;
 }
 
-function snapshotFile(p: string): FileSnapshot {
+/** With `lstatSync`, a link is not followed: it counts as absent and is not read. */
+function snapshotFile(p: string, statOf: (p: string) => fs.Stats = fs.statSync): FileSnapshot {
   try {
-    const stat = fs.statSync(p);
+    const stat = statOf(p);
     if (!stat.isFile()) return { existed: false };
     return {
       existed: true,
@@ -959,10 +1008,13 @@ function writeAgentsDoc(
 export const AGENTS_MD_TEMPLATE_SOURCE = AGENTS_MD_TEMPLATE;
 export { AGENTS_MD_TEMPLATE_HAS_CATALOG_MARKER };
 
-/** Resolve wallet: .env (immutable once set) > verifyToken > null. */
+/** Resolve wallet: the project's account (immutable once set) > the login's > null. */
 async function resolveWalletAddress(projectDir: string): Promise<string | null> {
-  const fromEnv = readEnvAccount(projectDir);
-  if (fromEnv) return fromEnv;
+  const id = resolveVerseIdentity(projectDir);
+  return (id.ok ? id.account : null) ?? loggedInWallet(projectDir);
+}
+
+async function loggedInWallet(projectDir: string): Promise<string | null> {
   const token = loadToken(projectDir);
   if (!token) return null;
   try {

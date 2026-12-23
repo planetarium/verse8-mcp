@@ -58,6 +58,8 @@ export const ERROR_CODES = [
   "missing_git",
   "attach_failed",
   "project_needs_attach",
+  // .agent8.lock and .env name different games
+  "verse_identity_mismatch",
   // Checkpoint
   "stage_failed",
   "nothing_to_commit",

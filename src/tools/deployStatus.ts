@@ -122,7 +122,7 @@ async function serverState(verse: string, token: string): Promise<Record<string,
 }
 
 export type DeployStatusResult =
-  /** `verseId` and `published` are null when `.env` has no verse and only the preview was looked up. */
+  /** `verseId` and `published` are null when the project has no game id and only the preview was looked up. */
   | { ok: true; verseId: string | null; published: boolean | null; [k: string]: unknown }
   | { ok: false; error: string; hint: string; status?: number };
 
@@ -136,8 +136,8 @@ export async function runDeployStatus(
   // that sets it), else the one the deploy CLI fell back to.
   const pv = resolvePreviewVerse(input, path.resolve(input.projectDir ?? serverCwd));
   if (!ctx.ok) {
-    // No `.env` verse, so nothing is published from here (verse8_deploy
-    // publishes the `.env` verse), but a preview may still be deployed.
+    // No game id, so nothing is published from here, but a preview may still
+    // be deployed (a verse set only in `.env.local`, say).
     if (ctx.error !== "missing_verse_env") return ctx;
     // The preview verse is the one to fix (e.g. an unusable `.env.local`
     // value), so its hint goes back, as verse8_gameserver's preview does.
@@ -158,9 +158,9 @@ export async function runDeployStatus(
     return {
       ok: true,
       verseId: null,
-      // Not looked up: there is no .env verse to ask about.
+      // Not looked up: there is no game id to ask about.
       published: null,
-      hint: `${ctx.hint} Only the preview server (${pv.verseId}-preview, from ${pv.file}) is looked up; whether any verse is published was not checked (verse8_deploy publishes the .env verse).`,
+      hint: `${ctx.hint} Only the preview server (${pv.verseId}-preview, from ${pv.file}) is looked up; whether any verse is published was not checked (verse8_deploy publishes the .agent8.lock / .env verse).`,
       local: relateLocalToPublished(pctx.projectDir, null),
       gameServer: {
         prod: { verse: null, error: ctx.hint },

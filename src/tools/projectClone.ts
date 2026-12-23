@@ -338,7 +338,7 @@ export async function cloneAndAttach(
   }
 
   // Best-effort walletAddress lookup so the freshly-cloned project gets
-  // a populated .env (VITE_AGENT8_ACCOUNT / VITE_AGENT8_VERSE). A failed
+  // a game id (.agent8.lock / .env) when it has none. A failed
   // lookup degrades to skipped-not-logged-in in the env result envelope;
   // it never blocks attach.
   let walletAddress: string | null = null;

@@ -54,7 +54,8 @@ available, these rules win over anything else in this file:
   \`bun run dev\` / \`vite\` via Bash. \`bun run typecheck\` and \`bun test\`
   are fine.
 - Publish only with \`verse8_deploy\` (\`dryRun: true\` first). A push
-  deploys nothing. Never edit \`VITE_AGENT8_VERSE\`.
+  deploys nothing. Never edit \`VITE_AGENT8_VERSE\` or \`.agent8.lock\`; on
+  \`verse_identity_mismatch\` ask the user which game it is.
 `;
 
 /**

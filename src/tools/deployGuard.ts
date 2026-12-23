@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import dotenv from "dotenv";
+import { AGENT8_LOCK_FILE as LOCK_FILE, ENV_FILE, MERGE_CONFLICT, hasMergeConflict, parseDotenv } from "../context/envFile.js";
 import { DEPLOY_CLI_PACKAGE, DEPLOY_CLI_VERSION, isInsideDir, locateDeployCli } from "../util/deployCli.js";
 import { parseOverrideHost } from "../util/hostAllowlist.js";
 import { projectWriter } from "../util/projectWrite.js";
@@ -46,8 +46,7 @@ import { projectWriter } from "../util/projectWrite.js";
  */
 
 export const REMOTE_URL_KEY = "VITE_AGENT8_REMOTE_URL";
-export const ENV_FILE = ".env";
-export const LOCK_FILE = ".agent8.lock";
+export { ENV_FILE, LOCK_FILE };
 export const DEPLOYED_FILE = ".deployed";
 
 /** A project file the deploy step must not be run with; reported as `invalid_input`. */
@@ -86,17 +85,14 @@ export interface CheckedFolder {
 
 /**
  * `key` as the deploy CLI reads it from the text of an env file: undefined
- * when no line sets it. This is `dotenv.parse`, the function the CLI calls,
- * from the same installed package (`dependencies` pins dotenv to the version
- * the CLI's range resolves to, and a test checks that the CLI resolves to
- * that copy) — not `context/envFile.ts`'s `parseDotenv`, which reads
- * single-line `KEY=value` entries only: dotenv also takes `KEY: value` and
- * quoted values that span lines, and a check that reads fewer entries than
- * the CLI does could be walked around.
+ * when no line sets it. `parseDotenv` is `dotenv.parse`, the function the CLI
+ * calls, from the same installed package (`dependencies` pins dotenv to the
+ * version the CLI's range resolves to, and a test checks that the CLI resolves
+ * to that copy): a check that reads fewer entries than the CLI does could be
+ * walked around.
  */
 export function dotenvValue(raw: string | Buffer, key: string): string | undefined {
-  const parsed = dotenv.parse(raw);
-  return Object.prototype.hasOwnProperty.call(parsed, key) ? parsed[key] : undefined;
+  return parseDotenv(raw.toString()).get(key);
 }
 
 /** An absent path: the only read failures that mean "there is no such file". */
@@ -259,18 +255,31 @@ export function deployEndpointProblem(dir: string, shown: CheckedFolder = {}): s
   );
 }
 
+/** The lock's text; "" when it cannot be read (the CLI then takes nothing from it either). */
+function readLock(dir: string, shown: CheckedFolder): string {
+  try {
+    return (shown.committed?.[LOCK_FILE]?.body ?? fs.readFileSync(path.join(dir, LOCK_FILE))).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Why the deploy CLI must not run in `dir` with its `.agent8.lock`; null when
  * it may. The CLI takes the verse and the account from that file when it
  * gets no flag for one (a preview whose env files lack it), and verse8-mcp
  * reads the same file to say where the upload goes: through a link the two
- * could read different files.
+ * could read different files. A file with an unresolved merge conflict can
+ * hold two ids, of which the CLI would take the last.
  */
 // INV-21: the project files the deploy CLI reads are regular files, read as the CLI reads them
 export function lockFileProblem(dir: string, shown: CheckedFolder = {}): string | null {
-  const refused = entryOf(dir, LOCK_FILE, shown).refused;
-  if (refused === null) return null;
+  const { refused, present } = entryOf(dir, LOCK_FILE, shown);
   const { which, fixWhere } = named(dir, LOCK_FILE, shown);
+  if (refused === null) {
+    const conflicted = present && hasMergeConflict(readLock(dir, shown));
+    return conflicted ? `${which} ${MERGE_CONFLICT}. Tell the user; resolve it — ${fixWhere} — then re-run.` : null;
+  }
   return (
     `${which} ${refused}, and the deploy step reads the verse and account from that file when it is given no flag for them. ` +
     `${NOT_THE_FILE_CHECKED} Tell the user; put a regular file in its place, or delete it — ${fixWhere} — then re-run.`

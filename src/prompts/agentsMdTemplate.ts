@@ -375,6 +375,11 @@ when the result has \`preflight\` (success, \`dev_server_not_ready\`,
 \`preview_spawn_failed\`), top-level on \`preflight_failed\` — relay its hint to
 the user.
 
+The verse id is in \`.agent8.lock\` (always committed) and, for the client, in
+\`.env\`; edit neither. On \`verse_identity_mismatch\` the two name different
+games: ask the user which one this project is, then pass that id to
+\`verse8_attach\` as \`verseId\`.
+
 ## VX Shop items (only when the game sells something for VX)
 
 Make the item with \`verse8_vxshop\` — do not ask the user to register it

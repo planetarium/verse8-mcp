@@ -189,6 +189,24 @@ test("runUploadAsset: missing_verse_env", async () => {
   }
 });
 
+test("runUploadAsset: .agent8.lock and .env name two games → stops before any request", async () => {
+  const dir = makeAttachedProject("0xaaa-1");
+  try {
+    fs.writeFileSync(path.join(dir, ".agent8.lock"), "VITE_AGENT8_ACCOUNT=0xbbb\nVITE_AGENT8_VERSE=0xbbb-2\n");
+    await withToken("test-token", () =>
+      withFetch(
+        () => assert.fail("no request expected"),
+        async () => {
+          const r = await runUploadAsset({ filePath: "a.png", cdnPath: "assets/images", projectDir: dir }, dir);
+          assert.equal(r.error, "verse_identity_mismatch");
+        },
+      ),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // MCP-UP-3: `ATTACHMENT_EXTS` is the pre-network extension gate
 test("runUploadAsset: invalid_extension", async () => {
   const dir = makeAttachedProject("v1");

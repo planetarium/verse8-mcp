@@ -154,56 +154,59 @@ export async function runVerseOps(input: VerseOpsInput, serverCwd: string = proc
   return withRejectedTokenHint(await runVerseOpsWith(input, serverCwd, auth, host), auth);
 }
 
+/** The caller's games. Needs only the login, so the project's game id is not looked at. */
+async function runMine(input: VerseOpsInput, auth: TokenResolution): Promise<VerseOpsResult> {
+  try {
+    const token = auth.token;
+    if (!token) return opFail("not_logged_in", LOGIN_HINT);
+    const r = await v8Request<{ total: number; page: number; limit: number; items: VerseInfo[] }>("GET", "/v1/verse/my", {
+      token,
+      query: { page: input.page ?? 1, limit: input.limit ?? 20, includeReview: "true" },
+    });
+    if (!r.ok) return apiFail("GET /v1/verse/my", r);
+    const d = r.data ?? { total: 0, page: 1, limit: 20, items: [] };
+    return {
+      ok: true,
+      action: "mine",
+      total: d.total,
+      page: d.page,
+      limit: d.limit,
+      items: (d.items ?? []).map((v) => {
+        const note = v.latestReleaseNote as Record<string, unknown> | null | undefined;
+        return {
+          verseId: v.verseId,
+          verseShortId: v.verseShortId,
+          title: v.title,
+          visibility: v.visibility,
+          reviewStatus: v.reviewStatus ?? null,
+          createdAt: v.createdAt,
+          sessions: v.sessions,
+          likeSize: v.likeSize,
+          latestReleaseNote: note
+            ? { buildVersion: note.buildVersion, createdAt: note.createdAt, reviewStatus: note.reviewStatus ?? null, reviewerNote: note.reviewerNote ?? null }
+            : null,
+        };
+      }),
+    };
+  } catch (e) {
+    return opFail("upstream_unreachable", safeErrorHint(e));
+  }
+}
+
 async function runVerseOpsWith(input: VerseOpsInput, serverCwd: string, auth: TokenResolution, host: ConfirmHost | undefined): Promise<VerseOpsResult> {
+  if (input.action === "mine") return await runMine(input, auth);
   const ctx = resolveVerseContext(input, serverCwd, auth);
-  if (!ctx.ok && !(input.action === "mine" && ctx.error === "missing_verse_env")) return ctx as OpFail;
+  if (!ctx.ok) return ctx as OpFail;
   try {
     switch (input.action) {
       case "get": {
-        if (!ctx.ok) return ctx as OpFail;
         const v = await loadOwnedVerse(ctx.verseId, ctx.token);
         if (!v.ok) return v;
         return { ok: true, action: "get", verse: summarizeVerse(v.verse) };
       }
-      case "mine": {
-        // Needs only the login, not a verse in .env.
-        const token = auth.token;
-        if (!token) return opFail("not_logged_in", LOGIN_HINT);
-        const r = await v8Request<{ total: number; page: number; limit: number; items: VerseInfo[] }>("GET", "/v1/verse/my", {
-          token,
-          query: { page: input.page ?? 1, limit: input.limit ?? 20, includeReview: "true" },
-        });
-        if (!r.ok) return apiFail("GET /v1/verse/my", r);
-        const d = r.data ?? { total: 0, page: 1, limit: 20, items: [] };
-        return {
-          ok: true,
-          action: "mine",
-          total: d.total,
-          page: d.page,
-          limit: d.limit,
-          items: (d.items ?? []).map((v) => {
-            const note = v.latestReleaseNote as Record<string, unknown> | null | undefined;
-            return {
-              verseId: v.verseId,
-              verseShortId: v.verseShortId,
-              title: v.title,
-              visibility: v.visibility,
-              reviewStatus: v.reviewStatus ?? null,
-              createdAt: v.createdAt,
-              sessions: v.sessions,
-              likeSize: v.likeSize,
-              latestReleaseNote: note
-                ? { buildVersion: note.buildVersion, createdAt: note.createdAt, reviewStatus: note.reviewStatus ?? null, reviewerNote: note.reviewerNote ?? null }
-                : null,
-            };
-          }),
-        };
-      }
       case "update":
-        if (!ctx.ok) return ctx as OpFail;
         return await runUpdate(input, ctx.projectDir, ctx.verseId, ctx.token, host);
       case "release_notes": {
-        if (!ctx.ok) return ctx as OpFail;
         const r = await v8Request<Record<string, unknown>>("GET", `/v1/verse/${encodeURIComponent(ctx.verseId)}/release-notes`, {
           query: { page: input.page ?? 1, limit: input.limit ?? 10 },
         });
@@ -211,13 +214,10 @@ async function runVerseOpsWith(input: VerseOpsInput, serverCwd: string, auth: To
         return { ok: true, action: "release_notes", verseId: ctx.verseId, ...(r.data ?? {}) };
       }
       case "release_note_update":
-        if (!ctx.ok) return ctx as OpFail;
         return await runReleaseNoteUpdate(input, ctx.projectDir, ctx.verseId, ctx.token, host);
       case "analytics":
-        if (!ctx.ok) return ctx as OpFail;
         return await runAnalytics(input, ctx.verseId, ctx.token);
       case "comments": {
-        if (!ctx.ok) return ctx as OpFail;
         const r = await v8Request<CommentPage>("GET", `/v1/verse/${encodeURIComponent(ctx.verseId)}/comments`, {
           token: ctx.token,
           query: { page: input.page ?? 1, limit: input.limit ?? 20, sortBy: input.sortBy },
@@ -237,7 +237,6 @@ async function runVerseOpsWith(input: VerseOpsInput, serverCwd: string, auth: To
       }
       case "comment_pin":
       case "comment_delete":
-        if (!ctx.ok) return ctx as OpFail;
         return await runCommentChange(input, ctx.verseId, ctx.token, host);
     }
   } catch (e) {
