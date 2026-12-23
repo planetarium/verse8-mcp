@@ -508,39 +508,53 @@ async function settleIdentity(cwd: string, note: IdentityNote): Promise<string |
 }
 
 /**
- * Stage `.agent8.lock` when it names `verse`, even when `.gitignore` excludes
- * it: it holds only the game id and wallet address, and without it in the
- * repository another clone (the web editor's) would mint a new game. `.env`
- * is never forced in: when git already tracks a `.env` with another id, only
- * its id lines are changed in the index, so the commit does not hold two
- * different ids and the user's other `.env` edits stay out of it.
+ * Put `verse` into the index: `.agent8.lock`, even when `.gitignore` excludes
+ * it, since without it in the repository another clone (the web editor's)
+ * would mint a new game. A file git already tracks gets only its id lines
+ * changed, so the commit cannot hold two different ids and the user's other
+ * edits stay out of it. `.env` is never forced in. Neither is a lock with
+ * other keys (a copy of `.env`, say), which may be secrets.
  */
 // INV-5: the game id is immutable once set, and two different ids are never resolved by picking one
-function stageIdentity(cwd: string, verse: string | null): void {
+function stageIdentity(cwd: string, verse: string | null, note: IdentityNote): void {
   if (!verse || readVerseIds(cwd).lock !== verse) return;
   const run = (args: string[], input = "") => execFileSync("git", args, { cwd, input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
-  run(["add", "-f", "--", AGENT8_LOCK_FILE]);
-  const tracked = readGitVerse(cwd, "", ENV_FILE);
-  if (!tracked || tracked === verse) return;
   const id = resolveVerseIdentity(cwd);
-  const body = upsertEnvLines(run(["cat-file", "blob", `:./${ENV_FILE}`]), [
-    ...(id.ok && id.account ? [[ACCOUNT_KEY, id.account] as [string, string]] : []),
-    [VERSE_KEY, verse],
-  ]);
-  const blob = run(["hash-object", "-w", "--stdin"], body).trim();
-  // "<mode> <sha> <stage>\t<path from the repository root>", as --index-info takes it.
-  const entry = run(["ls-files", "-s", "--full-name", "--", ENV_FILE]);
-  run(["update-index", "--index-info"], entry.replace(/^(\d+) \S+/, `$1 ${blob}`));
+  const updates: Array<[string, string]> = [[VERSE_KEY, verse]];
+  if (id.ok && id.account) updates.unshift([ACCOUNT_KEY, id.account]);
+  for (const name of [AGENT8_LOCK_FILE, ENV_FILE]) {
+    const inGit = readGitFile(cwd, "", name);
+    let body = inGit;
+    if (body === null) {
+      if (name === ENV_FILE) continue;
+      body = fs.readFileSync(path.join(cwd, name), "utf8");
+      const others = [...parseDotenv(body).keys()].filter((k) => k !== VERSE_KEY && k !== ACCOUNT_KEY);
+      if (others.length > 0) {
+        note.verseIdentityHint = `${AGENT8_LOCK_FILE} was not added to git by itself: it has other keys than the game id (${others.length}), which may be secrets. Tell the user; with only ${ACCOUNT_KEY} and ${VERSE_KEY} in it, the next checkpoint commits it.`;
+        return;
+      }
+    } else if (parseDotenv(body).get(VERSE_KEY) === verse || (name === ENV_FILE && !parseDotenv(body).get(VERSE_KEY))) {
+      continue;
+    }
+    const blob = run(["hash-object", "-w", "--stdin"], upsertEnvLines(body, updates)).trim();
+    // "<mode> <sha> <stage>\t<path from the repository root>", as --index-info takes it.
+    const entry = inGit !== null ? run(["ls-files", "-s", "-z", "--full-name", "--", name]) : `100644 - 0\t${run(["rev-parse", "--show-prefix"]).trimEnd()}${name}\0`;
+    run(["update-index", "-z", "--index-info"], entry.replace(/^(\d+) \S+/, `$1 ${blob}`));
+  }
+}
+
+/** `file` as git has it at `rev` (`""` = the index); null when it does not have it. */
+function readGitFile(cwd: string, rev: string, file: string): string | null {
+  try {
+    return execFileSync("git", ["cat-file", "blob", `${rev}:./${file}`], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return null;
+  }
 }
 
 /** The game id in `file` as git has it at `rev` (`""` = the index); null when it has none. */
 export function readGitVerse(cwd: string, rev: string, file: string): string | null {
-  try {
-    const body = execFileSync("git", ["show", `${rev}:./${file}`], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    return parseDotenv(body).get(VERSE_KEY) || null;
-  } catch {
-    return null;
-  }
+  return parseDotenv(readGitFile(cwd, rev, file) ?? "").get(VERSE_KEY) || null;
 }
 
 export async function runCheckpoint(
@@ -612,7 +626,7 @@ async function runCheckpointSteps(
   const indexBefore = snapshotIndex(cwd);
   try {
     // First, so that `files` may name an ignored lock.
-    stageIdentity(cwd, verse);
+    stageIdentity(cwd, verse, note);
     if (hasFiles) {
       execFileSync("git", ["add", "--", ...input.files!], {
         cwd,

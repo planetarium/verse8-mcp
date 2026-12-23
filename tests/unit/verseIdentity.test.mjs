@@ -285,6 +285,13 @@ test("runAttach verseId: writes the chosen id and its own account to both files,
   }
 });
 
+test("runAttach verseId: a private .env stays private", { skip: isWin }, async () => {
+  const { dir } = makeProject({ lock: ids(A), env: ids(B) });
+  fs.chmodSync(path.join(dir, ".env"), 0o600);
+  assert.equal((await attach(dir, { verseId: A })).ok, true);
+  assert.equal(fs.statSync(path.join(dir, ".env")).mode & 0o777, 0o600);
+});
+
 test("runAttach verseId: a third id, or overwriteEnv with it, changes nothing", async () => {
   const { dir } = makeProject({ lock: ids(A), env: ids(B) });
   for (const extra of [{ verseId: "0xccc-1" }, { verseId: A, overwriteEnv: true }]) {
@@ -413,6 +420,50 @@ test("runCheckpoint files: a tracked .env with another id gets the new id in the
   assert.deepEqual(lastCommit(dir), [".agent8.lock", ".env", "game.js"]);
   assert.equal(git(dir, "show", "HEAD:.env"), `KEEP=1\n${ids(verse)}`.trim());
   assert.match(read(dir, ".env"), /^LOCAL_ONLY=2$/m);
+});
+
+test("runCheckpoint: an ignored lock with other keys (a copy of .env) is not forced in, and the result says so", async () => {
+  const body = `API_SECRET=s3cret\n${ids(A)}`;
+  const { dir } = makeProject({ lock: body, env: body });
+  write(dir, "game.js", "v2\n");
+  const r = await checkpoint(dir);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.match(r.verseIdentityHint, /other keys/);
+  assert.doesNotMatch(JSON.stringify(r), /s3cret/);
+  assert.deepEqual(lastCommit(dir), ["game.js"]);
+});
+
+test("runCheckpoint: the user's choice replaces the id of a tracked lock, whatever git's per-file flags say", async () => {
+  for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+    const { dir } = makeProject({ lock: ids(A), env: ids(A), ignore: ".env\n" });
+    git(dir, "update-index", flag, ".agent8.lock");
+    write(dir, ".env", ids(B));
+    assert.equal((await attach(dir, { verseId: B })).ok, true);
+    write(dir, "game.js", "v2\n");
+    const r = await checkpoint(dir, { files: ["game.js"] });
+    assert.equal(r.ok, true, `${flag}: ${JSON.stringify(r)}`);
+    assert.match(git(dir, "show", "HEAD:.agent8.lock"), new RegExp(`VERSE=${B}`), flag);
+  }
+});
+
+test("a merge conflict between two ids is not resolved by taking one", async () => {
+  const { dir } = makeProject({ lock: ids(A), ignore: "node_modules\n" });
+  const main = git(dir, "rev-parse", "--abbrev-ref", "HEAD");
+  git(dir, "checkout", "-q", "-b", "other");
+  write(dir, ".agent8.lock", ids(B));
+  git(dir, "commit", "-q", "-am", "b");
+  git(dir, "checkout", "-q", main);
+  write(dir, ".agent8.lock", ids("0xccc-3"));
+  git(dir, "commit", "-q", "-am", "c");
+  assert.throws(() => git(dir, "merge", "other"));
+  assert.match(read(dir, ".agent8.lock"), /^<{7}/m);
+  const id = resolveVerseIdentity(dir);
+  assert.equal(id.error, "invalid_input");
+  assert.match(id.hint, /merge conflict/);
+  assert.equal((await deploy(dir, { dryRun: true })).error, "invalid_input");
+  const r = await checkpoint(dir, { files: ["game.js"] });
+  assert.match(r.verseIdentityHint, /merge conflict/);
+  assert.equal(exists(dir, ".env"), false, "no id was taken from it");
 });
 
 test("runCheckpoint: two ids → the work is committed, the ignored lock is not forced in, and the result says so", async () => {

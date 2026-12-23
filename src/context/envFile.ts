@@ -158,6 +158,10 @@ function readIdentityFile(projectDir: string, name: string): IdentityFile {
       }
     }
     const raw = fs.readFileSync(p, "utf8");
+    // Two branches with two ids: the parser would silently take the last one.
+    if (/^<{7}( |\r?$)/m.test(raw) && /^>{7}( |\r?$)/m.test(raw)) {
+      return { ...none, exists: true, problem: `${p} has an unresolved git merge conflict (if its two sides name two game ids, ask the user which game this project is and keep that one)` };
+    }
     const map = parseDotenv(raw);
     return { raw, exists: true, verse: map.get(VERSE_KEY) || null, account: map.get(ACCOUNT_KEY) || null, problem: null };
   } catch (e) {
@@ -225,7 +229,7 @@ function judgeIdentity(projectDir: string, lock: IdentityFile, env: IdentityFile
     return {
       ok: false,
       error: "invalid_input",
-      hint: `${problem}, so which game this project is cannot be read from it. Tell the user; put a readable regular file in its place, then re-run.`,
+      hint: `${problem}, so which game this project is cannot be read from it. Tell the user; when it is a readable regular file again, re-run.`,
     };
   }
   if (lock.verse && env.verse && lock.verse !== env.verse) {
@@ -289,7 +293,7 @@ export function ensureVerseIdentity(
   if (forced) {
     // Asked for by name, so a file that cannot be written is an error.
     const problem = lock.problem ?? env.problem;
-    if (problem) throw new ProjectWriteError(`refusing to write the game id: ${problem}. Put a readable regular file in its place and run ${tool} again.`);
+    if (problem) throw new ProjectWriteError(`refusing to write the game id: ${problem}. When it is a readable regular file again, run ${tool} again.`);
     verse = opts.overwrite ? null : opts.chosenVerse!;
     account = verse ? accountOf(verse, lock, env) : null;
   } else {

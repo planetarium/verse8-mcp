@@ -39,9 +39,13 @@ export function atomicWriteFilesSync(files: ReadonlyArray<{ filePath: string; bo
   const kept: typeof staged = [];
   try {
     for (const f of staged) {
-      fs.writeFileSync(f.next, f.body);
       f.existed = fs.existsSync(f.filePath);
-      if (f.existed) fs.copyFileSync(f.filePath, f.old);
+      // A replaced file keeps its permissions, and the temp file is never wider.
+      fs.writeFileSync(f.next, f.body, f.existed ? { mode: 0o600 } : {});
+      if (f.existed) {
+        fs.chmodSync(f.next, fs.statSync(f.filePath).mode & 0o777);
+        fs.copyFileSync(f.filePath, f.old);
+      }
     }
     for (const f of staged) {
       fs.renameSync(f.next, f.filePath);
