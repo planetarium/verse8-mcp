@@ -16,6 +16,7 @@ import { ensureVerseIdentity, readVerseIds, resolveVerseIdentity } from "../../d
 import { applyAttachmentArtifacts, attachInputSchema, runAttach } from "../../dist/tools/attach.js";
 import { runCheckpoint } from "../../dist/tools/checkpoint.js";
 import { runDeploy, deployInputSchema } from "../../dist/tools/deploy.js";
+import { deployInputProblem } from "../../dist/tools/deployGuard.js";
 import { resolveVerseContext } from "../../dist/tools/verseContext.js";
 
 const A = "0xaaa-1700000000001";
@@ -433,17 +434,35 @@ test("runCheckpoint: an ignored lock with other keys (a copy of .env) is not for
   assert.deepEqual(lastCommit(dir), ["game.js"]);
 });
 
-test("runCheckpoint: the user's choice replaces the id of a tracked lock, whatever git's per-file flags say", async () => {
+test("runCheckpoint: the user's choice reaches a file git was told to leave alone, and its local-only lines stay out", async () => {
   for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
-    const { dir } = makeProject({ lock: ids(A), env: ids(A), ignore: ".env\n" });
-    git(dir, "update-index", flag, ".agent8.lock");
-    write(dir, ".env", ids(B));
+    const { dir } = makeProject({ lock: ids(A), env: ids(A), ignore: "node_modules\n" });
+    git(dir, "update-index", flag, ".agent8.lock", ".env");
+    write(dir, ".env", `LOCAL_ONLY=1\n${ids(B)}`);
+    write(dir, ".agent8.lock", `LOCAL_ONLY=1\n${ids(A)}`);
     assert.equal((await attach(dir, { verseId: B })).ok, true);
     write(dir, "game.js", "v2\n");
-    const r = await checkpoint(dir, { files: ["game.js"] });
+    // The default mode: `git add -A` must still skip both files.
+    const r = await checkpoint(dir);
     assert.equal(r.ok, true, `${flag}: ${JSON.stringify(r)}`);
-    assert.match(git(dir, "show", "HEAD:.agent8.lock"), new RegExp(`VERSE=${B}`), flag);
+    for (const f of [".agent8.lock", ".env"]) assert.equal(git(dir, "show", `HEAD:${f}`), ids(B).trim(), `${flag} ${f}`);
+    write(dir, "game.js", "v3\n");
+    assert.equal((await checkpoint(dir)).ok, true);
+    assert.deepEqual(lastCommit(dir), ["game.js"], `${flag}: the flags are still there`);
   }
+});
+
+test("runCheckpoint files: a lock git tracks as a link becomes a regular file again", async (t) => {
+  const { dir } = makeProject({ env: ids(A), ignore: "node_modules\n" });
+  if (!tryLink("elsewhere", path.join(dir, ".agent8.lock"), t)) return;
+  git(dir, "add", ".agent8.lock");
+  git(dir, "commit", "-q", "-m", "link");
+  fs.rmSync(path.join(dir, ".agent8.lock"));
+  write(dir, "game.js", "v2\n");
+  const r = await checkpoint(dir, { files: ["game.js"] });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.match(git(dir, "ls-tree", "HEAD", ".agent8.lock"), /^100644 /);
+  assert.equal(git(dir, "show", "HEAD:.agent8.lock"), read(dir, ".agent8.lock").trim());
 });
 
 test("a merge conflict between two ids is not resolved by taking one", async () => {
@@ -460,6 +479,8 @@ test("a merge conflict between two ids is not resolved by taking one", async () 
   const id = resolveVerseIdentity(dir);
   assert.equal(id.error, "invalid_input");
   assert.match(id.hint, /merge conflict/);
+  // The preview deploy, whose CLI reads the lock itself when it gets no flag.
+  assert.match(deployInputProblem(dir), /merge conflict/);
   assert.equal((await deploy(dir, { dryRun: true })).error, "invalid_input");
   const r = await checkpoint(dir, { files: ["game.js"] });
   assert.match(r.verseIdentityHint, /merge conflict/);

@@ -523,7 +523,10 @@ function stageIdentity(cwd: string, verse: string | null, note: IdentityNote): v
   const updates: Array<[string, string]> = [[VERSE_KEY, verse]];
   if (id.ok && id.account) updates.unshift([ACCOUNT_KEY, id.account]);
   for (const name of [AGENT8_LOCK_FILE, ENV_FILE]) {
-    const inGit = readGitFile(cwd, "", name);
+    // "<mode> <sha> <stage>\t<path from the repository root>", as --index-info
+    // takes it. A link git tracks here is replaced by the regular file.
+    const entry = run(["ls-files", "-s", "-z", "--full-name", "--", name]);
+    const inGit = entry.startsWith("120000") ? null : readGitFile(cwd, "", name);
     let body = inGit;
     if (body === null) {
       if (name === ENV_FILE) continue;
@@ -537,9 +540,13 @@ function stageIdentity(cwd: string, verse: string | null, note: IdentityNote): v
       continue;
     }
     const blob = run(["hash-object", "-w", "--stdin"], upsertEnvLines(body, updates)).trim();
-    // "<mode> <sha> <stage>\t<path from the repository root>", as --index-info takes it.
-    const entry = inGit !== null ? run(["ls-files", "-s", "-z", "--full-name", "--", name]) : `100644 - 0\t${run(["rev-parse", "--show-prefix"]).trimEnd()}${name}\0`;
-    run(["update-index", "-z", "--index-info"], entry.replace(/^(\d+) \S+/, `$1 ${blob}`));
+    const next = inGit !== null ? entry : `100644 - 0\t${run(["rev-parse", "--show-prefix"]).trimEnd()}${name}\0`;
+    // Writing the entry clears the user's "leave my local copy alone" flags;
+    // without them the `git add -A` below would stage the whole local file.
+    const flags = run(["ls-files", "-v", "--", name]).charAt(0);
+    run(["update-index", "-z", "--index-info"], next.replace(/^(\d+) \S+/, `$1 ${blob}`));
+    if (/[a-z]/.test(flags)) run(["update-index", "--assume-unchanged", "--", name]);
+    if (/s/i.test(flags)) run(["update-index", "--skip-worktree", "--", name]);
   }
 }
 

@@ -131,6 +131,14 @@ function loadRaw(envPath: string): string {
   }
 }
 
+/** Unresolved conflict markers (7 characters, or more with `conflict-marker-size`). */
+export function hasMergeConflict(raw: string): boolean {
+  return /^<{7,}( |\r?$)/m.test(raw) && /^>{7,}( |\r?$)/m.test(raw);
+}
+
+export const MERGE_CONFLICT =
+  "has an unresolved git merge conflict (if its two sides name two game ids, ask the user which game this project is and keep that one)";
+
 interface IdentityFile {
   /** The body; "" when there is no file. */
   raw: string;
@@ -159,9 +167,7 @@ function readIdentityFile(projectDir: string, name: string): IdentityFile {
     }
     const raw = fs.readFileSync(p, "utf8");
     // Two branches with two ids: the parser would silently take the last one.
-    if (/^<{7}( |\r?$)/m.test(raw) && /^>{7}( |\r?$)/m.test(raw)) {
-      return { ...none, exists: true, problem: `${p} has an unresolved git merge conflict (if its two sides name two game ids, ask the user which game this project is and keep that one)` };
-    }
+    if (hasMergeConflict(raw)) return { ...none, exists: true, problem: `${p} ${MERGE_CONFLICT}` };
     const map = parseDotenv(raw);
     return { raw, exists: true, verse: map.get(VERSE_KEY) || null, account: map.get(ACCOUNT_KEY) || null, problem: null };
   } catch (e) {
